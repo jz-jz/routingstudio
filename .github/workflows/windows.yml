@@ -7,6 +7,10 @@ on:
         description: Publish a release for the triggering tag
         type: boolean
         default: false
+      manual_tag:
+        description: Create a release tag for a verified build of main
+        type: string
+        default: ''
 
 jobs:
   check:
@@ -46,9 +50,19 @@ jobs:
         if: inputs.publish
         id: release
         shell: pwsh
+        env:
+          MANUAL_TAG: ${{ inputs.manual_tag }}
         run: |
           $version = (Select-String -LiteralPath pubspec.yaml -Pattern '^version: (\d+\.\d+\.\d+)(?:\+\d+)?$').Matches[0].Groups[1].Value
-          if ($env:GITHUB_REF -cne "refs/tags/v$version") { throw 'Tag does not match pubspec.yaml.' }
+          $tag = "v$version"
+          if ($env:GITHUB_EVENT_NAME -ceq 'workflow_dispatch') {
+            if ($env:GITHUB_REF -cne 'refs/heads/main' -or $env:MANUAL_TAG -cne $tag) {
+              throw 'Manual release must target main and match pubspec.yaml.'
+            }
+          } elseif ($env:GITHUB_REF -cne "refs/tags/$tag") {
+            throw 'Tag does not match pubspec.yaml.'
+          }
+          "tag=$tag" >> $env:GITHUB_OUTPUT
           $installer = "RoutingStudio-$version-Windows-x64.msi"
           "installer=$installer" >> $env:GITHUB_OUTPUT
       - name: Build and verify installer
@@ -67,19 +81,25 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           INSTALLER_NAME: ${{ steps.release.outputs.installer }}
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
         run: |
           $installer = Join-Path dist $env:INSTALLER_NAME
-          gh release create $env:GITHUB_REF_NAME $installer "$installer.sha256" `
-            --repo $env:GITHUB_REPOSITORY --verify-tag --draft --title "RoutingStudio $($env:GITHUB_REF_NAME)" `
+          if ($env:GITHUB_EVENT_NAME -ceq 'workflow_dispatch') {
+            gh api --method POST "repos/$env:GITHUB_REPOSITORY/git/refs" --silent `
+              -f "ref=refs/tags/$env:RELEASE_TAG" -f "sha=$env:GITHUB_SHA"
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+          gh release create $env:RELEASE_TAG $installer "$installer.sha256" `
+            --repo $env:GITHUB_REPOSITORY --verify-tag --draft --title "RoutingStudio $env:RELEASE_TAG" `
             --notes 'Windows x64 installer and SHA-256 checksum. This build is unsigned. No Android APK is included.'
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $download = Join-Path $env:RUNNER_TEMP 'verified-release'
-          gh release download $env:GITHUB_REF_NAME --repo $env:GITHUB_REPOSITORY --dir $download
+          gh release download $env:RELEASE_TAG --repo $env:GITHUB_REPOSITORY --dir $download
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           .\tool\Verify-WindowsRelease.ps1 -Directory $download -InstallerName $env:INSTALLER_NAME
           $downloadedInstaller = Join-Path $download $env:INSTALLER_NAME
           if ((Get-FileHash -LiteralPath $downloadedInstaller).Hash -ne (Get-FileHash -LiteralPath $installer).Hash) {
             throw 'Downloaded installer differs from the verified build.'
           }
-          gh release edit $env:GITHUB_REF_NAME --repo $env:GITHUB_REPOSITORY --draft=false --verify-tag
+          gh release edit $env:RELEASE_TAG --repo $env:GITHUB_REPOSITORY --draft=false --verify-tag
           exit $LASTEXITCODE
