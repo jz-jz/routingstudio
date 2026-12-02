@@ -760,11 +760,81 @@ class _StudioState extends State<Studio> {
               Expanded(child: cards[1]),
             ],
           ),
+        if (data['uniVpn'] case final Json uniVpn) ...[
+          const SizedBox(height: 12),
+          _uniVpnSettings(uniVpn, ready && !widget.working),
+        ],
         if (data['validated'] == true && data['busy'] != true) ...[
           const SizedBox(height: 12),
           const _Notice('配置校验通过。'),
         ],
       ],
+    );
+  }
+
+  Widget _uniVpnSettings(Json uniVpn, bool ready) {
+    final available = uniVpn['available'] as int;
+    final gateways = (uniVpn['gateways'] as List).cast<Json>();
+    return _setting(
+      '03',
+      'UniVPN 站点',
+      available == 0
+          ? uniVpn['found'] == true
+                ? '未找到可导入的站点'
+                : '未发现本地 UniVPN 配置'
+          : '检测到 $available 个可导入的网关',
+      '只保存网关地址和端口。不导入账号、密码或证书，不连接 VPN。',
+      Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          if (uniVpn['incomplete'] == true)
+            const _Notice('部分配置无法读取，已跳过；自动导入不会覆盖之前的记录。', warning: true),
+          if (uniVpn['saveFailed'] == true)
+            const _Notice('自动导入未保存，请检查工作区写入权限。', warning: true),
+          Wrap(
+            spacing: 6,
+            runSpacing: 4,
+            children: [
+              FilledButton(
+                key: const ValueKey('import-univpn'),
+                onPressed: ready && available > 0
+                    ? () => _perform('importUniVpn')
+                    : null,
+                child: const Text('导入网关'),
+              ),
+              TextButton(
+                key: const ValueKey('detect-univpn'),
+                onPressed: ready ? () => _perform('detectUniVpn') : null,
+                child: const Text('重新检测 UniVPN'),
+              ),
+            ],
+          ),
+          CheckboxListTile(
+            key: const ValueKey('auto-import-univpn'),
+            contentPadding: EdgeInsets.zero,
+            controlAffinity: ListTileControlAffinity.leading,
+            title: const Text('启动时自动导入'),
+            value: uniVpn['autoImport'] as bool,
+            onChanged: ready
+                ? (enabled) =>
+                      _perform('setUniVpnAutoImport', {'enabled': enabled})
+                : null,
+          ),
+          if (gateways.isNotEmpty)
+            ExpansionTile(
+              tilePadding: EdgeInsets.zero,
+              title: Text('已保存 ${gateways.length} 个网关'),
+              children: [
+                for (final gateway in gateways)
+                  ListTile(
+                    title: SelectableText(
+                      '${gateway['host']}  ·  端口 ${gateway['port']}',
+                    ),
+                  ),
+              ],
+            ),
+        ],
+      ),
     );
   }
 
@@ -808,6 +878,7 @@ class _StudioState extends State<Studio> {
           'exportRules' => '脚本已导出。',
           'importClash' when data['issue'] == null && data['warning'] != true =>
             '已导入 Clash 配置，未启动代理。',
+          'importUniVpn' => '已保存 UniVPN 网关，未发起连接。',
           _ => null,
         };
     if (feedback != null) _toast(feedback);

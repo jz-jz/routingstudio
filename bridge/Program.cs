@@ -15,6 +15,9 @@ string statePath = args.Length == 1 ? Path.GetFullPath(args[0])
     : Path.Combine(AppContext.BaseDirectory, "workspace", "workspace.json");
 using var workspace = new DesktopWorkspace(statePath);
 var detectedClash = ClashVergeDiscovery.Find();
+var detectedUniVpn = UniVpnDiscovery.Find();
+bool uniVpnSaveFailed = false;
+SyncUniVpn();
 _ = Receive();
 foreach (var work in context.Queue.GetConsumingEnumerable())
     work();
@@ -54,6 +57,27 @@ void Reply(string line)
             case "cancel": workspace.Cancel(); break;
             case "detectClash":
                 detectedClash = ClashVergeDiscovery.Find();
+                break;
+            case "detectUniVpn":
+                detectedUniVpn = UniVpnDiscovery.Find();
+                SyncUniVpn();
+                break;
+            case "importUniVpn":
+                var previousUniVpn = detectedUniVpn;
+                detectedUniVpn = UniVpnDiscovery.Find();
+                if (detectedUniVpn.Gateways.Length == 0 ||
+                    !previousUniVpn.Gateways.SequenceEqual(detectedUniVpn.Gateways))
+                    throw new InvalidDataException("UniVPN 站点已变化或当前不可读，请核对检测结果后重试。");
+                workspace.SaveUniVpn(detectedUniVpn.Gateways, workspace.UniVpnAutoImport);
+                uniVpnSaveFailed = false;
+                break;
+            case "setUniVpnAutoImport":
+                bool enabled = request.GetProperty("enabled").GetBoolean();
+                if (enabled)
+                    detectedUniVpn = UniVpnDiscovery.Find();
+                workspace.SaveUniVpn(enabled && detectedUniVpn.Gateways.Length > 0 && !detectedUniVpn.Incomplete
+                    ? detectedUniVpn.Gateways : workspace.UniVpnGateways, enabled);
+                uniVpnSaveFailed = false;
                 break;
             case "importClash":
                 RequireIdle();
@@ -140,6 +164,21 @@ void Reply(string line)
     }
 }
 
+void SyncUniVpn()
+{
+    uniVpnSaveFailed = false;
+    if (!workspace.UniVpnAutoImport || detectedUniVpn.Gateways.Length == 0 || detectedUniVpn.Incomplete)
+        return;
+    try
+    {
+        workspace.SaveUniVpn(detectedUniVpn.Gateways, true);
+    }
+    catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+    {
+        uniVpnSaveFailed = true;
+    }
+}
+
 void ImportProfile(Profile profile)
 {
     if (workspace.Rules.Any(rule => !profile.Policies.Contains(rule.Policy)))
@@ -167,6 +206,15 @@ void Send(int id, string error)
             {
                 generated = detectedClash.Generated,
                 issue = detectedClash.Profile.RuntimeIssue,
+            },
+            uniVpn = new
+            {
+                found = detectedUniVpn.Found,
+                available = detectedUniVpn.Gateways.Length,
+                incomplete = detectedUniVpn.Incomplete,
+                saveFailed = uniVpnSaveFailed,
+                autoImport = workspace.UniVpnAutoImport,
+                gateways = workspace.UniVpnGateways.Select(item => new { host = item.Host, port = item.Port }),
             },
             issue = workspace.Profile?.RuntimeIssue,
             core = Path.GetFileName(workspace.CorePath),

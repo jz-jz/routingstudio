@@ -42,6 +42,9 @@ internal sealed class DesktopWorkspace : IDisposable
     internal string State { get; private set; } = "已停止";
     internal string Message { get; private set; } = "";
     internal bool Warning { get; private set; }
+    internal bool UniVpnAutoImport => settings.UniVpnAutoImport;
+    internal UniVpnGateway[] UniVpnGateways => settings.UniVpnGateways;
+    internal void SaveUniVpn(UniVpnGateway[] gateways, bool autoImport) => settings.SaveUniVpn(gateways, autoImport);
     internal ObservableCollection<RouteRule> Rules { get; } = new();
     internal ObservableCollection<ConnectionRecord> Connections { get; } = new();
     internal event Action Changed;

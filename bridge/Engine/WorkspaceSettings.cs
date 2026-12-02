@@ -44,6 +44,19 @@ namespace RoutingStudio
         internal string ProfilePath { get { return data.ProfilePath; } set { data.ProfilePath = value; } }
         internal string CorePath { get { return data.CorePath; } set { data.CorePath = value; } }
         internal string RulesPath { get { return data.RulesPath; } set { data.RulesPath = value; } }
+        internal bool UniVpnAutoImport => data.UniVpnAutoImport;
+        internal UniVpnGateway[] UniVpnGateways => data.UniVpnGateways ?? Array.Empty<UniVpnGateway>();
+
+        internal void SaveUniVpn(UniVpnGateway[] gateways, bool autoImport)
+        {
+            if (UniVpnAutoImport == autoImport && UniVpnGateways.SequenceEqual(gateways))
+                return;
+            SettingsData updated = data.Copy();
+            updated.UniVpnAutoImport = autoImport;
+            updated.UniVpnGateways = gateways;
+            Save(updated);
+        }
+
         internal bool IsSettingsFile(string file) { return string.Equals(path, file, StringComparison.OrdinalIgnoreCase); }
         internal int GetPort(string application)
         {
@@ -174,6 +187,8 @@ namespace RoutingStudio
         public string RulesPath { get; set; }
         public int DefaultPort { get; set; }
         public Dictionary<string, int> Applications { get; set; }
+        public bool UniVpnAutoImport { get; set; }
+        public UniVpnGateway[] UniVpnGateways { get; set; }
 
         internal SettingsData Copy()
         {
