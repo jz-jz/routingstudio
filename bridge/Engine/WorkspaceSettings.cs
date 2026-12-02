@@ -1,0 +1,185 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Text;
+#if NET10_0_OR_GREATER
+using System.Text.Json;
+#else
+using System.Web.Script.Serialization;
+#endif
+
+namespace RoutingStudio
+{
+    internal sealed class WorkspaceSettings
+    {
+        private static readonly UTF8Encoding Utf8 = new UTF8Encoding(false, true);
+        private readonly string path;
+        private SettingsData data;
+
+        internal WorkspaceSettings(string path, bool readExisting = true)
+        {
+            this.path = path;
+            data = readExisting && File.Exists(path) ? Read<SettingsData>(path) : new SettingsData
+            {
+                Applications = new Dictionary<string, int>()
+            };
+            if (data == null || data.Applications == null)
+                throw new InvalidDataException("工作区设置文件格式有误。");
+
+            var ports = new HashSet<int>();
+            if (data.DefaultPort != 0 && (!ValidPort(data.DefaultPort) || !ports.Add(data.DefaultPort)))
+                throw new InvalidDataException("工作区设置包含无效的默认端口。");
+            var applications = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            foreach (var entry in data.Applications)
+            {
+                if (string.IsNullOrWhiteSpace(entry.Key) || applications.ContainsKey(entry.Key) ||
+                    !ValidPort(entry.Value) || !ports.Add(entry.Value))
+                    throw new InvalidDataException("工作区设置包含无效或重复的应用端口。");
+                applications.Add(entry.Key, entry.Value);
+            }
+            data.Applications = applications;
+        }
+
+        internal string ProfilePath { get { return data.ProfilePath; } set { data.ProfilePath = value; } }
+        internal string CorePath { get { return data.CorePath; } set { data.CorePath = value; } }
+        internal string RulesPath { get { return data.RulesPath; } set { data.RulesPath = value; } }
+        internal bool IsSettingsFile(string file) { return string.Equals(path, file, StringComparison.OrdinalIgnoreCase); }
+        internal int GetPort(string application)
+        {
+            if (application == null)
+                return data.DefaultPort;
+            int port;
+            return data.Applications.TryGetValue(application, out port) ? port : 0;
+        }
+
+        internal void SetPort(string application, int port)
+        {
+            if (!ValidPort(port))
+                throw new ArgumentException("代理端口须在 1024 到 65535 之间。");
+            if (GetPort(application) == port)
+                return;
+            if (port == data.DefaultPort || data.Applications.ContainsValue(port))
+                throw new ArgumentException("该端口已经分配给工作台的其他入口。");
+            ProxyEngine.CheckPort(port);
+            SettingsData updated = data.Copy();
+            if (application == null)
+                updated.DefaultPort = port;
+            else
+                updated.Applications[application] = port;
+            Save(updated);
+        }
+
+        internal ProxyEndpoints GetEndpoints(IEnumerable<RouteRule> rules)
+        {
+            var active = rules.Where(rule => rule.Kind == RuleKind.Application)
+                .Select(rule => rule.Target).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+            string[] missing = active.Where(name => !data.Applications.ContainsKey(name)).ToArray();
+            int missingDefault = data.DefaultPort == 0 ? 1 : 0;
+            var used = new HashSet<int>(data.Applications.Values) { data.DefaultPort };
+            int[] ports = ProxyEngine.AvailablePorts(missing.Length + missingDefault + 1, used);
+            if (missingDefault == 1 || missing.Length > 0)
+            {
+                SettingsData updated = data.Copy();
+                if (missingDefault == 1)
+                    updated.DefaultPort = ports[1];
+                for (int index = 0; index < missing.Length; index++)
+                    updated.Applications.Add(missing[index], ports[index + 1 + missingDefault]);
+                Save(updated);
+            }
+            return new ProxyEndpoints(data.DefaultPort, ports[0],
+                active.ToDictionary(name => name, name => data.Applications[name], StringComparer.OrdinalIgnoreCase));
+        }
+
+        internal void Save()
+        {
+            Save(data);
+        }
+
+        private void Save(SettingsData updated)
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(path));
+            Write(path, updated);
+            data = updated;
+        }
+
+        internal static T Read<T>(string path)
+        {
+            using (var file = File.OpenRead(path))
+            {
+                if (file.Length > 1024 * 1024)
+                    throw new InvalidDataException("文件超过 1 MiB。");
+                using (var reader = new StreamReader(file, Utf8, true))
+                {
+#if NET10_0_OR_GREATER
+                    try { return JsonSerializer.Deserialize<T>(reader.ReadToEnd()); }
+                    catch (JsonException error)
+                    {
+                        throw new InvalidDataException("JSON 无法读取，请检查文件格式与字符编码。", error);
+                    }
+#else
+                    try { return new JavaScriptSerializer().Deserialize<T>(reader.ReadToEnd()); }
+                    catch (ArgumentException)
+                    {
+                        throw new InvalidDataException("JSON 无法读取，请检查文件格式与字符编码。");
+                    }
+                    catch (InvalidOperationException)
+                    {
+                        throw new InvalidDataException("JSON 数据结构不符合工作台格式。");
+                    }
+#endif
+                }
+            }
+        }
+
+        internal static void Write<T>(string path, T value)
+        {
+#if NET10_0_OR_GREATER
+            WriteText(path, JsonSerializer.Serialize(value));
+#else
+            WriteText(path, new JavaScriptSerializer().Serialize(value));
+#endif
+        }
+
+        internal static void WriteText(string path, string text)
+        {
+            string temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            try
+            {
+                using (var file = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                {
+                    byte[] bytes = Utf8.GetBytes(text);
+                    file.Write(bytes, 0, bytes.Length);
+                    file.Flush(true);
+                }
+                if (File.Exists(path))
+                    File.Replace(temporary, path, null);
+                else
+                    File.Move(temporary, path);
+            }
+            finally
+            {
+                if (File.Exists(temporary))
+                    File.Delete(temporary);
+            }
+        }
+
+        private static bool ValidPort(int port) { return port >= 1024 && port <= 65535; }
+    }
+
+    internal sealed class SettingsData
+    {
+        public string ProfilePath { get; set; }
+        public string CorePath { get; set; }
+        public string RulesPath { get; set; }
+        public int DefaultPort { get; set; }
+        public Dictionary<string, int> Applications { get; set; }
+
+        internal SettingsData Copy()
+        {
+            var copy = (SettingsData)MemberwiseClone();
+            copy.Applications = new Dictionary<string, int>(Applications, StringComparer.OrdinalIgnoreCase);
+            return copy;
+        }
+    }
+}

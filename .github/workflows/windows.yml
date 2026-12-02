@@ -1,0 +1,85 @@
+name: Windows build
+
+on:
+  workflow_call:
+    inputs:
+      publish:
+        description: Publish a release for the triggering tag
+        type: boolean
+        default: false
+
+jobs:
+  check:
+    runs-on: windows-2025
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9
+        with:
+          dotnet-version: '10.0.x'
+      - name: Install pinned Flutter
+        shell: pwsh
+        run: |
+          $sdk = Join-Path $env:RUNNER_TEMP 'flutter.zip'
+          curl.exe --fail --location --retry 2 --output $sdk 'https://storage.googleapis.com/flutter_infra_release/flutter/stable/windows/flutter_windows_3.44.6-stable.zip'
+          if ($LASTEXITCODE) { throw 'Flutter SDK download failed.' }
+          if ((Get-FileHash $sdk).Hash.ToLowerInvariant() -ne '2e803e240c981733ec6b543752415196ff1b16e03f93474bddd59c777ac07a56') {
+            throw 'Flutter SDK digest mismatch.'
+          }
+          Expand-Archive -LiteralPath $sdk -DestinationPath $env:RUNNER_TEMP
+          Add-Content -LiteralPath $env:GITHUB_PATH -Value (Join-Path $env:RUNNER_TEMP 'flutter\bin')
+      - name: Analyze and test
+        shell: pwsh
+        env:
+          FLUTTER_SUPPRESS_ANALYTICS: 'true'
+        run: |
+          flutter pub get --enforce-lockfile
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          dart analyze lib test tool --fatal-infos
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $env:ROUTINGSTUDIO_TEST_SNAPSHOTS = (Resolve-Path test/fixtures).Path
+          flutter test --no-pub
+          exit $LASTEXITCODE
+      - name: Check release tag
+        if: inputs.publish
+        id: release
+        shell: pwsh
+        run: |
+          $version = (Select-String -LiteralPath pubspec.yaml -Pattern '^version: (\d+\.\d+\.\d+)(?:\+\d+)?$').Matches[0].Groups[1].Value
+          if ($env:GITHUB_REF -cne "refs/tags/v$version") { throw 'Tag does not match pubspec.yaml.' }
+          $installer = "RoutingStudio-$version-Windows-x64.msi"
+          "installer=$installer" >> $env:GITHUB_OUTPUT
+      - name: Build and verify installer
+        if: inputs.publish
+        shell: pwsh
+        env:
+          INSTALLER_NAME: ${{ steps.release.outputs.installer }}
+        run: |
+          flutter build windows --release --no-pub
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          .\Build-Release.ps1
+          .\tool\Verify-WindowsRelease.ps1 -Directory dist -InstallerName $env:INSTALLER_NAME
+      - name: Upload draft and verify downloads before publishing
+        if: inputs.publish
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INSTALLER_NAME: ${{ steps.release.outputs.installer }}
+        run: |
+          $installer = Join-Path dist $env:INSTALLER_NAME
+          gh release create $env:GITHUB_REF_NAME $installer "$installer.sha256" `
+            --repo $env:GITHUB_REPOSITORY --verify-tag --draft --title "RoutingStudio $($env:GITHUB_REF_NAME)" `
+            --notes 'Windows x64 installer and SHA-256 checksum. This build is unsigned. No Android APK is included.'
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $download = Join-Path $env:RUNNER_TEMP 'verified-release'
+          gh release download $env:GITHUB_REF_NAME --repo $env:GITHUB_REPOSITORY --dir $download
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          .\tool\Verify-WindowsRelease.ps1 -Directory $download -InstallerName $env:INSTALLER_NAME
+          $downloadedInstaller = Join-Path $download $env:INSTALLER_NAME
+          if ((Get-FileHash -LiteralPath $downloadedInstaller).Hash -ne (Get-FileHash -LiteralPath $installer).Hash) {
+            throw 'Downloaded installer differs from the verified build.'
+          }
+          gh release edit $env:GITHUB_REF_NAME --repo $env:GITHUB_REPOSITORY --draft=false --verify-tag
+          exit $LASTEXITCODE

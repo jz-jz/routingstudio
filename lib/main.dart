@@ -1,0 +1,192 @@
+import 'dart:async';
+import 'dart:io';
+import 'dart:ui' show AppExitResponse;
+
+import 'package:file_selector/file_selector.dart';
+import 'package:flutter/material.dart';
+
+import 'bridge.dart';
+import 'studio.dart';
+
+void main() => runApp(const RoutingStudio());
+
+class RoutingStudio extends StatefulWidget {
+  const RoutingStudio({super.key, this.transport});
+  final Future<Json> Function(String, Json)? transport;
+
+  @override
+  State<RoutingStudio> createState() => _RoutingStudioState();
+}
+
+class _RoutingStudioState extends State<RoutingStudio> {
+  StudioBridge? bridge;
+  Timer? timer;
+  AppLifecycleListener? lifecycle;
+  final navigator = GlobalKey<NavigatorState>();
+  Json state = const {};
+  String? issue;
+  bool requesting = false;
+  bool polling = false;
+  bool closing = false;
+  int page = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    if (Platform.isWindows) {
+      lifecycle = AppLifecycleListener(onExitRequested: _confirmExit);
+    }
+    if (Platform.isWindows || widget.transport != null) unawaited(_connect());
+  }
+
+  Future<void> _connect() async {
+    try {
+      if (widget.transport == null) {
+        final connection = await StudioBridge.open();
+        if (!mounted) {
+          connection.dispose();
+          return;
+        }
+        bridge = connection;
+      }
+      await _poll();
+      if (mounted && issue == null) {
+        timer = Timer.periodic(const Duration(milliseconds: 450), (_) {
+          if (state['running'] == true || state['busy'] == true) {
+            unawaited(_poll());
+          }
+        });
+      }
+    } on ProcessException {
+      if (mounted) setState(() => issue = '找不到工作区组件。请解压完整的 Windows 便携包。');
+    }
+  }
+
+  Future<Json> _send(String command, Json parameters) =>
+      widget.transport?.call(command, parameters) ??
+      bridge!.send(command, parameters);
+
+  Future<void> _poll() async {
+    if (polling || requesting) return;
+    polling = true;
+    try {
+      final answer = await _send('state', const {});
+      if (mounted && !requesting) {
+        setState(() => state = answer['state'] as Json);
+      }
+    } on BridgeFailure catch (error) {
+      timer?.cancel();
+      if (mounted) setState(() => issue = error.message);
+    } finally {
+      polling = false;
+    }
+  }
+
+  Future<String?> _command(String command, [Json parameters = const {}]) async {
+    if (requesting) return '请等待上一个操作完成。';
+    if (issue != null) return issue;
+    setState(() => requesting = true);
+    try {
+      final response = await _send(command, parameters);
+      if (mounted) setState(() => state = response['state'] as Json);
+      return response['error'] as String?;
+    } on BridgeFailure catch (error) {
+      if (mounted) setState(() => issue = error.message);
+      return error.message;
+    } finally {
+      if (mounted) setState(() => requesting = false);
+    }
+  }
+
+  Future<AppExitResponse> _confirmExit() async {
+    if (closing || requesting) return AppExitResponse.cancel;
+    if (state['dirty'] != true) return AppExitResponse.exit;
+    final context = navigator.currentContext;
+    if (context == null) return AppExitResponse.cancel;
+    closing = true;
+    try {
+      final choice = await showDialog<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: const Text('保存分流规则？'),
+          content: const Text('有未保存的修改。保存后，下次打开时会恢复。'),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: const Text('取消'),
+            ),
+            TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('不保存'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: const Text('保存'),
+            ),
+          ],
+        ),
+      );
+      if (choice == null) return AppExitResponse.cancel;
+      if (!choice) return AppExitResponse.exit;
+      Json destination = const {};
+      if (state['hasRuleFile'] != true) {
+        final file = await getSaveLocation(
+          suggestedName: 'routing-rules.json',
+          acceptedTypeGroups: [
+            const XTypeGroup(label: '分流规则', extensions: ['json']),
+          ],
+        );
+        if (file == null) return AppExitResponse.cancel;
+        destination = {'value': file.path};
+      }
+      final error = await _command('saveRules', destination);
+      if (error == null && state['dirty'] != true) return AppExitResponse.exit;
+      if (context.mounted) {
+        await showDialog<void>(
+          context: context,
+          builder: (context) => AlertDialog(
+            title: const Text('规则未保存'),
+            content: Text(error ?? state['message'] as String? ?? '请检查目标位置。'),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(context),
+                child: const Text('返回'),
+              ),
+            ],
+          ),
+        );
+      }
+      return AppExitResponse.cancel;
+    } finally {
+      closing = false;
+    }
+  }
+
+  @override
+  void dispose() {
+    lifecycle?.dispose();
+    timer?.cancel();
+    bridge?.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final supported = Platform.isWindows || widget.transport != null;
+    return MaterialApp(
+      title: 'RoutingStudio',
+      navigatorKey: navigator,
+      debugShowCheckedModeBanner: false,
+      theme: studioTheme(),
+      home: Studio(
+        page: page,
+        onNavigate: (value) => setState(() => page = value),
+        snapshot: state,
+        working: requesting,
+        platformNotice:
+            issue ?? (supported ? null : '本机代理驱动尚未接入此平台；不会启用系统 VPN。'),
+        command: _command,
+      ),
+    );
+  }
+}

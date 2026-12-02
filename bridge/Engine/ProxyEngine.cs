@@ -1,0 +1,389 @@
+using System;
+using System.Collections.Generic;
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Net;
+using System.Net.Sockets;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Threading.Tasks;
+using Microsoft.Win32.SafeHandles;
+
+namespace RoutingStudio
+{
+    internal sealed class ConnectionRecord
+    {
+        internal readonly DateTime Time = DateTime.Now;
+        internal readonly string Target;
+        internal readonly string Outlet;
+        internal readonly string Problem;
+
+        internal ConnectionRecord(string target, string outlet, string problem)
+        {
+            Target = target;
+            Outlet = outlet;
+            Problem = problem;
+        }
+    }
+
+    internal sealed class ProxyEngine : IDisposable
+    {
+        private static readonly Regex Connection = new Regex(
+            @"\[(?:TCP|UDP)\] .*? --> (?<target>[^\s""]+) (?:(?:match .*?|doesn't match any rule) )?using (?<policy>[^""\r\n]+)",
+            RegexOptions.Compiled | RegexOptions.CultureInvariant);
+        private static readonly Regex FailedConnection = new Regex(
+            @"\[(?:TCP|UDP)\] dial (?<policy>.+?)(?: \(match .*?\))? \S+ --> (?<target>[^\s""]+) error: (?<detail>.+)",
+            RegexOptions.Compiled | RegexOptions.CultureInvariant);
+        private readonly object gate = new object();
+        private readonly Process process;
+        private readonly SafeFileHandle lifetime;
+        private readonly TcpListener probe;
+        private readonly TaskCompletionSource<bool> ready = new TaskCompletionSource<bool>();
+        private readonly TaskCompletionSource<int> ended = new TaskCompletionSource<int>();
+        private readonly HashSet<string> pending;
+        private readonly ConcurrentQueue<ConnectionRecord> events = new ConcurrentQueue<ConnectionRecord>();
+        private int eventCount;
+        private bool disposed;
+        private volatile string failure;
+        internal readonly ProxyEndpoints Endpoints;
+        internal bool HasExited { get { return ended.Task.IsCompleted || process.HasExited; } }
+        internal string Failure { get { return failure; } }
+
+        internal static int[] AvailablePorts(int count, ISet<int> excluded)
+        {
+            var listeners = new List<TcpListener>();
+            var datagrams = new List<UdpClient>();
+            try
+            {
+                for (int attempt = 0; attempt < count + 64 && listeners.Count < count; attempt++)
+                {
+                    var datagram = OpenDatagram(0);
+                    datagrams.Add(datagram);
+                    int port = ((IPEndPoint)datagram.Client.LocalEndPoint).Port;
+                    if (excluded.Contains(port))
+                        continue;
+                    var listener = new TcpListener(IPAddress.Loopback, port) { ExclusiveAddressUse = true };
+                    try
+                    {
+                        listener.Start();
+                        listeners.Add(listener);
+                    }
+                    catch (SocketException error)
+                    {
+                        listener.Stop();
+                        if (error.SocketErrorCode != SocketError.AddressAlreadyInUse && error.SocketErrorCode != SocketError.AccessDenied)
+                            throw;
+                    }
+                }
+                if (listeners.Count != count)
+                    throw new SocketException((int)SocketError.AddressAlreadyInUse);
+                return listeners.Select(listener => ((IPEndPoint)listener.LocalEndpoint).Port).ToArray();
+            }
+            finally
+            {
+                foreach (TcpListener listener in listeners)
+                    listener.Stop();
+                foreach (UdpClient datagram in datagrams)
+                    datagram.Close();
+            }
+        }
+
+        private static UdpClient OpenDatagram(int port)
+        {
+            var udp = new UdpClient(AddressFamily.InterNetwork) { ExclusiveAddressUse = true };
+            try
+            {
+                udp.Client.Bind(new IPEndPoint(IPAddress.Loopback, port));
+                return udp;
+            }
+            catch (SocketException)
+            {
+                udp.Dispose();
+                throw;
+            }
+        }
+
+        internal static void CheckPort(int port)
+        {
+            var tcp = new TcpListener(IPAddress.Loopback, port) { ExclusiveAddressUse = true };
+            try
+            {
+                using (OpenDatagram(port))
+                    tcp.Start();
+            }
+            catch (SocketException error)
+            {
+                if (error.SocketErrorCode != SocketError.AddressAlreadyInUse && error.SocketErrorCode != SocketError.AccessDenied)
+                    throw;
+                throw new InvalidDataException("本机端口 " + port + " 已占用或被系统保留。请在「代理地址」中修改该端口。");
+            }
+            finally { tcp.Stop(); }
+        }
+
+        internal ProxyEngine(string executable, ProxyEndpoints endpoints, bool validate)
+        {
+            if (!File.Exists(executable))
+                throw new FileNotFoundException("找不到本机 Mihomo，请先选择已有的核心程序。");
+
+            Endpoints = endpoints;
+            pending = new HashSet<string>(endpoints.Applications.Values.Select(port =>
+                "Mixed(http+socks)[" + ProxyEndpoints.ListenerName(port) + "] proxy listening at: 127.0.0.1:" + port));
+            pending.Add("Mixed(http+socks) proxy listening at: 127.0.0.1:" + endpoints.DefaultPort);
+            if (!validate)
+                probe = new TcpListener(IPAddress.Loopback, endpoints.ProbePort);
+            string directory = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "data", "core");
+            Directory.CreateDirectory(directory);
+            process = new Process
+            {
+                StartInfo = new ProcessStartInfo
+                {
+                    FileName = executable,
+                    Arguments = (validate ? "-t " : "") + "-d \"" + directory + "\" -f -",
+                    WorkingDirectory = directory,
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardInput = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    StandardOutputEncoding = Encoding.UTF8,
+                    StandardErrorEncoding = Encoding.UTF8
+                },
+                EnableRaisingEvents = true
+            };
+            string[] localOverrides = process.StartInfo.EnvironmentVariables.Keys.Cast<string>().Where(key =>
+                key.StartsWith("CLASH_", StringComparison.OrdinalIgnoreCase) ||
+                key.StartsWith("MIHOMO_", StringComparison.OrdinalIgnoreCase) ||
+                key.Equals("SAFE_PATHS", StringComparison.OrdinalIgnoreCase) ||
+                key.Equals("SKIP_SAFE_PATH_CHECK", StringComparison.OrdinalIgnoreCase)).ToArray();
+            foreach (string key in localOverrides)
+                process.StartInfo.EnvironmentVariables.Remove(key);
+            lifetime = CreateJobObject(IntPtr.Zero, null);
+            uint limitsLength = 144;
+            if (IntPtr.Size == 4)
+                limitsLength = 112;
+            IntPtr limits = Marshal.AllocHGlobal((int)limitsLength);
+            try
+            {
+                Marshal.Copy(new byte[limitsLength], 0, limits, (int)limitsLength);
+                Marshal.WriteInt32(limits, 16, 0x2000);
+                if (lifetime.IsInvalid || !SetInformationJobObject(lifetime, 9, limits, limitsLength))
+                    throw new IOException("无法为独立代理创建进程隔离。");
+                process.OutputDataReceived += ReadOutput;
+                process.ErrorDataReceived += ReadOutput;
+                process.Exited += ProcessExited;
+                if (probe != null)
+                    probe.Start(1);
+                process.Start();
+                if (!AssignProcessToJobObject(lifetime, process.Handle))
+                {
+                    process.Kill();
+                    throw new IOException("无法将 Mihomo 加入独立进程隔离。");
+                }
+                process.BeginOutputReadLine();
+                process.BeginErrorReadLine();
+            }
+            catch
+            {
+                Dispose();
+                throw;
+            }
+            finally { Marshal.FreeHGlobal(limits); }
+        }
+
+        internal async Task<bool> SubmitAsync(string configuration, bool validate, CancellationToken cancellation)
+        {
+            using (var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellation))
+            using (deadline.Token.Register(delegate { lifetime.Dispose(); }))
+            {
+                deadline.CancelAfter(validate ? 15000 : 30000);
+                try
+                {
+                    await WriteConfiguration(configuration).ConfigureAwait(false);
+                    if (validate)
+                        return await ended.Task.ConfigureAwait(false) == 0;
+                    if (!await ready.Task.ConfigureAwait(false))
+                        return false;
+                    return await ConfirmTunnel(deadline.Token).ConfigureAwait(false);
+                }
+                catch (IOException)
+                {
+                    if (!deadline.IsCancellationRequested)
+                        throw;
+                    return false;
+                }
+                finally
+                {
+                    cancellation.ThrowIfCancellationRequested();
+                    if (deadline.IsCancellationRequested)
+                        failure = validate ? "校验超过 15 秒。请检查配置引用的规则集和网络。" :
+                            "启动超过 30 秒。请检查规则集是否可访问，或校验核心版本。";
+                }
+            }
+        }
+
+        private async Task WriteConfiguration(string configuration)
+        {
+            byte[] data = Encoding.UTF8.GetBytes(configuration);
+            Stream input = process.StandardInput.BaseStream;
+            try { await input.WriteAsync(data, 0, data.Length).ConfigureAwait(false); }
+            finally
+            {
+                Array.Clear(data, 0, data.Length);
+                input.Dispose();
+            }
+        }
+
+        private async Task<bool> ConfirmTunnel(CancellationToken cancellation)
+        {
+            string target = "127.0.0.1:" + Endpoints.ProbePort;
+            byte[] connect = Encoding.ASCII.GetBytes("CONNECT " + target + " HTTP/1.1\r\nHost: " + target + "\r\n\r\n");
+            Task<TcpClient> accepted = probe.AcceptTcpClientAsync();
+            while (!cancellation.IsCancellationRequested && !HasExited)
+            {
+                using (var client = new TcpClient())
+                {
+                    try
+                    {
+                        await client.ConnectAsync(IPAddress.Loopback, Endpoints.DefaultPort).ConfigureAwait(false);
+                        await client.GetStream().WriteAsync(connect, 0, connect.Length).ConfigureAwait(false);
+                    }
+                    catch (SocketException) { return false; }
+                    catch (IOException) { return false; }
+                    if (await Task.WhenAny(accepted, ended.Task, Task.Delay(150, cancellation)).ConfigureAwait(false) != accepted)
+                        continue;
+                    using (TcpClient confirmation = await accepted.ConfigureAwait(false))
+                        return true;
+                }
+            }
+            return false;
+        }
+
+        private void ProcessExited(object sender, EventArgs args)
+        {
+            lock (gate)
+            {
+                if (disposed)
+                    return;
+                ended.TrySetResult(process.ExitCode);
+                ready.TrySetResult(false);
+            }
+        }
+
+        private void ReadOutput(object sender, DataReceivedEventArgs args)
+        {
+            if (args.Data == null)
+                return;
+            int listener = args.Data.IndexOf("Mixed(http+socks)", StringComparison.Ordinal);
+            if (listener >= 0)
+            {
+                string message = args.Data.Substring(listener).TrimEnd('"');
+                lock (gate)
+                {
+                    if (!disposed && pending.Remove(message) && pending.Count == 0)
+                        ready.TrySetResult(true);
+                }
+            }
+            if (args.Data.IndexOf("address already in use", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                args.Data.IndexOf("Only one usage of each socket address", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                args.Data.IndexOf("a way forbidden by its access permissions", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                failure = "代理监听端口已被占用或保留。请在「代理地址」核对并更改端口。";
+                ready.TrySetResult(false);
+            }
+            else if (args.Data.IndexOf("Parse config error", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                args.Data.IndexOf("configuration test failed", StringComparison.OrdinalIgnoreCase) >= 0)
+                failure = "Mihomo 拒绝了配置，请检查原配置、规则及出口名称。";
+            if (args.Data.IndexOf(" --> ", StringComparison.Ordinal) >= 0)
+            {
+                ConnectionRecord entry = ParseConnection(args.Data, Endpoints.ProbePort);
+                if (entry != null)
+                {
+                    events.Enqueue(entry);
+                    if (Interlocked.Increment(ref eventCount) > 256)
+                    {
+                        ConnectionRecord discarded;
+                        if (events.TryDequeue(out discarded))
+                            Interlocked.Decrement(ref eventCount);
+                    }
+                }
+            }
+        }
+
+        internal bool TryReadConnection(out ConnectionRecord entry)
+        {
+            if (!events.TryDequeue(out entry))
+                return false;
+            Interlocked.Decrement(ref eventCount);
+            return true;
+        }
+
+        internal static ConnectionRecord ParseConnection(string line, int probePort)
+        {
+            Match match = FailedConnection.Match(line);
+            string problem = match.Success ? (match.Groups["policy"].Value == "REJECT" ?
+                "规则拒绝连接" : DescribeFailure(match.Groups["detail"].Value)) : null;
+            if (!match.Success)
+                match = Connection.Match(line);
+            string destination = match.Groups["target"].Value;
+            if (!match.Success || destination == "127.0.0.1:" + probePort)
+                return null;
+            return new ConnectionRecord(destination, match.Groups["policy"].Value, problem);
+        }
+
+        private static string DescribeFailure(string detail)
+        {
+            string text = detail.ToLowerInvariant();
+            if (text.Contains("timeout") || text.Contains("deadline exceeded") || text.Contains("timed out"))
+                return "连接超时";
+            if (text.Contains("dns") || text.Contains("no such host") || text.Contains("resolve"))
+                return "域名解析失败";
+            if (text.Contains("tls") || text.Contains("certificate") || text.Contains("x509"))
+                return "TLS 或证书校验失败";
+            if (text.Contains("authentication") || text.Contains("need auth") ||
+                text.Contains("unauthorized") || text.Contains("407"))
+                return "出口认证失败";
+            if (text.Contains("refused") || text.Contains("actively refused"))
+                return "目标拒绝连接";
+            if (text.Contains("unreachable"))
+                return "目标网络不可达";
+            return "出口连接失败";
+        }
+
+#if NET10_0_OR_GREATER
+        internal Task StopProcessAsync()
+        {
+            lifetime.Dispose();
+            return process.WaitForExitAsync();
+        }
+#endif
+
+        public void Dispose()
+        {
+            lock (gate)
+            {
+                if (disposed)
+                    return;
+                disposed = true;
+            }
+            lifetime.Dispose();
+            process.Dispose();
+            if (probe != null)
+                probe.Stop();
+            ended.TrySetResult(-1);
+            ready.TrySetResult(false);
+        }
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern SafeFileHandle CreateJobObject(IntPtr attributes, string name);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool SetInformationJobObject(SafeFileHandle job, int informationClass, IntPtr information, uint length);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool AssignProcessToJobObject(SafeFileHandle job, IntPtr process);
+    }
+}
