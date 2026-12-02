@@ -3,12 +3,18 @@ name: Release
 on:
   push:
     tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release version tag (must match pubspec.yaml on main)'
+        required: true
+        type: string
 
 permissions:
   contents: write
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ inputs.tag || github.ref_name }}
   cancel-in-progress: false
 
 jobs:
@@ -16,3 +22,4 @@ jobs:
     uses: ./.github/workflows/windows.yml
     with:
       publish: true
+      manual_tag: ${{ inputs.tag || '' }}
