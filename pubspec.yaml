@@ -1,7 +1,7 @@
 name: routing_studio
 description: "RoutingStudio desktop network workbench."
 publish_to: 'none'
-version: 3.2.0+3
+version: 3.2.1+4
 
 environment:
   sdk: ^3.12.2
