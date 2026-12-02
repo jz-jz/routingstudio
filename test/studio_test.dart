@@ -277,4 +277,47 @@ void main() {
       expect(find.text('手动选文件'), findsOneWidget);
     },
   );
+
+  testWidgets(
+    'UniVPN discovery shows an explicit import and auto-import opt-in',
+    (tester) async {
+      final state = sample('empty')
+        ..['uniVpn'] = {
+          'found': true,
+          'available': 1,
+          'incomplete': false,
+          'saveFailed': false,
+          'autoImport': false,
+          'gateways': <Json>[],
+        };
+      final actions = <Json>[];
+      await show(
+        tester,
+        state,
+        page: 3,
+        size: const Size(320, 568),
+        command: (name, [args = const {}]) async {
+          actions.add({'command': name, ...args});
+          return null;
+        },
+      );
+      expect(actions, isEmpty);
+      expect(find.text('检测到 1 个可导入的网关'), findsOneWidget);
+      final import = find.byKey(const ValueKey('import-univpn'));
+      await tester.ensureVisible(import);
+      await tester.tap(import);
+      await tester.pumpAndSettle();
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pumpAndSettle();
+      final auto = find.byKey(const ValueKey('auto-import-univpn'));
+      await tester.ensureVisible(auto);
+      await tester.tap(auto);
+      await tester.pumpAndSettle();
+      expect(actions, [
+        {'command': 'importUniVpn'},
+        {'command': 'setUniVpnAutoImport', 'enabled': true},
+      ]);
+      expect(tester.takeException(), isNull);
+    },
+  );
 }

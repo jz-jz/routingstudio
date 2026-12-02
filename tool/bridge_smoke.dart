@@ -69,6 +69,14 @@ items:
   await index.writeAsString('current: current\n$currentProfile');
   await merged.writeAsString(mergedConfig);
   await original.writeAsString(originalConfig);
+  final vpnDirectory = await Directory(
+    '$roaming/UniVPN/config',
+  ).create(recursive: true);
+  final vpnProfile = File('${vpnDirectory.path}/example.ini');
+  const vpnText =
+      '[GLOBAL]\nGatewayAddress=vpn.example.com\nGatewayPort=443\n'
+      'ProfileUser=fixture-user\nProfileInfo=fixture-private-value\n';
+  await vpnProfile.writeAsString(vpnText);
   Process? process;
   StreamIterator<String>? replies;
   try {
@@ -77,10 +85,9 @@ items:
       [statePath],
       environment: {'APPDATA': roaming},
     );
-    final reader = StreamIterator(
+    replies = StreamIterator(
       process.stdout.transform(utf8.decoder).transform(const LineSplitter()),
     );
-    replies = reader;
     process.stderr.drain<void>();
     var id = 0;
     Future<Json> send(
@@ -91,6 +98,7 @@ items:
       process!.stdin.writeln(
         jsonEncode({'id': ++id, 'command': command, ...params}),
       );
+      final reader = replies!;
       require(
         await reader.moveNext().timeout(const Duration(seconds: 8)),
         'Missing bridge reply',
@@ -115,6 +123,60 @@ items:
       }
       throw StateError('Bridge did not reach expected state');
     }
+
+    Json vpn(Json state) => state['uniVpn'] as Json;
+    final initially = vpn(await send('state'));
+    require(
+      initially['found'] == true && initially['available'] == 1,
+      'UniVPN was not found',
+    );
+    require(
+      initially['autoImport'] == false &&
+          (initially['gateways'] as List).isEmpty,
+      'UniVPN discovery imported without consent',
+    );
+    await vpnProfile.writeAsString(vpnText.replaceFirst('443', '8443'));
+    await send('importUniVpn', const {}, '已变化');
+    final importedState = await send('importUniVpn');
+    final importedGateway =
+        ((vpn(importedState)['gateways'] as List).single as Json);
+    require(
+      importedGateway['host'] == 'vpn.example.com' &&
+          importedGateway['port'] == 8443 &&
+          importedGateway.length == 2,
+      'UniVPN imported unsupported fields or incorrect endpoint',
+    );
+    require(
+      importedState['profile'] == null && importedState['running'] == false,
+      'UniVPN altered the Clash profile or started a connection',
+    );
+    require(
+      !(await File(statePath).readAsString()).contains('fixture-private-value'),
+      'UniVPN persisted private content',
+    );
+    await send('setUniVpnAutoImport', {'enabled': true});
+    await vpnProfile.writeAsString(vpnText);
+    final updated = vpn(await send('detectUniVpn'));
+    require(
+      ((updated['gateways'] as List).single as Json)['port'] == 443,
+      'Opted-in UniVPN auto import did not refresh the endpoint',
+    );
+    final unsupported = File('${vpnDirectory.path}/unsupported.ini');
+    await unsupported.writeAsString(
+      '[GLOBAL]\nGatewayAddress=user:secret@example.com\nGatewayPort=443\n',
+    );
+    await vpnProfile.writeAsString(vpnText.replaceFirst('443', '9443'));
+    final incomplete = vpn(await send('detectUniVpn'));
+    require(
+      incomplete['incomplete'] == true &&
+          incomplete['available'] == 1 &&
+          ((incomplete['gateways'] as List).single as Json)['port'] == 443,
+      'Incomplete UniVPN scan overwrote previous results',
+    );
+    require(
+      await vpnProfile.readAsString() == vpnText.replaceFirst('443', '9443'),
+      'RoutingStudio altered the UniVPN source',
+    );
 
     final first = await send('state');
     require(
@@ -261,6 +323,33 @@ items:
       'Bridge did not exit on EOF',
     );
     process = null;
+    await replies.cancel();
+    final startupProfile = vpnText.replaceFirst('443', '9443');
+    await unsupported.writeAsString(startupProfile);
+    process = await Process.start(
+      executable,
+      [statePath],
+      environment: {'APPDATA': roaming},
+    );
+    replies = StreamIterator(
+      process.stdout.transform(utf8.decoder).transform(const LineSplitter()),
+    );
+    process.stderr.drain<void>();
+    final startupState = await send('state');
+    final startupVpn = vpn(startupState);
+    require(
+      startupVpn['autoImport'] == true &&
+          ((startupVpn['gateways'] as List).single as Json)['port'] == 9443 &&
+          startupState['running'] == false,
+      'Starting another bridge did not import the opted-in UniVPN endpoint',
+    );
+    await send('setUniVpnAutoImport', {'enabled': false});
+    await process.stdin.close();
+    require(
+      await process.exitCode.timeout(const Duration(seconds: 8)) == 0,
+      'Restarted bridge did not exit on EOF',
+    );
+    process = null;
     for (final port in ports) {
       final listener = await ServerSocket.bind(
         InternetAddress.loopbackIPv4,
@@ -270,7 +359,9 @@ items:
       await listener.close();
     }
     stdout.writeln(
-      'PASS real Clash detection/import, rule protection, save/export, Mihomo validation, two TCP entries, first-match order after restart, EOF cleanup',
+      'PASS UniVPN discovery, allow-listed import, refresh and startup opt-in; '
+      'Clash detection/import, rule protection, save/export, Mihomo validation, '
+      'two TCP entries, first-match order after restart, EOF cleanup',
     );
   } finally {
     process?.kill();
