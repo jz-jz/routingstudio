@@ -15,4 +15,4 @@
 
 ## 发版
 
-维护者在 PR 合并、本地检查和 CI 都通过后，从 `main` 打 `vMAJOR.MINOR.PATCH` 标签，版本须与 `pubspec.yaml` 一致。Release 工作流在隔离环境生成 `.msi` 与 `.msi.sha256`，先作为草稿上传，再下载并核验后发布。二进制只经 Release 分发，不提交到 Git 树，不另传压缩包。
+维护者在 PR 合并、本地检查和 CI 都通过后，在 **Actions → Release → Run workflow** 选择 `main`，输入与 `pubspec.yaml` 一致的 `vMAJOR.MINOR.PATCH`。工作流从选中的提交构建，验证安装包后才创建标签，不会覆盖已有标签。也可从已验证的 `main` 推送匹配的发布标签触发构建。`.msi` 与 `.msi.sha256` 先作为草稿上传，再下载并核验后发布。二进制只经 Release 分发，不提交到 Git 树，不另传压缩包。
