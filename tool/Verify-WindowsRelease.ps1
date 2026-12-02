@@ -47,7 +47,7 @@ $null = Invoke-MsiMember $view Execute $invoke @($null)
 $files = while ($record = Invoke-MsiMember $view Fetch $invoke @()) {
     (Invoke-MsiMember $record StringData $read @(1)) -replace '^.*\|', ''
 }
-foreach ($required in 'RoutingStudio.exe', 'RoutingBridge.exe', 'flutter_windows.dll', 'file_selector_windows_plugin.dll', 'app.so') {
+foreach ($required in 'RoutingStudio.exe', 'RoutingBridge.exe', 'flutter_windows.dll', 'file_selector_windows_plugin.dll', 'app.so', 'LICENSE') {
     if ($required -notin $files) { throw "Missing runtime file: $required" }
 }
 if ($files -match '\.(?:ya?ml|zip|pdb|key|pem)$|^workspace\.json$|^preview-|^mihomo\.exe$') {

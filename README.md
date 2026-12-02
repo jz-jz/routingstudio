@@ -1,15 +1,31 @@
 # RoutingStudio
 
-RoutingStudio 是 Windows 图形化代理工作台，可读取本地 Clash 配置，按应用入口、域名或 IP／端口组合编排规则，再用独立的 Mihomo 处理指定应用的流量。它不会切换系统代理，也不会接管系统 VPN。
+**一款不接管系统网络的 Windows 图形化代理工作台。** 只让明确配置了本地代理地址的应用进入分流；其他应用继续使用原有网络。
 
-## 下载与使用
+[下载 Windows 版](https://github.com/jz-jz/routingstudio/releases/latest) · [快速开始](#快速开始) · [参与开发](CONTRIBUTING.md) · [MIT 许可](LICENSE)
 
-1. 在仓库的 **Releases** 中下载 `RoutingStudio-<版本>-Windows-x64.msi` 和对应的 `.sha256` 文件。安装包不包含用户配置、订阅或 Mihomo。
-2. 用 `Get-FileHash .\RoutingStudio-<版本>-Windows-x64.msi -Algorithm SHA256` 核对 SHA‑256，再安装。安装和卸载都使用 Windows 标准流程。该版本未进行 Authenticode 签名；有校验值不等于已有数字签名。
-3. 在「配置」一键导入 Clash Verge Rev 当前用户的配置，或手动选择 Clash 文件，并使用你信任的 Mihomo 核心。导入只读取本地文件，不自动启动，不改 Clash 原文件。
-4. 点击「启动代理」，把「代理地址」中对应的 `127.0.0.1` 地址填进目标应用的 HTTP／SOCKS5 代理设置。通过「连接」查看该会话的实际出口或失败原因。
+![RoutingStudio 分流规则工作台：规则列表旁显示所选规则的匹配条件和出口](docs/images/windows-rules.png)
 
-需要 Windows x64；如果系统缺少 Flutter Windows 所需的 Microsoft Visual C++ x64 运行库，须先从 Microsoft 安装。尚不提供 Android APK：Android 的 VPN 和按应用转发通路未实现。仓库不包含 Android 占位工程。
+## 能做什么
+
+- **发现并导入 Clash 配置**：识别当前用户的 Clash Verge Rev 配置，也支持手动选 YAML；不修改原文件，不自动启动代理。
+- **按规则选出口**：从上到下匹配应用入口、域名后缀或 IP／端口。应用入口由目标应用主动使用，不是透明识别进程。
+- **本地入口与连接诊断**：使用独立的 Mihomo 实例和 `127.0.0.1` 代理入口，在「连接」查看实际出口和失败原因。不切换系统代理或系统 VPN。
+
+目前发布 **Windows x64** 版，尚无 Android APK；不会替代 UniVPN。安装包不包含 Mihomo、订阅或用户配置。
+
+## 快速开始
+
+1. 从 [Releases](https://github.com/jz-jz/routingstudio/releases/latest) 下载 `RoutingStudio-<版本>-Windows-x64.msi` 和对应的 `.sha256` 文件。运行 `Get-FileHash .\RoutingStudio-<版本>-Windows-x64.msi -Algorithm SHA256`，确认散列一致后再安装。当前安装包没有 Authenticode 签名；散列校验不等同于签名。
+2. 在「配置」点击「一键导入」，或手动选择可信的 Clash YAML，再选择你信任的 [Mihomo](https://github.com/MetaCubeX/mihomo/releases) Windows 核心。若发现的是 Clash Verge Rev 原始配置，导入不会包含合并覆写。
+
+   ![RoutingStudio 配置页：左侧可导入 Clash 配置，右侧可选择 Mihomo 核心](docs/images/windows-configuration.png)
+
+3. 到「规则」设置匹配条件和出口，然后点击「启动代理」。在「代理地址」复制实际显示的入口，填进目标应用的 HTTP 或 SOCKS5 代理设置。
+
+   ![RoutingStudio 代理地址页：默认和独立应用入口均显示回环地址和复制按钮](docs/images/windows-proxy-addresses.png)
+
+以上截图来自演示工作区，端口、应用入口和配置文件名仅供示例。缺少 Microsoft Visual C++ x64 运行库时，请先从 Microsoft 安装。
 
 ## 构建与测试
 
@@ -26,8 +42,11 @@ flutter build windows --release --no-pub
 
 `dist` 包含 MSI 和 SHA‑256。需要复现联调时，把桥接程序、可信 Mihomo 核心和空测试目录路径传给 `dart run tool/bridge_smoke.dart`。测试快照来自隔离回环联调，不含真实用户配置；不要把运行中的工作区、测试日志或本地订阅加入版本库。
 
-## 发布与卸载
+## 卸载与维护
 
-- `main` 用于已验证的变更；发布标签使用 `vMAJOR.MINOR.PATCH`，须与 `pubspec.yaml` 一致。先验证本地构建和测试，再推送发布标签。GitHub Actions 从干净的 Windows 环境构建，在草稿里重新下载并核对 `.msi` 与 `.msi.sha256` 后才发布。不上传日常产物或本机编译的文件。
-- 通过「设置 → 应用 → 已安装的应用」卸载。卸载不清除独立工作区数据；不再需要时可手动删除 `%LOCALAPPDATA%\RoutingStudio\bridge\workspace`。绝不要删除 Clash 自己的配置目录。
-- 发行物包含第三方组件许可及通知。项目源码没有额外授予开源再分发许可。
+- 在 Windows「设置 → 应用 → 已安装的应用」中卸载。卸载会保留独立工作区数据；不用时可以手动删除 `%LOCALAPPDATA%\RoutingStudio\bridge\workspace`，不要删除 Clash 自己的配置。
+- 开发从 `feature/*` 或 `fix/*` 分支提交 PR，不直接推送 `main`。发布流程、验证要求和信息脱敏规则见 [贡献指南](CONTRIBUTING.md)。
+
+## 许可
+
+RoutingStudio 自有代码和文档按 [MIT](LICENSE) 许可发布。第三方组件各自保留原许可和声明，例如 [YamlDotNet](licenses/YamlDotNet-LICENSE.txt)。用户另行安装的 Mihomo 不由本项目分发，其许可不变。

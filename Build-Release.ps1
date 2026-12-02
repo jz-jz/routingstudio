@@ -50,7 +50,11 @@ try {
     Copy-Item -LiteralPath (Join-Path $bundle 'data') -Destination $runtime -Recurse
     Get-ChildItem -LiteralPath $bridge -File | Where-Object Extension -In '.dll', '.exe', '.json' |
         Copy-Item -Destination "$runtime\bridge"
-    Copy-Item -LiteralPath '.\README.md' -Destination $runtime
+    Copy-Item -LiteralPath '.\README.md', '.\CONTRIBUTING.md', '.\LICENSE' -Destination $runtime
+    $images = New-Item -ItemType Directory -Path "$runtime\docs\images"
+    foreach ($image in 'windows-rules.png', 'windows-configuration.png', 'windows-proxy-addresses.png') {
+        Copy-Item -LiteralPath (Join-Path '.\docs\images' $image) -Destination $images.FullName
+    }
     Copy-Item -LiteralPath '.\licenses\YamlDotNet-LICENSE.txt' -Destination "$runtime\licenses"
     $assets = Get-Content -LiteralPath '.\bridge\obj\project.assets.json' -Raw -Encoding UTF8 | ConvertFrom-Json
     $pack = $assets.project.frameworks.'net10.0'.downloadDependencies |
