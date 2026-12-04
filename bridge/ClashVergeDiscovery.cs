@@ -3,13 +3,13 @@ using RoutingStudio;
 using YamlDotNet.Core;
 using YamlDotNet.RepresentationModel;
 
-internal sealed record DetectedClashProfile(string Uid, Profile Profile, bool Generated);
+internal sealed record DetectedClashProfile(string Uid, Profile Profile, bool Generated, string SubscriptionName);
 
 internal static class ClashVergeDiscovery
 {
     private const string DirectoryName = "io.github.clash-verge-rev.clash-verge-rev";
 
-    internal static DetectedClashProfile Find()
+    internal static DetectedClashProfile Find(string workspaceId)
     {
         string roaming = Environment.GetEnvironmentVariable("APPDATA");
         if (string.IsNullOrEmpty(roaming) || !Path.IsPathFullyQualified(roaming))
@@ -36,8 +36,12 @@ internal static class ClashVergeDiscovery
             if (selected == null)
                 return null;
 
-            if (ReadCandidate(Path.Combine(home, "clash-verge.yaml")) is { } merged)
-                return new(uid, merged, true);
+            string subscriptionName = Scalar(selected, "type") == "remote"
+                ? Profile.DisplayName(Scalar(selected, "name"), "Clash Verge Rev 远程订阅")
+                : null;
+
+            if (ReadCandidate(Path.Combine(home, "clash-verge.yaml"), workspaceId) is { } merged)
+                return new(uid, merged, true, subscriptionName);
 
             string directory = Path.Combine(home, "profiles");
             string file = Scalar(selected, "file");
@@ -45,8 +49,8 @@ internal static class ClashVergeDiscovery
                 Path.GetExtension(file).ToLowerInvariant() is not (".yaml" or ".yml") ||
                 !OrdinaryDirectory(directory))
                 return null;
-            return ReadCandidate(Path.Combine(directory, file)) is { } original
-                ? new(uid, original, false)
+            return ReadCandidate(Path.Combine(directory, file), workspaceId) is { } original
+                ? new(uid, original, false, subscriptionName)
                 : null;
         }
         catch (Exception error) when (Unreadable(error))
@@ -55,13 +59,13 @@ internal static class ClashVergeDiscovery
         }
     }
 
-    private static Profile ReadCandidate(string path)
+    private static Profile ReadCandidate(string path, string workspaceId)
     {
         if (!OrdinaryFile(path))
             return null;
         try
         {
-            var profile = new Profile(path);
+            var profile = new Profile(path, workspaceId);
             return profile.RuleCount > 0 || profile.Policies.Length > 2 ? profile : null;
         }
         catch (Exception error) when (Unreadable(error))

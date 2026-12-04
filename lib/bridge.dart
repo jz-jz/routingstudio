@@ -56,7 +56,7 @@ class StudioBridge {
     _closed = true;
     for (final request in _pending.values) {
       request.completeError(
-        const BridgeFailure('工作区连接已关闭。请关闭其他正在运行的 RoutingStudio 后重试。'),
+        const BridgeFailure('工作区连接已中断，请重新打开 RoutingStudio。'),
       );
     }
     _pending.clear();

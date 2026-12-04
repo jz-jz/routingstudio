@@ -4,6 +4,7 @@
            Scope="perUser" InstallerVersion="500" Compressed="yes">
     <MajorUpgrade DowngradeErrorMessage="A newer version of RoutingStudio is already installed." />
     <MediaTemplate EmbedCab="yes" />
+    <Property Id="INSTALLFOLDER" Secure="yes" />
 
     <StandardDirectory Id="LocalAppDataFolder">
       <Directory Id="INSTALLFOLDER" Name="RoutingStudio" />

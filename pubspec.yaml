@@ -1,7 +1,7 @@
 name: routing_studio
 description: "RoutingStudio desktop network workbench."
 publish_to: 'none'
-version: 3.3.0+5
+version: 3.4.8+14
 
 environment:
   sdk: ^3.12.2
@@ -9,7 +9,8 @@ environment:
 dependencies:
   flutter:
     sdk: flutter
-  file_selector: ^1.1.0
+  file_selector_platform_interface: ^2.7.0
+  file_selector_windows: ^0.9.3+6
 
 dev_dependencies:
   flutter_test:

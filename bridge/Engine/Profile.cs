@@ -104,20 +104,38 @@ namespace RoutingStudio
         private readonly YamlMappingNode runtimeBase = new YamlMappingNode();
         internal readonly string Name;
         internal readonly string FilePath;
+        internal readonly string ContentFingerprint;
         internal readonly string RuntimeIssue;
         internal readonly string[] Policies;
+        internal readonly string[] ProxyProviderNames;
         internal int RuleCount { get { return importedRules.Children.Count; } }
 
-        internal Profile(string path)
+        internal IEnumerable<string> ReadRules(int offset, int limit) =>
+            importedRules.Children.Skip(offset).Take(limit).Select(rule =>
+            {
+                string text = ((YamlScalarNode)rule).Value;
+                return text.Length > 512 ? text.Substring(0, 512) + "…" : text;
+            });
+
+        internal static string DisplayName(string name, string fallback) =>
+            string.IsNullOrWhiteSpace(name) || name.Length > 128 || name.Contains("://") || name.Any(char.IsControl)
+                ? fallback : name.Trim();
+
+        internal Profile(string path, string workspaceId)
         {
             FilePath = Path.GetFullPath(path);
             Name = Path.GetFileName(FilePath);
-            if (new FileInfo(path).Length > 4 * 1024 * 1024)
-                throw new InvalidDataException("配置超过 4 MiB。");
-
             var stream = new YamlStream();
-            using (var reader = new StreamReader(path, new UTF8Encoding(false, true), true))
-                stream.Load(reader);
+            using (var file = File.OpenRead(FilePath))
+            {
+                if (file.Length > 4 * 1024 * 1024)
+                    throw new InvalidDataException("配置超过 4 MiB。");
+                using (var hash = SHA256.Create())
+                    ContentFingerprint = Convert.ToBase64String(hash.ComputeHash(file));
+                file.Position = 0;
+                using (var reader = new StreamReader(file, new UTF8Encoding(false, true), true))
+                    stream.Load(reader);
+            }
             if (stream.Documents.Count != 1 || !(stream.Documents[0].RootNode is YamlMappingNode))
                 throw new InvalidDataException("需要一个 Clash YAML 或 JSON 配置。");
 
@@ -140,7 +158,12 @@ namespace RoutingStudio
                 }
             }
             Policies = policies.Distinct(StringComparer.Ordinal).ToArray();
-            try { PrepareRuntime(); }
+            ProxyProviderNames = root.Children.TryGetValue(new YamlScalarNode("proxy-providers"), out var providers) &&
+                providers is YamlMappingNode mappedProviders
+                ? mappedProviders.Children.Keys.Select(key =>
+                    DisplayName((key as YamlScalarNode)?.Value, "未命名提供器")).Take(50).ToArray()
+                : Array.Empty<string>();
+            try { PrepareRuntime(workspaceId); }
             catch (InvalidDataException error) { RuntimeIssue = error.Message; }
         }
 
@@ -155,7 +178,7 @@ namespace RoutingStudio
             return sequence;
         }
 
-        private void PrepareRuntime()
+        private void PrepareRuntime(string workspaceId)
         {
             foreach (string key in new[] { "proxies", "proxy-groups", "hosts", "sub-rules", "geodata-mode",
                 "geodata-loader", "geosite-matcher", "geox-url", "ipv6" })
@@ -165,8 +188,8 @@ namespace RoutingStudio
                     runtimeBase.Add(key, value);
             }
 
-            AddProviders(runtimeBase, "proxy-providers");
-            AddProviders(runtimeBase, "rule-providers");
+            AddProviders(runtimeBase, "proxy-providers", workspaceId);
+            AddProviders(runtimeBase, "rule-providers", workspaceId);
             YamlNode inputDns;
             if (root.Children.TryGetValue(new YamlScalarNode("dns"), out inputDns))
             {
@@ -204,7 +227,8 @@ namespace RoutingStudio
             }
             var combined = new YamlSequenceNode(rules.Select(rule => new YamlScalarNode(
                 rule.Kind == RuleKind.Application
-                    ? "IN-NAME," + ProxyEndpoints.ListenerName(endpoints.Applications[rule.Target]) + "," + rule.Policy
+                    ? "OR,((IN-NAME," + ProxyEndpoints.ListenerName(endpoints.Applications[rule.Target]) +
+                        "),(PROCESS-NAME," + rule.Target + "))," + rule.Policy
                     : rule.Text)));
             string probe = "AND,((IP-CIDR,127.0.0.1/32,no-resolve),(DST-PORT," + endpoints.ProbePort + ")),DIRECT";
             combined.Children.Insert(0, new YamlScalarNode(probe));
@@ -216,7 +240,7 @@ namespace RoutingStudio
             return Serialize(result);
         }
 
-        private void AddProviders(YamlMappingNode result, string key)
+        private void AddProviders(YamlMappingNode result, string key, string workspaceId)
         {
             YamlNode value;
             if (!root.Children.TryGetValue(new YamlScalarNode(key), out value))
@@ -230,8 +254,8 @@ namespace RoutingStudio
             {
                 var provider = entry.Value as YamlMappingNode;
                 string type = provider == null ? null : Scalar(provider, "type");
-                if (type != "inline" && !(key == "rule-providers" && type == "http"))
-                    throw new InvalidDataException("此配置含有独立运行不支持的提供器。可以编辑和导出规则。运行前请使用包含内联节点的 Clash 配置。");
+                if (type != "inline" && type != "http")
+                    throw new InvalidDataException("仅支持内联或 HTTP(S) 节点和规则提供器。可以查看原规则；要启动，请改用不依赖外部本地文件的配置。");
                 var scoped = new YamlMappingNode();
                 foreach (var setting in provider.Children.Where(setting => setting.Key.ToString() != "path"))
                     scoped.Add(setting.Key, setting.Value);
@@ -243,7 +267,8 @@ namespace RoutingStudio
                         throw new InvalidDataException("HTTP 节点或规则集缺少有效的下载地址。");
                     using (var hash = SHA256.Create())
                     {
-                        string identity = key + "\n" + entry.Key + "\n" + url.AbsoluteUri;
+                        // 缓存按工作区和提供器内容隔离，认证头只参与哈希。
+                        string identity = workspaceId + "\n" + key + "\n" + entry.Key + "\n" + Serialize(scoped);
                         string fingerprint = BitConverter.ToString(hash.ComputeHash(Encoding.UTF8.GetBytes(identity))).Replace("-", "");
                         scoped.Add("path", "providers/" + fingerprint + ".yaml");
                     }

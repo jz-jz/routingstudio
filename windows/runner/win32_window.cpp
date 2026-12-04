@@ -2,6 +2,7 @@
 
 #include <dwmapi.h>
 #include <flutter_windows.h>
+#include <windowsx.h>
 
 #include "resource.h"
 
@@ -17,6 +18,11 @@ namespace {
 #endif
 
 constexpr const wchar_t kWindowClassName[] = L"FLUTTER_RUNNER_WIN32_WINDOW";
+
+// Windows 11 圆角首选项；旧版系统忽略此属性。
+constexpr DWORD kDwmWindowCornerPreference = 33;
+constexpr DWORD kDwmRoundCorners = 2;
+constexpr int kMinClientWidthDip = 320;
 
 /// Registry key for app theme preference.
 ///
@@ -51,6 +57,33 @@ void EnableFullDpiSupportIfAvailable(HWND hwnd) {
     enable_non_client_dpi_scaling(hwnd);
   }
   FreeLibrary(user32_module);
+}
+
+LRESULT ResizeHitTest(HWND window, LPARAM position) {
+  if (IsZoomed(window) || IsIconic(window)) {
+    return HTCLIENT;
+  }
+
+  RECT bounds{};
+  GetWindowRect(window, &bounds);
+  const POINT point{GET_X_LPARAM(position), GET_Y_LPARAM(position)};
+  if (!PtInRect(&bounds, point)) {
+    return HTNOWHERE;
+  }
+
+  const UINT dpi = GetDpiForWindow(window);
+  const int padding = GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+  const int width = GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi) + padding;
+  const int height = GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi) + padding;
+  const bool left = point.x < bounds.left + width;
+  const bool right = point.x >= bounds.right - width;
+  if (point.y < bounds.top + height) {
+    return left ? HTTOPLEFT : right ? HTTOPRIGHT : HTTOP;
+  }
+  if (point.y >= bounds.bottom - height) {
+    return left ? HTBOTTOMLEFT : right ? HTBOTTOMRIGHT : HTBOTTOM;
+  }
+  return left ? HTLEFT : right ? HTRIGHT : HTCLIENT;
 }
 
 }  // namespace
@@ -145,6 +178,11 @@ bool Win32Window::Create(const std::wstring& title,
   }
 
   UpdateTheme(window);
+  // 保留一个像素的 DWM 边框，用于系统阴影和圆角。
+  const MARGINS margins{0, 0, 0, 1};
+  DwmExtendFrameIntoClientArea(window, &margins);
+  DwmSetWindowAttribute(window, kDwmWindowCornerPreference, &kDwmRoundCorners,
+                        sizeof(kDwmRoundCorners));
 
   return OnCreate();
 }
@@ -179,6 +217,49 @@ Win32Window::MessageHandler(HWND hwnd,
                             WPARAM const wparam,
                             LPARAM const lparam) noexcept {
   switch (message) {
+    case WM_NCCALCSIZE: {
+      // 保留可缩放窗口样式和系统菜单，由 Flutter 绘制整个客户区。
+      RECT& client = wparam
+                         ? reinterpret_cast<NCCALCSIZE_PARAMS*>(lparam)->rgrc[0]
+                         : *reinterpret_cast<RECT*>(lparam);
+      if (IsZoomed(hwnd)) {
+        MONITORINFO monitor{};
+        monitor.cbSize = sizeof(monitor);
+        RECT visible{};
+        if (GetMonitorInfo(MonitorFromRect(&client, MONITOR_DEFAULTTONEAREST),
+                           &monitor) &&
+            IntersectRect(&visible, &client, &monitor.rcWork)) {
+          client = visible;
+        }
+      }
+      return 0;
+    }
+
+    case WM_NCACTIVATE:
+      return DefWindowProc(hwnd, message, wparam, -1);
+
+    case WM_NCHITTEST:
+      return ResizeHitTest(hwnd, lparam);
+
+    case WM_GETMINMAXINFO: {
+      auto* limits = reinterpret_cast<MINMAXINFO*>(lparam);
+      const LONG min_width = MulDiv(kMinClientWidthDip, GetDpiForWindow(hwnd),
+                                    USER_DEFAULT_SCREEN_DPI);
+      if (limits->ptMinTrackSize.x < min_width) {
+        limits->ptMinTrackSize.x = min_width;
+      }
+      MONITORINFO monitor{};
+      monitor.cbSize = sizeof(monitor);
+      if (GetMonitorInfo(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST),
+                         &monitor)) {
+        limits->ptMaxPosition = {monitor.rcWork.left - monitor.rcMonitor.left,
+                                 monitor.rcWork.top - monitor.rcMonitor.top};
+        limits->ptMaxSize = {monitor.rcWork.right - monitor.rcWork.left,
+                             monitor.rcWork.bottom - monitor.rcWork.top};
+      }
+      return 0;
+    }
+
     case WM_DESTROY:
       window_handle_ = nullptr;
       Destroy();
@@ -208,7 +289,7 @@ Win32Window::MessageHandler(HWND hwnd,
     }
 
     case WM_ACTIVATE:
-      if (child_content_ != nullptr) {
+      if (LOWORD(wparam) != WA_INACTIVE && child_content_ != nullptr) {
         SetFocus(child_content_);
       }
       return 0;
@@ -218,10 +299,11 @@ Win32Window::MessageHandler(HWND hwnd,
       return 0;
   }
 
-  return DefWindowProc(window_handle_, message, wparam, lparam);
+  return DefWindowProc(hwnd, message, wparam, lparam);
 }
 
 void Win32Window::Destroy() {
+  DetachChildContent();
   OnDestroy();
 
   if (window_handle_) {
@@ -238,15 +320,75 @@ Win32Window* Win32Window::GetThisFromHandle(HWND const window) noexcept {
       GetWindowLongPtr(window, GWLP_USERDATA));
 }
 
-void Win32Window::SetChildContent(HWND content) {
-  child_content_ = content;
+bool Win32Window::SetChildContent(HWND content) {
+  DetachChildContent();
   SetParent(content, window_handle_);
+  if (GetParent(content) != window_handle_) {
+    return false;
+  }
+  child_wnd_proc_ = reinterpret_cast<WNDPROC>(SetWindowLongPtr(
+      content, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(ChildWndProc)));
+  if (!child_wnd_proc_) {
+    return false;
+  }
+  child_content_ = content;
   RECT frame = GetClientArea();
 
   MoveWindow(content, frame.left, frame.top, frame.right - frame.left,
              frame.bottom - frame.top, true);
 
   SetFocus(child_content_);
+  return true;
+}
+
+void Win32Window::DetachChildContent() {
+  if (child_content_) {
+    SetWindowLongPtr(child_content_, GWLP_WNDPROC,
+                     reinterpret_cast<LONG_PTR>(child_wnd_proc_));
+    child_content_ = nullptr;
+    child_wnd_proc_ = nullptr;
+  }
+}
+
+LRESULT CALLBACK Win32Window::ChildWndProc(HWND window, UINT message,
+                                         WPARAM wparam, LPARAM lparam) noexcept {
+  const HWND parent = GetParent(window);
+  auto* host = GetThisFromHandle(parent);
+  const WNDPROC original = host->child_wnd_proc_;
+
+  if (message == WM_NCHITTEST && ResizeHitTest(parent, lparam) != HTCLIENT) {
+    // 同一线程的父窗口会收到边缘命中，客户区内仍由 Flutter 处理指针。
+    return HTTRANSPARENT;
+  }
+  // 键盘焦点在子窗口，系统菜单命令仍由顶层窗口处理。
+  if ((message == WM_SYSKEYDOWN || message == WM_SYSCHAR) &&
+      wparam == VK_SPACE && (HIWORD(lparam) & KF_ALTDOWN)) {
+    if (message == WM_SYSKEYDOWN && !(HIWORD(lparam) & KF_REPEAT)) {
+      PostMessage(parent, WM_SYSCOMMAND, SC_KEYMENU, VK_SPACE);
+    }
+    return 0;
+  }
+  if (message == WM_NCDESTROY) {
+    host->DetachChildContent();
+  }
+  return CallWindowProc(original, window, message, wparam, lparam);
+}
+
+void Win32Window::StartDragging() {
+  if (!child_content_ || GetCapture() != child_content_) {
+    return;
+  }
+  POINT cursor{};
+  if (!GetCursorPos(&cursor)) {
+    return;
+  }
+  POINT child_point = cursor;
+  ScreenToClient(child_content_, &child_point);
+  // 系统移动循环会接管鼠标抬起事件，先结束 Flutter 的拖动手势。
+  SendMessage(child_content_, WM_LBUTTONUP, 0,
+              MAKELPARAM(child_point.x, child_point.y));
+  PostMessage(window_handle_, WM_NCLBUTTONDOWN, HTCAPTION,
+              MAKELPARAM(cursor.x, cursor.y));
 }
 
 RECT Win32Window::GetClientArea() {

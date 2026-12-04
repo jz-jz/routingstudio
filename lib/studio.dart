@@ -1,21 +1,28 @@
 import 'dart:math' as math;
 
-import 'package:file_selector/file_selector.dart';
+import 'package:file_selector_platform_interface/file_selector_platform_interface.dart';
+import 'package:file_selector_windows/file_selector_windows.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import 'bridge.dart';
+import 'routing_design.dart';
+import 'window_chrome.dart';
 
 part 'studio_components.dart';
+part 'studio_apps.dart';
+part 'studio_accounts.dart';
+part 'studio_connections.dart';
+part 'studio_feedback.dart';
 
-const paper = Color(0xfff5f6f9);
-const surface = Colors.white;
-const ink = Color(0xff181d2b);
-const gray = Color(0xff566075);
-const hairline = Color(0xffe0e4ee);
-const controlOutline = Color(0xff6b7589);
-const accent = Color(0xff3b4fcb);
-const accentWash = Color(0xffeef0ff);
+const paper = routingCanvas;
+const surface = routingSurface;
+const ink = routingInk;
+const gray = routingMuted;
+const hairline = routingBorder;
+const accent = routingAccent;
+const accentWash = routingAccentWash;
 const caution = Color(0xff9e342a);
 const green = Color(0xff196746);
 const routeKinds = ['应用入口', '域名后缀', 'IP ＋ 端口'];
@@ -28,40 +35,7 @@ const icons = [
 ];
 typedef StudioCommand = Future<String?> Function(String, [Json]);
 
-ThemeData studioTheme() => ThemeData(
-  useMaterial3: true,
-  scaffoldBackgroundColor: paper,
-  colorScheme: ColorScheme.fromSeed(seedColor: accent).copyWith(
-    primary: accent,
-    surface: surface,
-    onSurface: ink,
-    outline: controlOutline,
-    outlineVariant: hairline,
-    error: caution,
-  ),
-  fontFamily: 'Segoe UI',
-  fontFamilyFallback: const ['Microsoft YaHei UI', 'Noto Sans CJK SC'],
-  inputDecorationTheme: InputDecorationTheme(
-    filled: true,
-    fillColor: surface,
-    border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
-    focusedBorder: OutlineInputBorder(
-      borderRadius: BorderRadius.circular(10),
-      borderSide: const BorderSide(color: accent, width: 2),
-    ),
-    helperMaxLines: 2,
-  ),
-  dividerTheme: const DividerThemeData(color: hairline),
-  filledButtonTheme: FilledButtonThemeData(
-    style: FilledButton.styleFrom(
-      backgroundColor: accent,
-      foregroundColor: Colors.white,
-      minimumSize: const Size(0, 43),
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
-    ),
-  ),
-);
+ThemeData studioTheme() => routingTheme(desktop: true);
 
 class Studio extends StatefulWidget {
   const Studio({
@@ -71,6 +45,8 @@ class Studio extends StatefulWidget {
     required this.snapshot,
     required this.working,
     required this.command,
+    this.readClashRules,
+    this.readApplications,
     this.platformNotice,
   });
   final int page;
@@ -78,6 +54,8 @@ class Studio extends StatefulWidget {
   final Json snapshot;
   final bool working;
   final StudioCommand command;
+  final Future<List<String>> Function(int)? readClashRules;
+  final Future<List<Json>> Function()? readApplications;
   final String? platformNotice;
 
   @override
@@ -87,20 +65,33 @@ class Studio extends StatefulWidget {
 class _StudioState extends State<Studio> {
   int selected = 0;
   bool onlyFailures = false;
+  _ConnectionMode connectionMode = _ConnectionMode.records;
+  final connectionSearch = TextEditingController();
+  final logSearch = TextEditingController();
+  String get connectionQuery => connectionSearch.text.toLowerCase();
   final pageStorage = PageStorageBucket();
   Json get data => widget.snapshot;
-  bool get idle =>
-      !widget.working &&
-      data['busy'] != true &&
-      data['running'] != true &&
-      widget.platformNotice == null;
-  bool get editable => idle && data['profile'] != null;
+  bool get running => data['running'] == true;
+  bool get checkingExit => data['checkingExit'] == true;
+  bool get canChange =>
+      !widget.working && data['busy'] != true && widget.platformNotice == null;
+  bool get rulesBlocked => data['rulesRestoreIssue'] != null;
+  bool get editable => canChange && data['profile'] != null && !rulesBlocked;
+
+  @override
+  void dispose() {
+    connectionSearch.dispose();
+    logSearch.dispose();
+    super.dispose();
+  }
+
   List<Json> rows(String key) => (data[key] as List? ?? const []).cast<Json>();
   String get runtimeStatus => switch (data) {
     _ when widget.platformNotice != null => '不可用',
     _ when data.isEmpty => '正在读取',
     {'busy': true, 'status': final String status} => status,
     {'running': true} => '代理运行中',
+    _ when rulesBlocked => '规则待恢复',
     {'canStart': true} => '代理已停止',
     _ => '待配置',
   };
@@ -125,25 +116,49 @@ class _StudioState extends State<Studio> {
                 narrow: narrow,
                 showWorkspaceLabel: bounds.maxWidth >= 840,
                 navigate: widget.onNavigate,
+                running: data.isEmpty ? null : running,
               ),
               _RuntimeBar(
                 narrow: narrow,
-                running: data['running'] == true,
+                running: running,
                 status: runtimeStatus,
                 profile: data['profile'] as String?,
-                addresses: data['running'] == true && widget.page != 1
+                addresses: running && !narrow && widget.page != 1
                     ? () => widget.onNavigate(1)
                     : null,
                 action: _runtimeAction(),
               ),
+              if (running && data['pendingChanges'] == true) _applyBar(padding),
+              if (checkingExit && widget.page == 1)
+                Padding(
+                  padding: EdgeInsets.fromLTRB(padding, 8, padding, 0),
+                  child: const _Notice('正在检测出口 IP…'),
+                ),
+              if (widget.page == 2)
+                Padding(
+                  padding: EdgeInsets.fromLTRB(padding, 12, padding, 0),
+                  child: Center(
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 1120),
+                      child: SizedBox(
+                        width: double.infinity,
+                        child: _connectionTabs(),
+                      ),
+                    ),
+                  ),
+                ),
               Expanded(
                 child: PageStorage(
                   bucket: pageStorage,
                   child: SingleChildScrollView(
-                    key: PageStorageKey('page-${widget.page}'),
+                    key: PageStorageKey(
+                      widget.page == 2
+                          ? 'page-2-${connectionMode.name}'
+                          : 'page-${widget.page}',
+                    ),
                     padding: EdgeInsets.fromLTRB(
                       padding,
-                      narrow ? 16 : 23,
+                      widget.page == 2 ? 13 : (narrow ? 16 : 23),
                       padding,
                       32,
                     ),
@@ -160,7 +175,11 @@ class _StudioState extends State<Studio> {
                               )
                             else if (data['warning'] == true &&
                                 (data['message'] as String?)?.isNotEmpty ==
-                                    true)
+                                    true &&
+                                !(widget.page == 0 &&
+                                    rulesBlocked &&
+                                    data['message'] ==
+                                        data['rulesRestoreIssue']))
                               Padding(
                                 padding: const EdgeInsets.only(bottom: 16),
                                 child: _Notice(
@@ -206,10 +225,10 @@ class _StudioState extends State<Studio> {
 
   Widget _runtimeAction() {
     final busy = data['busy'] == true;
-    final running = data['running'] == true;
     final canStart = data['canStart'] == true;
     final canCancel = data['canCancel'] == true;
     final setup = !busy && !running && !canStart && data.isNotEmpty;
+    if (setup && widget.page == 3) return const SizedBox(height: 40);
     return FilledButton.icon(
       key: const ValueKey('runtime'),
       style: FilledButton.styleFrom(
@@ -221,11 +240,11 @@ class _StudioState extends State<Studio> {
       onPressed:
           widget.working ||
               widget.platformNotice != null ||
-              (!canStart && !canCancel && !running && !setup)
+              (busy ? !canCancel : !canStart && !running && !setup)
           ? null
           : () {
               if (setup) {
-                widget.onNavigate(3);
+                widget.onNavigate(rulesBlocked ? 0 : 3);
               } else {
                 _perform(
                   busy
@@ -237,29 +256,55 @@ class _StudioState extends State<Studio> {
               }
             },
       icon: Icon(
-        running
-            ? Icons.stop_rounded
-            : busy
+        busy
             ? Icons.close_rounded
+            : running
+            ? Icons.stop_rounded
             : setup
             ? Icons.arrow_forward_rounded
             : Icons.play_arrow_rounded,
         size: 19,
       ),
       label: Text(
-        running
-            ? '停止代理'
-            : busy
+        busy
             ? (canCancel ? '取消操作' : '处理中')
+            : running
+            ? '停止代理'
             : setup
-            ? '前往配置'
+            ? (rulesBlocked ? '恢复规则' : '前往配置')
+            : data['dirty'] == true
+            ? '保存并启动'
             : '启动代理',
       ),
     );
   }
 
+  Widget _applyBar(double padding) => ColoredBox(
+    color: accentWash,
+    child: Padding(
+      padding: EdgeInsets.symmetric(horizontal: padding, vertical: 4),
+      child: Row(
+        children: [
+          Expanded(
+            child: Semantics(
+              liveRegion: true,
+              child: const Text('有变更待应用，代理继续运行。'),
+            ),
+          ),
+          const SizedBox(width: 8),
+          FilledButton(
+            key: const ValueKey('apply-changes'),
+            onPressed: canChange ? () => _perform('apply') : null,
+            child: const Text('保存并应用'),
+          ),
+        ],
+      ),
+    ),
+  );
+
   Widget _rules(bool narrow) {
     final rules = rows('rules');
+    final clash = data['clash'] as Json?;
     final current = rules.isEmpty ? -1 : math.min(selected, rules.length - 1);
     final list = Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -304,7 +349,7 @@ class _StudioState extends State<Studio> {
         _Section(
           title: '分流规则',
           caption:
-              '${rules.length} 条 · 按顺序匹配${data['dirty'] == true ? ' · 未保存' : ''}',
+              '${rules.length} 条自定义 · ${clash?['ruleCount'] ?? 0} 条导入${data['dirty'] == true ? ' · 有修改' : ''}',
           action: FilledButton.icon(
             key: const ValueKey('new-rule'),
             onPressed: editable ? () => _edit(-1) : null,
@@ -312,29 +357,47 @@ class _StudioState extends State<Studio> {
             label: const Text('新建规则'),
           ),
         ),
+        const SizedBox(height: 14),
+        if (data['rulesRestoreIssue'] case final String issue) ...[
+          _Notice(issue, warning: true),
+          const SizedBox(height: 10),
+        ],
+        _RoutingFeedback(
+          data: data,
+          onConnections: () => _viewConnections(),
+          onAddresses: () => widget.onNavigate(1),
+          copy: _copy,
+        ),
         if (data['profile'] != null) ...[
           const SizedBox(height: 7),
           Wrap(
             spacing: narrow ? 0 : 6,
             children: [
+              OutlinedButton.icon(
+                key: const ValueKey('choose-application'),
+                onPressed: editable ? _newApplicationRule : null,
+                icon: const Icon(Icons.apps_rounded, size: 18),
+                label: const Text('选择应用'),
+              ),
               Tooltip(
                 message: data['dirty'] == true ? '先保存当前修改' : '打开本地规则文件',
                 child: TextButton(
-                  onPressed: editable && data['dirty'] != true
+                  onPressed:
+                      canChange &&
+                          data['profile'] != null &&
+                          data['dirty'] != true
                       ? _openRules
                       : null,
-                  child: const Text('打开规则'),
+                  child: Text(rulesBlocked ? '重新打开规则' : '打开规则'),
                 ),
               ),
-              TextButton(
-                onPressed:
-                    data['dirty'] == true &&
-                        !widget.working &&
-                        data['busy'] != true
-                    ? _saveRules
-                    : null,
-                child: const Text('保存规则'),
-              ),
+              if (!running)
+                TextButton(
+                  onPressed: editable && data['dirty'] == true
+                      ? _saveRules
+                      : null,
+                  child: const Text('保存规则'),
+                ),
               TextButton(
                 onPressed:
                     rules.isNotEmpty && !widget.working && data['busy'] != true
@@ -346,6 +409,10 @@ class _StudioState extends State<Studio> {
           ),
         ],
         const SizedBox(height: 17),
+        if (clash != null && rules.isEmpty) ...[
+          _clashRuleSummary(clash),
+          const SizedBox(height: 12),
+        ],
         if (narrow || current < 0)
           list
         else
@@ -357,7 +424,61 @@ class _StudioState extends State<Studio> {
               SizedBox(width: 268, child: _inspector(current, rules)),
             ],
           ),
+        if (clash != null && rules.isNotEmpty) ...[
+          const SizedBox(height: 12),
+          _clashRuleSummary(clash),
+        ],
       ],
+    );
+  }
+
+  Widget _clashRuleSummary(Json clash) {
+    final count = clash['ruleCount'] as int;
+    final read = widget.readClashRules;
+    final preview = (clash['rulePreview'] as List? ?? const []).cast<String>();
+    return _Panel(
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              const Icon(Icons.rule_folder_outlined, size: 20, color: accent),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  'Clash 原规则 · $count 条',
+                  style: const TextStyle(fontWeight: FontWeight.w700),
+                ),
+              ),
+              if (count > 0 && read != null)
+                TextButton(
+                  onPressed: () => showDialog<void>(
+                    context: context,
+                    builder: (_) => _ImportedClashRulesDialog(
+                      ruleCount: count,
+                      readPage: read,
+                    ),
+                  ),
+                  child: const Text('查看 Clash 原规则'),
+                ),
+            ],
+          ),
+          for (final (index, rule) in preview.indexed)
+            Padding(
+              padding: const EdgeInsets.only(top: 3),
+              child: Tooltip(
+                message: rule,
+                child: Text(
+                  '${index + 1}. $rule',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(fontSize: 12, color: gray),
+                ),
+              ),
+            ),
+        ],
+      ),
     );
   }
 
@@ -447,6 +568,12 @@ class _StudioState extends State<Studio> {
             ),
           ),
           _PathNode('配置的出口', rule['policy'] as String, endpoint: true),
+          const SizedBox(height: 8),
+          TextButton.icon(
+            onPressed: () => _viewConnections(rule['target'] as String),
+            icon: const Icon(Icons.fact_check_outlined, size: 17),
+            label: const Text('检查这条规则'),
+          ),
           const SizedBox(height: 15),
           const Divider(height: 1),
           const SizedBox(height: 9),
@@ -484,11 +611,6 @@ class _StudioState extends State<Studio> {
               ),
             ],
           ),
-          if (data['running'] == true)
-            const Text(
-              '停止代理后可修改规则。',
-              style: TextStyle(color: gray, fontSize: 12),
-            ),
         ],
       ),
     );
@@ -499,11 +621,21 @@ class _StudioState extends State<Studio> {
     children: [
       _Section(
         title: '代理地址',
-        caption: data['running'] == true
-            ? '复制地址，填入目标应用的 HTTP 或 SOCKS5 代理设置。本工具不接管系统流量。'
+        caption: running
+            ? '复制当前地址，填入目标应用的 HTTP 或 SOCKS5 代理设置。'
             : '代理未运行。启动后才能在目标应用中使用这些本机地址。',
       ),
       const SizedBox(height: 13),
+      const _Notice(
+        '默认浏览器不会自动接入。检测只反映所选入口的出口，不能证明浏览器已接入。'
+        '自定义规则或 Clash 原规则选中 DIRECT（直连）时，出口 IP 也可能与本机相同。检测不会修改系统代理。\n'
+        '$_exitCheckDisclosure',
+      ),
+      const SizedBox(height: 10),
+      if (data['exitCheck'] case final Json result) ...[
+        _ExitCheckResult(result),
+        const SizedBox(height: 8),
+      ],
       if (rows('addresses').isEmpty)
         const _Empty(
           icon: Icons.lan_outlined,
@@ -511,14 +643,27 @@ class _StudioState extends State<Studio> {
           description: '导入配置并启动 Windows 工作区后，可在这里查看本机代理入口。',
         ),
       for (final address in rows('addresses')) ...[
-        _Panel(
-          padding: const EdgeInsets.fromLTRB(16, 12, 9, 12),
-          child: Row(
+        _addressCard(address),
+        const SizedBox(height: 8),
+      ],
+    ],
+  );
+
+  Widget _addressCard(Json address) {
+    final entry = address['key'] as String?;
+    final name = entry ?? '默认入口';
+    final port = address['port'] as int;
+    final activePort = running ? address['activePort'] as int : 0;
+    final activeAddress = '127.0.0.1:$activePort';
+    return _Panel(
+      padding: const EdgeInsets.fromLTRB(16, 12, 9, 12),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
             children: [
               _TileIcon(
-                address['key'] == null
-                    ? Icons.hub_outlined
-                    : Icons.apps_rounded,
+                entry == null ? Icons.hub_outlined : Icons.apps_rounded,
               ),
               const SizedBox(width: 13),
               Expanded(
@@ -526,70 +671,165 @@ class _StudioState extends State<Studio> {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Tooltip(
-                      message: address['key'] as String? ?? '默认入口',
+                      message: name,
                       child: Text(
-                        address['key'] as String? ?? '默认入口',
+                        name,
                         maxLines: 2,
                         overflow: TextOverflow.ellipsis,
                         style: const TextStyle(fontWeight: FontWeight.w700),
                       ),
                     ),
                     Text(
-                      address['port'] == 0
-                          ? '首次启动时分配'
-                          : '127.0.0.1:${address['port']}',
+                      running
+                          ? activePort == 0
+                                ? '入口尚未生效'
+                                : activeAddress
+                          : port == 0
+                          ? '启动时自动分配'
+                          : '127.0.0.1:$port',
                       style: const TextStyle(color: gray),
                     ),
+                    if (running && (activePort == 0 || activePort != port))
+                      Text(
+                        '待应用端口：${port == 0 ? '自动分配' : port}',
+                        style: const TextStyle(color: accent),
+                      ),
                   ],
                 ),
               ),
-              if (address['port'] != 0 && data['running'] == true)
-                TextButton(
-                  onPressed: () => _copy('127.0.0.1:${address['port']}'),
-                  child: const Text('复制地址'),
-                ),
               IconButton(
                 tooltip: '更改端口',
-                onPressed: idle ? () => _port(address) : null,
+                onPressed: canChange ? () => _port(address) : null,
                 icon: const Icon(Icons.settings_outlined),
               ),
             ],
           ),
+          if (activePort != 0)
+            Wrap(
+              alignment: WrapAlignment.end,
+              spacing: 8,
+              runSpacing: 4,
+              children: [
+                TextButton(
+                  onPressed: () => _copy(activeAddress),
+                  child: const Text('复制地址'),
+                ),
+                OutlinedButton.icon(
+                  key: ValueKey('check-exit-${entry ?? 'default'}'),
+                  onPressed: canChange && !checkingExit
+                      ? () => _perform('checkExit', {'value': entry})
+                      : null,
+                  icon: const Icon(Icons.public, size: 16),
+                  label: const Text('检测出口 IP'),
+                ),
+              ],
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _connectionTabs() => Wrap(
+    spacing: 8,
+    runSpacing: 4,
+    children: [
+      for (final mode in _ConnectionMode.values)
+        ChoiceChip(
+          key: ValueKey(mode.tabKey),
+          label: Text(mode.label),
+          selected: connectionMode == mode,
+          onSelected: (_) => setState(() => connectionMode = mode),
         ),
-        const SizedBox(height: 8),
-      ],
     ],
   );
 
-  Widget _connections() {
+  Widget _connections() => switch (connectionMode) {
+    _ConnectionMode.live => _LiveConnections(
+      connections: rows('activeConnections'),
+      issue: data['connectionsIssue'] as String?,
+      monitoring: data['monitoringConnections'] == true,
+      stale: data['connectionsStale'] == true,
+      running: running,
+      probe: _connectionProbe(),
+    ),
+    _ConnectionMode.records => _connectionRecords(),
+    _ConnectionMode.logs => _RuntimeLogs(
+      logs: rows('logs'),
+      search: logSearch,
+      copy: _copyText,
+    ),
+  };
+
+  Widget? _connectionProbe() {
+    if (!running ||
+        !rows('addresses').any(
+          (address) =>
+              address['key'] == null && (address['activePort'] as int) != 0,
+        )) {
+      return null;
+    }
+    return _ConnectionProbe(
+      onCheck: canChange && !checkingExit
+          ? () {
+              widget.onNavigate(1);
+              _perform('checkExit', const {'value': null});
+            }
+          : null,
+    );
+  }
+
+  Widget _connectionRecords() {
     final all = rows('records');
     final failures = all.where((item) => item['problem'] != null).toList();
-    final shown = onlyFailures ? failures : all;
+    final shown = (onlyFailures ? failures : all)
+        .where(
+          (item) =>
+              '${item['target']} ${item['matchedRule'] ?? ''} ${item['outlet']}'
+                  .toLowerCase()
+                  .contains(connectionQuery),
+        )
+        .toList();
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         _Section(
           title: '连接记录',
-          caption: '${all.length} 条记录 · ${failures.length} 条失败 · 只保存在当前会话',
+          caption:
+              '${data['running'] == true ? '本次会话' : '上次会话（代理已停止）'} · ${all.length} 条 · ${failures.length} 条拦截或失败',
           action: FilterChip(
-            label: const Text('仅失败'),
+            label: const Text('仅拦截/失败'),
             selected: onlyFailures,
             onSelected: (value) => setState(() => onlyFailures = value),
           ),
         ),
         const SizedBox(height: 13),
+        const Text('核对访问目标、命中规则与实际出口。出现记录才说明该流量进入了代理核心。'),
+        const SizedBox(height: 10),
+        TextField(
+          key: const ValueKey('connection-search'),
+          controller: connectionSearch,
+          decoration: const InputDecoration(
+            labelText: '搜索目标、规则或出口',
+            prefixIcon: Icon(Icons.search_rounded),
+          ),
+          onChanged: (_) => setState(() {}),
+        ),
+        const SizedBox(height: 12),
         if (shown.isEmpty)
           _Empty(
             icon: icons[2],
-            title: all.isNotEmpty ? '没有失败记录' : '尚无连接记录',
+            title: all.isNotEmpty ? '没有符合筛选的连接' : '尚无连接记录',
             description: all.isNotEmpty
-                ? '当前会话已有连接，未记录到失败。'
+                ? '可修改搜索内容或关闭「仅拦截/失败」。'
                 : data['running'] == true
-                ? '把本机代理地址填入目标应用后，再从该应用发起连接。'
-                : '启动代理并给目标应用配置代理地址后，再发起连接。',
+                ? '把本机代理地址填入目标应用后，再从该应用发起连接。$_connectionScope'
+                : '启动代理并给目标应用配置代理地址后，再发起连接。$_connectionScope',
             action: switch ((all.isNotEmpty, data['running'] == true)) {
               (true, _) => TextButton(
-                onPressed: () => setState(() => onlyFailures = false),
+                onPressed: () => setState(() {
+                  onlyFailures = false;
+                  connectionSearch.clear();
+                }),
                 child: const Text('查看全部连接'),
               ),
               (false, true) => TextButton(
@@ -599,6 +839,7 @@ class _StudioState extends State<Studio> {
               _ => null,
             },
           ),
+        if (all.isEmpty) ?_connectionProbe(),
         for (final item in shown)
           Padding(
             padding: const EdgeInsets.only(bottom: 7),
@@ -627,6 +868,12 @@ class _StudioState extends State<Studio> {
                           overflow: TextOverflow.ellipsis,
                           style: const TextStyle(color: gray),
                         ),
+                        Text(
+                          '命中：${_matchedRuleLabel(item['matchedRule'] as String?)}',
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(color: ink, fontSize: 12),
+                        ),
                       ],
                     ),
                   ),
@@ -634,9 +881,9 @@ class _StudioState extends State<Studio> {
                   ConstrainedBox(
                     constraints: const BoxConstraints(maxWidth: 112),
                     child: Tooltip(
-                      message: item['problem'] as String? ?? '已连接',
+                      message: item['problem'] as String? ?? '核心已将此连接交给显示的出口',
                       child: _Chip(
-                        item['problem'] as String? ?? '已连接',
+                        item['problem'] as String? ?? '已转发',
                         warning: item['problem'] != null,
                       ),
                     ),
@@ -651,87 +898,142 @@ class _StudioState extends State<Studio> {
 
   Widget _configuration(bool narrow) {
     final ready = widget.platformNotice == null && data.isNotEmpty;
-    final canImport = ready && idle;
+    final canImport = ready && canChange;
     final detected = data['detectedClash'] as Json?;
-    final cards = [
-      _setting(
-        '01',
-        'Clash 配置',
-        data['profile'] as String? ?? '尚未导入',
-        data['issue'] as String? ?? '读取本地配置，不改动原文件。',
-        Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            if (ready) ...[
-              _Notice(
-                detected == null
-                    ? '未在 Clash Verge Rev 默认目录检测到当前配置，可以手动选择文件。'
-                    : detected['generated'] == true
-                    ? '已检测到 Clash Verge Rev 当前生效的合并配置。'
-                    : '已检测到 Clash Verge Rev 当前选中的原始配置，不包含合并覆写。',
+    final preview = data['clashImportPreview'] as Json?;
+    final clash = data['clash'] as Json?;
+    final clashCard = _setting(
+      Icons.description_outlined,
+      'Clash 配置',
+      data['profile'] as String? ?? '尚未导入',
+      data['issue'] as String? ?? '读取本地配置，不改动原文件。',
+      Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          if (clash != null) ...[
+            Text(
+              '订阅来源：${clash['subscriptionName'] ?? '未关联，仅导入本地配置'}',
+              style: const TextStyle(fontWeight: FontWeight.w600),
+            ),
+            const Text('只记录 Clash 订阅名称，不刷新原订阅。'),
+            if ((clash['proxyProviderNames'] as List).isNotEmpty)
+              Text(
+                'YAML 节点提供器：${(clash['proxyProviderNames'] as List).join('、')}',
               ),
-              if (detected?['issue'] case final String issue) ...[
-                const SizedBox(height: 6),
-                _Notice(issue, warning: true),
-              ],
-              if (data['running'] == true) ...[
-                const SizedBox(height: 6),
-                const Text(
-                  '停止 RoutingStudio 代理后可导入。',
-                  style: TextStyle(color: gray),
-                ),
-              ],
-              const SizedBox(height: 10),
+            TextButton(
+              onPressed: () => widget.onNavigate(0),
+              child: Text('已导入 ${clash['ruleCount']} 条原规则 · 前往规则'),
+            ),
+            const Divider(),
+          ],
+          if (ready) ...[
+            _Notice(
+              detected == null
+                  ? '未在 Clash Verge Rev 默认目录检测到当前配置，可以手动选择文件。'
+                  : detected['generated'] == true
+                  ? '已检测到 Clash Verge Rev 当前生效的合并配置。'
+                  : '已检测到 Clash Verge Rev 当前选中的原始配置，不包含合并覆写。',
+            ),
+            if (detected?['issue'] case final String issue) ...[
+              const SizedBox(height: 6),
+              _Notice(issue, warning: true),
             ],
+            if (running) ...[
+              const SizedBox(height: 6),
+              const Text(
+                '导入后点击「保存并应用」即可生效，当前代理继续运行。',
+                style: TextStyle(color: gray),
+              ),
+            ],
+            const SizedBox(height: 10),
+          ],
+          Wrap(
+            spacing: 6,
+            runSpacing: 4,
+            children: [
+              if (detected != null)
+                OutlinedButton(
+                  key: const ValueKey('import-clash'),
+                  onPressed: canImport ? () => _perform('importClash') : null,
+                  child: const Text('预览本机配置'),
+                ),
+              OutlinedButton(
+                onPressed: canImport
+                    ? () => _pick(
+                        'profile',
+                        const XTypeGroup(
+                          label: 'Clash 配置',
+                          extensions: ['yaml', 'yml', 'json'],
+                        ),
+                      )
+                    : null,
+                child: const Text('手动选文件'),
+              ),
+              if (ready)
+                TextButton(
+                  key: const ValueKey('detect-clash'),
+                  onPressed: canImport ? () => _perform('detectClash') : null,
+                  child: const Text('重新检测'),
+                ),
+            ],
+          ),
+          if (preview != null) ...[
+            const SizedBox(height: 12),
+            const Divider(),
+            const SizedBox(height: 12),
+            ClashImportReview(
+              outlets: preview['outlets'] as int,
+              rules: preview['rules'] as int,
+              replacing: data['profile'] != null,
+            ),
+            if (preview['subscriptionName'] case final String source)
+              Text('订阅来源：$source'),
+            if (preview['issue'] case final String issue)
+              _Notice(issue, warning: true)
+            else
+              const Text(
+                '导入只读取本地配置。启动、应用或校验时，核心可能访问配置中声明的节点和规则集地址。',
+                style: TextStyle(color: gray),
+              ),
+            const SizedBox(height: 14),
             Wrap(
               spacing: 6,
               runSpacing: 4,
               children: [
-                if (detected != null)
-                  FilledButton(
-                    key: const ValueKey('import-clash'),
-                    onPressed: canImport ? () => _perform('importClash') : null,
-                    child: const Text('一键导入'),
-                  ),
-                OutlinedButton(
+                FilledButton(
                   onPressed: canImport
-                      ? () => _pick(
-                          'profile',
-                          const XTypeGroup(
-                            label: 'Clash 配置',
-                            extensions: ['yaml', 'yml', 'json'],
-                          ),
-                        )
+                      ? () => _perform('confirmClashImport')
                       : null,
-                  child: const Text('手动选文件'),
+                  child: const Text('确认导入'),
                 ),
-                if (ready)
-                  TextButton(
-                    key: const ValueKey('detect-clash'),
-                    onPressed: canImport ? () => _perform('detectClash') : null,
-                    child: const Text('重新检测'),
-                  ),
+                TextButton(
+                  onPressed: canImport
+                      ? () => _perform('discardClashImport')
+                      : null,
+                  child: const Text('取消预览'),
+                ),
               ],
             ),
           ],
-        ),
+        ],
       ),
-      _setting(
-        '02',
-        'Mihomo 核心',
-        data['core'] as String? ?? '尚未选择',
-        '选择你信任的 Windows 核心程序。',
-        OutlinedButton(
-          onPressed: canImport
-              ? () => _pick(
-                  'core',
-                  const XTypeGroup(label: 'Mihomo 程序', extensions: ['exe']),
-                )
-              : null,
-          child: const Text('选择核心'),
-        ),
+    );
+    final coreCard = _setting(
+      Icons.memory_outlined,
+      'Mihomo 核心',
+      data['core'] as String? ?? '尚未选择',
+      '负责匹配规则并实际转发。可自动找到已安装的 Clash Verge 核心，使用独立进程运行。'
+          '更换核心需要先停止代理。',
+      OutlinedButton(
+        onPressed: canImport && !running
+            ? () => _pick(
+                'core',
+                const XTypeGroup(label: 'Mihomo 程序', extensions: ['exe']),
+              )
+            : null,
+        child: const Text('选择核心'),
       ),
-    ];
+    );
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -746,100 +1048,49 @@ class _StudioState extends State<Studio> {
           ),
         ),
         const SizedBox(height: 13),
+        if (data['uniVpn'] case final Json uniVpn) ...[
+          _UniVpnSettings(
+            data: uniVpn,
+            canChange: canImport,
+            onImport: _importUniVpn,
+            onView: _showUniVpnSites,
+            onDetect: () => _perform('detectUniVpn'),
+            onAutoImport: (enabled) =>
+                _perform('setUniVpnAutoImport', {'enabled': enabled}),
+          ),
+          const SizedBox(height: 12),
+        ],
         if (narrow)
           Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [cards[0], const SizedBox(height: 10), cards[1]],
+            children: [clashCard, const SizedBox(height: 12), coreCard],
           )
         else
           Row(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Expanded(child: cards[0]),
-              const SizedBox(width: 12),
-              Expanded(child: cards[1]),
+              Expanded(flex: 5, child: clashCard),
+              const SizedBox(width: 16),
+              Expanded(flex: 4, child: coreCard),
             ],
           ),
-        if (data['uniVpn'] case final Json uniVpn) ...[
-          const SizedBox(height: 12),
-          _uniVpnSettings(uniVpn, ready && !widget.working),
-        ],
         if (data['validated'] == true && data['busy'] != true) ...[
           const SizedBox(height: 12),
           const _Notice('配置校验通过。'),
+        ],
+        if (!kIsWeb && defaultTargetPlatform == TargetPlatform.windows) ...[
+          const SizedBox(height: 12),
+          const _Notice(
+            '最小化或关闭窗口会继续在托盘运行。双击托盘图标或再次打开程序可恢复；'
+            '需要完全退出时，使用右上角「窗口菜单 → 退出程序」或托盘右键菜单。',
+          ),
         ],
       ],
     );
   }
 
-  Widget _uniVpnSettings(Json uniVpn, bool ready) {
-    final available = uniVpn['available'] as int;
-    final gateways = (uniVpn['gateways'] as List).cast<Json>();
-    return _setting(
-      '03',
-      'UniVPN 站点',
-      available == 0
-          ? uniVpn['found'] == true
-                ? '未找到可导入的站点'
-                : '未发现本地 UniVPN 配置'
-          : '检测到 $available 个可导入的网关',
-      '只保存网关地址和端口。不导入账号、密码或证书，不连接 VPN。',
-      Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          if (uniVpn['incomplete'] == true)
-            const _Notice('部分配置无法读取，已跳过；自动导入不会覆盖之前的记录。', warning: true),
-          if (uniVpn['saveFailed'] == true)
-            const _Notice('自动导入未保存，请检查工作区写入权限。', warning: true),
-          Wrap(
-            spacing: 6,
-            runSpacing: 4,
-            children: [
-              FilledButton(
-                key: const ValueKey('import-univpn'),
-                onPressed: ready && available > 0
-                    ? () => _perform('importUniVpn')
-                    : null,
-                child: const Text('导入网关'),
-              ),
-              TextButton(
-                key: const ValueKey('detect-univpn'),
-                onPressed: ready ? () => _perform('detectUniVpn') : null,
-                child: const Text('重新检测 UniVPN'),
-              ),
-            ],
-          ),
-          CheckboxListTile(
-            key: const ValueKey('auto-import-univpn'),
-            contentPadding: EdgeInsets.zero,
-            controlAffinity: ListTileControlAffinity.leading,
-            title: const Text('启动时自动导入'),
-            value: uniVpn['autoImport'] as bool,
-            onChanged: ready
-                ? (enabled) =>
-                      _perform('setUniVpnAutoImport', {'enabled': enabled})
-                : null,
-          ),
-          if (gateways.isNotEmpty)
-            ExpansionTile(
-              tilePadding: EdgeInsets.zero,
-              title: Text('已保存 ${gateways.length} 个网关'),
-              children: [
-                for (final gateway in gateways)
-                  ListTile(
-                    title: SelectableText(
-                      '${gateway['host']}  ·  端口 ${gateway['port']}',
-                    ),
-                  ),
-              ],
-            ),
-        ],
-      ),
-    );
-  }
-
   Widget _setting(
-    String ordinal,
+    IconData icon,
     String title,
     String value,
     String detail,
@@ -849,7 +1100,7 @@ class _StudioState extends State<Studio> {
     child: Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        _Chip(ordinal),
+        RoutingIconTile(icon),
         const SizedBox(height: 11),
         Text(
           title,
@@ -871,14 +1122,16 @@ class _StudioState extends State<Studio> {
   Future<void> _perform(String command, [Json args = const {}]) async {
     final error = await widget.command(command, args);
     if (!mounted) return;
+    if (error == null && command == 'confirmClashImport') {
+      widget.onNavigate(0);
+    }
     final feedback =
         error ??
         switch (command) {
           'saveRules' when data['dirty'] != true => '规则已保存。',
           'exportRules' => '脚本已导出。',
-          'importClash' when data['issue'] == null && data['warning'] != true =>
-            '已导入 Clash 配置，未启动代理。',
-          'importUniVpn' => '已保存 UniVPN 网关，未发起连接。',
+          'confirmClashImport' =>
+            running ? '已导入 Clash 配置。点击「保存并应用」后生效。' : '已导入 Clash 配置，未自动启动代理。',
           _ => null,
         };
     if (feedback != null) _toast(feedback);
@@ -890,27 +1143,56 @@ class _StudioState extends State<Studio> {
       SnackBar(content: Text(text), behavior: SnackBarBehavior.floating),
     );
 
-  Future<void> _copy(String address) async {
-    await Clipboard.setData(ClipboardData(text: address));
-    if (mounted) _toast('已复制 $address');
+  Future<void> _copy(String address) => _copyText(address, '已复制 $address');
+
+  Future<void> _copyText(String value, String feedback) async {
+    await Clipboard.setData(ClipboardData(text: value));
+    if (mounted) _toast(feedback);
   }
 
+  Future<void> _importUniVpn() async {
+    final error = await widget.command('importUniVpn');
+    if (!mounted) return;
+    if (error != null) {
+      _toast(error);
+      return;
+    }
+    // 等父组件把导入后的快照传给 Studio，再打开站点列表。
+    await WidgetsBinding.instance.endOfFrame;
+    if (mounted) await _showUniVpnSites();
+  }
+
+  Future<void> _showUniVpnSites() => showDialog<void>(
+    context: context,
+    builder: (_) => _SavedUniVpnSites(
+      readGateways: () =>
+          ((data['uniVpn'] as Json)['gateways'] as List).cast<Json>(),
+      copy: _copyText,
+      saveUsername: canChange
+          ? (index, username) => widget.command('setUniVpnUsername', {
+              'index': index,
+              'username': username,
+            })
+          : null,
+    ),
+  );
+
   Future<void> _pick(String command, XTypeGroup type) async {
-    final file = await openFile(acceptedTypeGroups: [type]);
+    final file = await FileSelectorWindows().openFile(
+      acceptedTypeGroups: [type],
+    );
     if (mounted && file != null) await _perform(command, {'value': file.path});
   }
 
   Future<void> _openRules() =>
       _pick('loadRules', const XTypeGroup(label: '分流规则', extensions: ['json']));
-  Future<void> _saveRules() => data['hasRuleFile'] == true
-      ? _perform('saveRules')
-      : _saveFile('saveRules', 'routing-rules.json', 'json');
+  Future<void> _saveRules() => _perform('saveRules');
   Future<void> _exportRules() =>
       _saveFile('exportRules', 'routing-rules.js', 'js');
 
   Future<void> _saveFile(String command, String name, String extension) async {
-    final file = await getSaveLocation(
-      suggestedName: name,
+    final file = await FileSelectorWindows().getSaveLocation(
+      options: SaveDialogOptions(suggestedName: name),
       acceptedTypeGroups: [
         XTypeGroup(label: extension.toUpperCase(), extensions: [extension]),
       ],
@@ -918,13 +1200,39 @@ class _StudioState extends State<Studio> {
     if (mounted && file != null) await _perform(command, {'value': file.path});
   }
 
-  Future<void> _edit(int index) async {
+  void _viewConnections([String query = '']) {
+    connectionSearch.text = query;
+    setState(() {
+      connectionMode = _ConnectionMode.records;
+      onlyFailures = false;
+    });
+    widget.onNavigate(2);
+  }
+
+  Future<void> _newApplicationRule() async {
+    final application = await showDialog<String>(
+      context: context,
+      builder: (_) => _ApplicationPicker(read: widget.readApplications),
+    );
+    if (mounted && application != null) {
+      await _edit(-1, initialKind: 0, application: application);
+    }
+  }
+
+  Future<void> _edit(
+    int index, {
+    int initialKind = 1,
+    String? application,
+  }) async {
     final entries = rows('rules');
     final changed = await showDialog<bool>(
       context: context,
       builder: (_) => _Editor(
         rule: index == -1 ? null : entries[index],
         options: (data['policies'] as List).cast<String>(),
+        initialKind: initialKind,
+        readApplications: widget.readApplications,
+        initialTarget: application,
         submit: (rule) =>
             widget.command('setRule', {'index': index, 'rule': rule}),
       ),
@@ -953,7 +1261,10 @@ class _StudioState extends State<Studio> {
       context: context,
       builder: (context) => AlertDialog(
         title: const Text('移除规则？'),
-        content: Text('移除「${rows('rules')[index]['target']}」后，流量会继续匹配剩余规则。'),
+        content: Text(
+          '移除「${rows('rules')[index]['target']}」。'
+          '${running ? '保存并应用后，' : ''}后续流量会继续匹配剩余规则。',
+        ),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(context),

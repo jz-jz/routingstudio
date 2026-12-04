@@ -42,8 +42,8 @@ class Win32Window {
   // Release OS resources associated with window.
   void Destroy();
 
-  // Inserts |content| into the window tree.
-  void SetChildContent(HWND content);
+  // 挂载内容窗口，并让它把边缘缩放命中交还给父窗口。
+  bool SetChildContent(HWND content);
 
   // Returns the backing Window handle to enable clients to set icon and other
   // window properties. Returns nullptr if the window has been destroyed.
@@ -71,6 +71,8 @@ class Win32Window {
   // Called when Destroy is called.
   virtual void OnDestroy();
 
+  void StartDragging();
+
  private:
   friend class WindowClassRegistrar;
 
@@ -87,6 +89,10 @@ class Win32Window {
   // Retrieves a class instance pointer for |window|
   static Win32Window* GetThisFromHandle(HWND const window) noexcept;
 
+  static LRESULT CALLBACK ChildWndProc(HWND window, UINT message,
+                                       WPARAM wparam, LPARAM lparam) noexcept;
+  void DetachChildContent();
+
   // Update the window frame's theme to match the system theme.
   static void UpdateTheme(HWND const window);
 
@@ -97,6 +103,7 @@ class Win32Window {
 
   // window handle for hosted content.
   HWND child_content_ = nullptr;
+  WNDPROC child_wnd_proc_ = nullptr;
 };
 
 #endif  // RUNNER_WIN32_WINDOW_H_

@@ -75,6 +75,8 @@ void main() {
     int page = 0,
     Size size = const Size(1120, 760),
     StudioCommand? command,
+    Future<List<String>> Function(int)? readClashRules,
+    Future<List<Json>> Function()? readApplications,
   }) async {
     tester.view.devicePixelRatio = 1;
     tester.view.physicalSize = size;
@@ -92,7 +94,13 @@ void main() {
               onNavigate: (next) => setState(() => page = next),
               snapshot: state,
               working: false,
-              command: command ?? (name, [parameters = const {}]) async => null,
+              command: (name, [parameters = const {}]) async {
+                final error = await command?.call(name, parameters);
+                if (context.mounted) setState(() {});
+                return error;
+              },
+              readClashRules: readClashRules,
+              readApplications: readApplications,
             ),
           ),
         ),
@@ -100,6 +108,199 @@ void main() {
     );
     await tester.pumpAndSettle();
   }
+
+  testWidgets('imported subscription and read-only rules remain visible', (
+    tester,
+  ) async {
+    final state = sample('empty')
+      ..['profile'] = 'clash-verge.yaml'
+      ..['clash'] = {
+        'subscriptionName': '验收订阅',
+        'ruleCount': 51,
+        'proxyProviderNames': ['验收节点源'],
+      };
+    final requests = <int>[];
+    await show(
+      tester,
+      state,
+      page: 3,
+      readClashRules: (offset) async {
+        requests.add(offset);
+        return offset == 0
+            ? List.generate(
+                50,
+                (index) => 'DOMAIN,fixture-$index.example,DIRECT',
+              )
+            : ['MATCH,REJECT'];
+      },
+    );
+    expect(find.text('订阅来源：验收订阅'), findsOneWidget);
+    expect(find.text('YAML 节点提供器：验收节点源'), findsOneWidget);
+    await tester.ensureVisible(find.text('已导入 51 条原规则 · 前往规则'));
+    await tester.tap(find.text('已导入 51 条原规则 · 前往规则'));
+    await tester.pumpAndSettle();
+    expect(requests, isEmpty);
+    await tester.tap(find.text('查看 Clash 原规则'));
+    await tester.pumpAndSettle();
+    expect(
+      find.text('1. DOMAIN,fixture-0.example,DIRECT', findRichText: true),
+      findsOneWidget,
+    );
+    await tester.tap(find.text('下一页'));
+    await tester.pumpAndSettle();
+    expect(find.text('51. MATCH,REJECT', findRichText: true), findsOneWidget);
+    expect(requests, [0, 50]);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('confirmed Clash import opens visible rules and can start', (
+    tester,
+  ) async {
+    final state = sample('empty')
+      ..['clashImportPreview'] = {'rules': 1, 'outlets': 1};
+    final commands = <String>[];
+    await show(
+      tester,
+      state,
+      page: 3,
+      command: (name, [parameters = const {}]) async {
+        commands.add(name);
+        if (name == 'confirmClashImport') {
+          state
+            ..['profile'] = 'clash-verge.yaml'
+            ..['clashImportPreview'] = null
+            ..['canStart'] = true
+            ..['clash'] = {
+              'ruleCount': 1,
+              'rulePreview': ['DOMAIN,fixture.example,REJECT'],
+            };
+        }
+        return null;
+      },
+    );
+    await tester.ensureVisible(find.text('确认导入'));
+    await tester.tap(find.text('确认导入'));
+    await tester.pumpAndSettle();
+    expect(find.text('1. DOMAIN,fixture.example,REJECT'), findsOneWidget);
+    expect(commands, ['confirmClashImport']);
+    await tester.tap(find.byKey(const ValueKey('runtime')));
+    expect(commands, ['confirmClashImport', 'start']);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('application selection searches and fills the real rule field', (
+    tester,
+  ) async {
+    var reads = 0;
+    await show(
+      tester,
+      sample('ready'),
+      readApplications: () async {
+        reads++;
+        return [
+          {'name': 'HTTP client', 'process': 'curl.exe'},
+          {'name': 'Browser', 'process': 'msedge.exe'},
+        ];
+      },
+    );
+    await tester.tap(find.byKey(const ValueKey('choose-application')));
+    await tester.pumpAndSettle();
+    expect(reads, 1);
+    await tester.enterText(find.widgetWithText(TextField, '搜索应用或进程名'), 'curl');
+    await tester.pumpAndSettle();
+    expect(find.text('Browser'), findsNothing);
+    await preview(tester, '08-application-picker');
+    await tester.tap(find.text('HTTP client'));
+    await tester.pumpAndSettle();
+    expect(
+      tester
+          .widget<TextField>(find.byKey(const ValueKey('target')))
+          .controller!
+          .text,
+      'curl.exe',
+    );
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('rule feedback distinguishes waiting, matches and old sessions', (
+    tester,
+  ) async {
+    final state = sample('running')..['records'] = <Json>[];
+    await show(tester, state);
+    expect(find.text('代理已启动，等待应用流量'), findsOneWidget);
+    expect(find.text('已观察到规则命中'), findsNothing);
+    state['records'] = [
+      {
+        'target': 'example.com:443',
+        'time': '12:00:00',
+        'outlet': '办公出口',
+        'problem': null,
+        'matchedRule': 'DomainSuffix(example.com)',
+      },
+    ];
+    await show(tester, state);
+    expect(find.text('已观察到规则命中'), findsOneWidget);
+    expect(find.textContaining('即使已转发也可能显示本机 IP'), findsOneWidget);
+    await tester.tap(find.text('检查规则生效'));
+    await tester.pumpAndSettle();
+    expect(find.text('命中：域名后缀 · example.com'), findsOneWidget);
+    await tester.enterText(
+      find.byKey(const ValueKey('connection-search')),
+      'no-match',
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('example.com:443'), findsNothing);
+    state['running'] = false;
+    await show(tester, state);
+    expect(find.text('已观察到规则命中'), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+    'rejection stays distinct from forwarding and rule checks filter',
+    (tester) async {
+      final state = sample('running')
+        ..['records'] = [
+          {
+            'target': 'blocked.example:443',
+            'time': '12:00:00',
+            'outlet': 'REJECT',
+            'problem': '规则拒绝连接',
+            'matchedRule': 'DomainSuffix(blocked.example)',
+          },
+        ];
+      await show(tester, state);
+      expect(find.text('已命中拒绝规则'), findsOneWidget);
+      expect(find.text('已观察到规则命中'), findsNothing);
+      await tester.tap(find.byKey(const ValueKey('nav-2')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('connection-tab-logs')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('log-search')), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('nav-0')));
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.text('检查这条规则'));
+      await tester.tap(find.text('检查这条规则'));
+      await tester.pumpAndSettle();
+      expect(
+        tester
+            .widget<ChoiceChip>(
+              find.byKey(const ValueKey('connection-tab-history')),
+            )
+            .selected,
+        isTrue,
+      );
+      expect(
+        tester
+            .widget<TextField>(find.byKey(const ValueKey('connection-search')))
+            .controller!
+            .text,
+        state['rules'][0]['target'],
+      );
+      expect(find.text('已转发'), findsNothing);
+      expect(tester.takeException(), isNull);
+    },
+  );
 
   testWidgets('desktop rules, inspector, dialog validation and configuration', (
     tester,
@@ -113,7 +314,7 @@ void main() {
     expect(find.text('优先级 2'), findsOneWidget);
     await tester.tap(find.byKey(const ValueKey('new-rule')));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('应用规则'));
+    await tester.tap(find.text('添加规则'));
     await tester.pumpAndSettle();
     expect(find.text('请选择出口。'), findsOneWidget);
     await preview(tester, '02-rule-editor');
@@ -141,7 +342,7 @@ void main() {
       );
       expect(find.text('example.com:443'), findsOneWidget);
       expect(find.text('出口认证失败'), findsWidgets);
-      await tester.tap(find.text('仅失败'));
+      await tester.tap(find.text('仅拦截/失败'));
       await tester.pumpAndSettle();
       expect(find.text('example.com:443'), findsNothing);
       await preview(tester, '04-failure-filter');
@@ -151,6 +352,440 @@ void main() {
       await preview(tester, '07-running-addresses');
       await tester.tap(find.byKey(const ValueKey('runtime')));
       expect(actions, ['stop']);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets('unrestored rules block edits and offer the recovery action', (
+    tester,
+  ) async {
+    final state = sample('ready')
+      ..['canStart'] = false
+      ..['rulesRestoreIssue'] = '未能恢复上次保存的规则。请重新打开规则文件后再启动。'
+      ..['message'] = '未能恢复上次保存的规则。请重新打开规则文件后再启动。'
+      ..['warning'] = true;
+    await show(tester, state);
+    expect(find.text('规则待恢复'), findsOneWidget);
+    expect(find.text('先恢复已保存的规则'), findsOneWidget);
+    expect(find.text(state['rulesRestoreIssue'] as String), findsOneWidget);
+    expect(
+      tester
+          .widget<FilledButton>(find.byKey(const ValueKey('new-rule')))
+          .onPressed,
+      isNull,
+    );
+    expect(
+      tester
+          .widget<TextButton>(find.widgetWithText(TextButton, '重新打开规则'))
+          .onPressed,
+      isNotNull,
+    );
+    expect(find.text('启动代理'), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('view all connections clears the query and failure filter', (
+    tester,
+  ) async {
+    await show(tester, sample('running'), page: 2);
+    await tester.tap(find.text('仅拦截/失败'));
+    await tester.enterText(
+      find.byKey(const ValueKey('connection-search')),
+      'no-connection-matches-this-query',
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('没有符合筛选的连接'), findsOneWidget);
+    await tester.tap(find.text('查看全部连接'));
+    await tester.pumpAndSettle();
+    final search = tester.widget<TextField>(
+      find.byKey(const ValueKey('connection-search')),
+    );
+    expect(search.controller!.text, isEmpty);
+    expect(find.text('example.com:443'), findsOneWidget);
+    expect(find.text('private.example:443'), findsWidgets);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('live connections and logs preserve the record search', (
+    tester,
+  ) async {
+    final state = sample('running')
+      ..['monitoringConnections'] = true
+      ..['connectionsIssue'] = null
+      ..['activeConnections'] = [
+        {
+          'id': 'live-1',
+          'process': 'curl.exe',
+          'network': 'tcp',
+          'target': 'live.example:443',
+          'outlet': '办公出口',
+          'matchedRule': 'DomainSuffix(live.example)',
+          'upload': 128,
+          'download': 4096,
+          'startedAt': '12:00:00',
+        },
+      ]
+      ..['logs'] = [
+        {
+          'time': '12:01:00',
+          'level': 'error',
+          'source': 'Mihomo',
+          'message': '入口监听失败',
+        },
+        {
+          'time': '12:00:00',
+          'level': 'info',
+          'source': '工作台',
+          'message': '已导入 UniVPN 站点',
+        },
+      ];
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    final copied = <String>[];
+    messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'Clipboard.setData') {
+        copied.add((call.arguments as Map)['text'] as String);
+      }
+      return null;
+    });
+    addTearDown(
+      () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+    );
+    await show(tester, state, page: 2, size: const Size(320, 568));
+    final recordSearch = find.byKey(const ValueKey('connection-search'));
+    expect(recordSearch, findsOneWidget);
+    await tester.enterText(recordSearch, 'example.com');
+    await tester.pumpAndSettle();
+    expect(find.text('example.com:443'), findsOneWidget);
+
+    Future<void> switchTo(String mode) async {
+      final tab = find.byKey(ValueKey('connection-tab-$mode'));
+      await tester.ensureVisible(tab);
+      await tester.tap(tab);
+      await tester.pumpAndSettle();
+    }
+
+    await switchTo('live');
+    expect(find.text('目标：live.example:443'), findsOneWidget);
+    expect(find.text('应用：curl.exe · tcp'), findsOneWidget);
+    expect(find.text('实际出口：办公出口'), findsOneWidget);
+    expect(find.text('命中规则：域名后缀 · live.example'), findsOneWidget);
+    expect(find.text('上传：128 B'), findsOneWidget);
+    expect(find.text('下载：4.0 KiB'), findsOneWidget);
+    expect(find.text('开始：12:00:00'), findsOneWidget);
+    expect(recordSearch, findsNothing);
+
+    state
+      ..['connectionsStale'] = true
+      ..['monitoringConnections'] = false;
+    await show(tester, state, page: 2, size: const Size(320, 568));
+    expect(find.text('连接快照（待刷新）'), findsOneWidget);
+    expect(find.textContaining('连接快照已过期'), findsOneWidget);
+    state
+      ..['connectionsStale'] = false
+      ..['monitoringConnections'] = true;
+
+    await switchTo('logs');
+    expect(find.text('入口监听失败'), findsOneWidget);
+    expect(find.text('已导入 UniVPN 站点'), findsOneWidget);
+    final logSearch = find.byKey(const ValueKey('log-search'));
+    await tester.enterText(logSearch, 'MIHOMO');
+    await tester.pumpAndSettle();
+    expect(find.text('已导入 UniVPN 站点'), findsNothing);
+    final copy = find.text('复制可见日志');
+    await tester.ensureVisible(copy);
+    await tester.tap(copy);
+    await tester.pumpAndSettle();
+    expect(copied, ['12:01:00 · error · Mihomo  入口监听失败']);
+    await tester.pump(const Duration(seconds: 5));
+    await tester.pumpAndSettle();
+
+    await switchTo('history');
+    expect(
+      tester.widget<TextField>(recordSearch).controller!.text,
+      'example.com',
+    );
+    expect(find.text('example.com:443'), findsOneWidget);
+    await switchTo('logs');
+    expect(tester.widget<TextField>(logSearch).controller!.text, 'MIHOMO');
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('empty connections explain scope and only probe on a click', (
+    tester,
+  ) async {
+    final state = sample('running')
+      ..['records'] = <Json>[]
+      ..['activeConnections'] = <Json>[]
+      ..['monitoringConnections'] = false
+      ..['connectionsIssue'] = '暂时无法读取代理核心的连接';
+    final actions = <Json>[];
+    await show(
+      tester,
+      state,
+      page: 2,
+      size: const Size(320, 568),
+      command: (name, [args = const {}]) async {
+        actions.add({'command': name, ...args});
+        return null;
+      },
+    );
+    expect(find.text('尚无连接记录'), findsOneWidget);
+    expect(find.textContaining('不读取 UniVPN 或 Clash'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('connection-tab-live')));
+    await tester.pumpAndSettle();
+    expect(find.text('暂时无法读取代理核心的连接'), findsOneWidget);
+    expect(find.textContaining('分别访问 api.ipify.org'), findsOneWidget);
+    expect(actions, isEmpty);
+    final check = find.text('检测入口连接');
+    await tester.ensureVisible(check);
+    await tester.tap(check);
+    await tester.pumpAndSettle();
+    expect(actions, [
+      {'command': 'checkExit', 'value': null},
+    ]);
+    expect(find.text('默认入口'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('running rule edits can be applied from another page', (
+    tester,
+  ) async {
+    final state = sample('running');
+    final actions = <String>[];
+    Future<String?> command(String name, [Json args = const {}]) async {
+      actions.add(name);
+      if (name == 'setRule') {
+        expect(args['index'], 0);
+        expect(args['rule']['target'], 'changed.example');
+        state
+          ..['dirty'] = true
+          ..['pendingChanges'] = true;
+      } else if (name == 'apply') {
+        state
+          ..['dirty'] = false
+          ..['pendingChanges'] = false;
+      }
+      return null;
+    }
+
+    await show(tester, state, command: command);
+    expect(find.byKey(const ValueKey('apply-changes')), findsNothing);
+    expect(
+      tester
+          .widget<OutlinedButton>(
+            find.byKey(const ValueKey('choose-application')),
+          )
+          .onPressed,
+      isNotNull,
+    );
+    expect(
+      tester
+          .widget<TextButton>(find.widgetWithText(TextButton, '打开规则'))
+          .onPressed,
+      isNotNull,
+    );
+    final edit = find.text('编辑规则');
+    await tester.ensureVisible(edit);
+    await tester.tap(edit);
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.byKey(const ValueKey('target')),
+      'changed.example',
+    );
+    await tester.tap(find.text('保存修改'));
+    await tester.pumpAndSettle();
+    expect(actions, ['setRule']);
+    expect(find.text('保存并应用'), findsOneWidget);
+
+    await tester.tap(find.byKey(const ValueKey('nav-2')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('apply-changes')));
+    await tester.pumpAndSettle();
+    expect(actions, ['setRule', 'apply']);
+    await show(tester, state, page: 2, command: command);
+    expect(find.byKey(const ValueKey('apply-changes')), findsNothing);
+    expect(find.text('停止代理'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('running Clash import waits for apply; core stays locked', (
+    tester,
+  ) async {
+    final state = sample('running')
+      ..['clashImportPreview'] = {'rules': 1, 'outlets': 1};
+    final actions = <String>[];
+    await show(
+      tester,
+      state,
+      page: 3,
+      command: (name, [args = const {}]) async {
+        actions.add(name);
+        if (name == 'confirmClashImport') {
+          state
+            ..['clashImportPreview'] = null
+            ..['pendingChanges'] = true;
+        }
+        return null;
+      },
+    );
+    expect(
+      tester
+          .widget<OutlinedButton>(find.widgetWithText(OutlinedButton, '手动选文件'))
+          .onPressed,
+      isNotNull,
+    );
+    expect(
+      tester
+          .widget<OutlinedButton>(find.widgetWithText(OutlinedButton, '选择核心'))
+          .onPressed,
+      isNull,
+    );
+    expect(find.textContaining('更换核心需要先停止代理'), findsOneWidget);
+    await tester.ensureVisible(find.text('确认导入'));
+    await tester.tap(find.text('确认导入'));
+    await tester.pumpAndSettle();
+    expect(actions, ['confirmClashImport']);
+    expect(find.text('分流规则'), findsOneWidget);
+    expect(find.text('保存并应用'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('pending ports only copy and probe active listeners', (
+    tester,
+  ) async {
+    final state = sample('running')..['pendingChanges'] = true;
+    final addresses = (state['addresses'] as List).cast<Json>();
+    final defaultAddress = addresses.firstWhere((row) => row['key'] == null);
+    final activePort = defaultAddress['activePort'] as int;
+    final pendingPort = activePort == 61234 ? 61235 : 61234;
+    defaultAddress['port'] = pendingPort;
+    addresses.add({'key': 'pending.exe', 'port': 0, 'activePort': 0});
+    final copied = <String>[];
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'Clipboard.setData') {
+        copied.add((call.arguments as Map)['text'] as String);
+      }
+      return null;
+    });
+    addTearDown(
+      () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+    );
+    final actions = <Json>[];
+    await show(
+      tester,
+      state,
+      page: 1,
+      size: const Size(320, 568),
+      command: (name, [args = const {}]) async {
+        actions.add({'command': name, ...args});
+        return null;
+      },
+    );
+    expect(find.text('127.0.0.1:$activePort'), findsOneWidget);
+    expect(find.text('待应用端口：$pendingPort'), findsOneWidget);
+    expect(find.text('入口尚未生效'), findsOneWidget);
+    expect(find.text('待应用端口：自动分配'), findsOneWidget);
+    expect(find.byKey(const ValueKey('check-exit-pending.exe')), findsNothing);
+    final copy = find.text('复制地址').first;
+    await tester.ensureVisible(copy);
+    await tester.tap(copy);
+    await tester.pumpAndSettle();
+    expect(copied, ['127.0.0.1:$activePort']);
+    await tester.pump(const Duration(seconds: 5));
+    await tester.pumpAndSettle();
+
+    final port = find.byTooltip('更改端口').first;
+    await tester.ensureVisible(port);
+    await tester.tap(port);
+    await tester.pumpAndSettle();
+    expect(
+      tester.widget<TextField>(find.byType(TextField)).controller!.text,
+      '$pendingPort',
+    );
+    await tester.enterText(find.byType(TextField), '61236');
+    await tester.tap(find.text('保存端口'));
+    await tester.pumpAndSettle();
+    expect(actions, [
+      {'command': 'setPort', 'value': null, 'port': 61236},
+    ]);
+
+    await tester.tap(find.text('规则'));
+    await tester.pumpAndSettle();
+    final copyDefault = find.text('复制默认代理地址');
+    await tester.ensureVisible(copyDefault);
+    await tester.tap(copyDefault);
+    await tester.pumpAndSettle();
+    expect(copied, List.filled(2, '127.0.0.1:$activePort'));
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+    'exit probe sends the entry and shows progress and IP comparison',
+    (tester) async {
+      final state = sample('running');
+      final actions = <Json>[];
+      Future<void> showAddresses() => show(
+        tester,
+        state,
+        page: 1,
+        size: const Size(320, 568),
+        command: (name, [args = const {}]) async {
+          actions.add({'command': name, ...args});
+          return null;
+        },
+      );
+
+      await showAddresses();
+      expect(find.textContaining('默认浏览器不会自动接入'), findsOneWidget);
+      expect(find.textContaining('不能证明浏览器已接入'), findsOneWidget);
+      expect(find.textContaining('DIRECT（直连）'), findsOneWidget);
+      final defaultCheck = find.byKey(const ValueKey('check-exit-default'));
+      final appCheck = find.byKey(const ValueKey('check-exit-mstsc.exe'));
+      for (final button in [defaultCheck, appCheck]) {
+        await tester.ensureVisible(button);
+        await tester.tap(button);
+        await tester.pumpAndSettle();
+      }
+      expect(actions, [
+        {'command': 'checkExit', 'value': null},
+        {'command': 'checkExit', 'value': 'mstsc.exe'},
+      ]);
+
+      state['checkingExit'] = true;
+      await showAddresses();
+      expect(find.text('正在检测出口 IP…'), findsOneWidget);
+      expect(tester.widget<OutlinedButton>(defaultCheck).onPressed, isNull);
+      expect(tester.widget<OutlinedButton>(appCheck).onPressed, isNull);
+
+      final result = <String, dynamic>{
+        'entry': 'mstsc.exe',
+        'proxyIp': '2001:db8::1',
+        'localIp': '2001:db8::1',
+        'error': null,
+        'checkedAt': '12:00:00',
+      };
+      state
+        ..['checkingExit'] = false
+        ..['exitCheck'] = result;
+      await showAddresses();
+      expect(find.text('正在检测出口 IP…'), findsNothing);
+      expect(find.text('最近检测 · mstsc.exe'), findsOneWidget);
+      expect(find.text('所选入口的出口 IP：2001:db8::1'), findsOneWidget);
+      expect(find.text('本机当前网络 IP：2001:db8::1'), findsOneWidget);
+      expect(find.text('入口 IP 与本机 IP 相同。'), findsOneWidget);
+      expect(find.text('检测时间：12:00:00'), findsOneWidget);
+
+      result
+        ..['proxyIp'] = null
+        ..['error'] = '代理入口：检测超时或已取消';
+      await showAddresses();
+      expect(find.text('所选入口的出口 IP：未取得'), findsOneWidget);
+      expect(find.text('本机当前网络 IP：2001:db8::1'), findsOneWidget);
+      expect(find.text('代理入口：检测超时或已取消'), findsOneWidget);
+      expect(find.text('入口 IP 与本机 IP 相同。'), findsNothing);
       expect(tester.takeException(), isNull);
     },
   );
@@ -181,6 +816,27 @@ void main() {
     },
   );
 
+  testWidgets('all compact pages reflow at large text scale', (tester) async {
+    tester.platformDispatcher.textScaleFactorTestValue = 1.6;
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    await show(tester, sample('ready'), size: const Size(320, 720));
+    final navigation = find.byType(NavigationBar);
+    for (final label in ['规则', '代理地址', '连接', '配置']) {
+      await tester.tap(
+        find.descendant(of: navigation, matching: find.text(label)),
+      );
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull, reason: label);
+    }
+    final status = tester.renderObject<RenderParagraph>(find.text('代理已停止'));
+    expect(status.didExceedMaxLines, isFalse);
+    expect(
+      tester.getSize(find.textContaining('不会修改原配置或接管系统流量')).width,
+      greaterThan(250),
+    );
+    await preview(tester, '09-large-text-configuration');
+  });
+
   testWidgets('compact editor survives keyboard and long rule text', (
     tester,
   ) async {
@@ -199,6 +855,7 @@ void main() {
         return null;
       },
     );
+    await tester.ensureVisible(find.byKey(const ValueKey('rule-2')));
     await tester.tap(find.byKey(const ValueKey('rule-2')));
     await tester.pumpAndSettle();
     expect(find.text(longPolicy), findsWidgets);
@@ -210,7 +867,7 @@ void main() {
     expect(tester.takeException(), isNull);
     tester.view.resetViewInsets();
     await tester.pumpAndSettle();
-    await tester.tap(find.text('应用规则'));
+    await tester.tap(find.text('保存修改'));
     await tester.pumpAndSettle();
     expect(submitted.single['rule']['policy'], longPolicy);
     final nav = find.byType(NavigationBar);
@@ -225,6 +882,7 @@ void main() {
     tester,
   ) async {
     await show(tester, sample('ready'));
+    await tester.ensureVisible(find.byKey(const ValueKey('rule-2')));
     await tester.tap(find.byKey(const ValueKey('rule-2')));
     await tester.pumpAndSettle();
     for (final width in [731.0, 730.0, 729.0, 1120.0]) {
@@ -278,19 +936,63 @@ void main() {
     },
   );
 
+  testWidgets('a prepared Clash profile exposes only preview actions', (
+    tester,
+  ) async {
+    final actions = <String>[];
+    final state = sample('empty')
+      ..['clashImportPreview'] = {'outlets': 2, 'rules': 3, 'issue': null};
+    await show(
+      tester,
+      state,
+      page: 3,
+      size: const Size(320, 568),
+      command: (name, [args = const {}]) async {
+        actions.add(name);
+        return null;
+      },
+    );
+    expect(find.text('2 个代理出口 · 3 条规则'), findsOneWidget);
+    expect(actions, isEmpty);
+    await tester.ensureVisible(find.text('取消预览'));
+    await tester.tap(find.text('取消预览'));
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('确认导入'));
+    await tester.tap(find.text('确认导入'));
+    await tester.pumpAndSettle();
+    expect(actions, ['discardClashImport', 'confirmClashImport']);
+  });
+
   testWidgets(
-    'UniVPN discovery shows an explicit import and auto-import opt-in',
+    'UniVPN import opens saved sites and can fill or clear a username',
     (tester) async {
-      final state = sample('empty')
-        ..['uniVpn'] = {
-          'found': true,
-          'available': 1,
-          'incomplete': false,
-          'saveFailed': false,
-          'autoImport': false,
-          'gateways': <Json>[],
-        };
+      final uniVpn = <String, dynamic>{
+        'found': true,
+        'available': 1,
+        'incomplete': false,
+        'saveFailed': false,
+        'autoImport': false,
+        'gateways': <Json>[],
+      };
+      final gateway = <String, dynamic>{
+        'host': 'vpn.example.com',
+        'port': 443,
+        'username': null,
+      };
+      final state = sample('empty')..['uniVpn'] = uniVpn;
       final actions = <Json>[];
+      final copied = <String>[];
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+        if (call.method == 'Clipboard.setData') {
+          copied.add((call.arguments as Map)['text'] as String);
+        }
+        return null;
+      });
+      addTearDown(
+        () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+      );
       await show(
         tester,
         state,
@@ -298,14 +1000,79 @@ void main() {
         size: const Size(320, 568),
         command: (name, [args = const {}]) async {
           actions.add({'command': name, ...args});
+          if (name == 'importUniVpn') {
+            uniVpn['gateways'] = [gateway];
+          } else if (name == 'setUniVpnUsername') {
+            final username = args['username'] as String;
+            gateway['username'] = username.isEmpty ? null : username;
+          } else if (name == 'setUniVpnAutoImport') {
+            uniVpn['autoImport'] = args['enabled'];
+          }
           return null;
         },
       );
       expect(actions, isEmpty);
+      expect(find.text('已保存 0 个站点'), findsOneWidget);
       expect(find.text('检测到 1 个可导入的网关'), findsOneWidget);
       final import = find.byKey(const ValueKey('import-univpn'));
       await tester.ensureVisible(import);
       await tester.tap(import);
+      await tester.pumpAndSettle();
+      expect(find.text('已保存的 UniVPN 站点（1）'), findsOneWidget);
+      final savedSites = find.byType(AlertDialog);
+      expect(
+        find.descendant(
+          of: savedSites,
+          matching: find.text('已导入·未连接（当前版本不支持UniVPN连接）'),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.text('网关：vpn.example.com', findRichText: true),
+        findsOneWidget,
+      );
+      expect(find.text('端口：443', findRichText: true), findsOneWidget);
+      expect(find.text('用户名：未填写', findRichText: true), findsOneWidget);
+      expect(find.byTooltip('复制用户名'), findsNothing);
+
+      Future<void> setUsername(String value) async {
+        final edit = find.byKey(const ValueKey('edit-univpn-0'));
+        await tester.ensureVisible(edit);
+        await tester.tap(edit);
+        await tester.pumpAndSettle();
+        await tester.enterText(
+          find.byKey(const ValueKey('univpn-username')),
+          value,
+        );
+        final save = find.text('保存用户名');
+        await tester.ensureVisible(save);
+        await tester.tap(save);
+        await tester.pumpAndSettle();
+      }
+
+      await setUsername('fixture-user');
+      expect(find.text('编辑用户名'), findsOneWidget);
+      expect(find.text('用户名：fixture-user', findRichText: true), findsOneWidget);
+      final copy = find.byTooltip('复制用户名');
+      await tester.ensureVisible(copy);
+      await tester.tap(copy);
+      await tester.pumpAndSettle();
+      expect(copied, ['fixture-user']);
+      await setUsername('');
+      expect(find.text('用户名：未填写', findRichText: true), findsOneWidget);
+      await tester.tap(find.text('关闭'));
+      await tester.pumpAndSettle();
+      expect(find.text('已保存 1 个站点'), findsOneWidget);
+      final view = find.byKey(const ValueKey('view-univpn'));
+      await tester.ensureVisible(view);
+      expect(
+        tester.getTopLeft(view).dy,
+        lessThan(tester.getTopLeft(find.text('Mihomo 核心')).dy),
+      );
+      await tester.tap(view);
+      await tester.pumpAndSettle();
+      expect(find.text('已保存的 UniVPN 站点（1）'), findsOneWidget);
+      await tester.tap(find.text('关闭'));
       await tester.pumpAndSettle();
       await tester.pump(const Duration(seconds: 5));
       await tester.pumpAndSettle();
@@ -315,6 +1082,12 @@ void main() {
       await tester.pumpAndSettle();
       expect(actions, [
         {'command': 'importUniVpn'},
+        {
+          'command': 'setUniVpnUsername',
+          'index': 0,
+          'username': 'fixture-user',
+        },
+        {'command': 'setUniVpnUsername', 'index': 0, 'username': ''},
         {'command': 'setUniVpnAutoImport', 'enabled': true},
       ]);
       expect(tester.takeException(), isNull);

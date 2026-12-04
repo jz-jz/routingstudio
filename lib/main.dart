@@ -2,13 +2,15 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:ui' show AppExitResponse;
 
-import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
 
 import 'bridge.dart';
+import 'mobile_studio.dart';
 import 'studio.dart';
 
-void main() => runApp(const RoutingStudio());
+void main() => runApp(
+  Platform.isAndroid ? const MobileRoutingStudio() : const RoutingStudio(),
+);
 
 class RoutingStudio extends StatefulWidget {
   const RoutingStudio({super.key, this.transport});
@@ -65,6 +67,22 @@ class _RoutingStudioState extends State<RoutingStudio> {
   Future<Json> _send(String command, Json parameters) =>
       widget.transport?.call(command, parameters) ??
       bridge!.send(command, parameters);
+
+  Future<List<String>> _readClashRules(int offset) async {
+    if (issue case final error?) throw BridgeFailure(error);
+    final answer = await _send('readClashRules', {'offset': offset});
+    if (answer['error'] case final String error) throw BridgeFailure(error);
+    return (answer['importedRules'] as List).cast<String>();
+  }
+
+  Future<List<Json>> _readApplications() async {
+    final answer = await _send('applications', const {});
+    if (answer['error'] case final String error) throw BridgeFailure(error);
+    return (answer['applications'] as List).map((item) {
+      final application = item as Json;
+      return {'name': application['Name'], 'process': application['Process']};
+    }).toList();
+  }
 
   Future<void> _poll() async {
     if (polling || requesting) return;
@@ -128,18 +146,7 @@ class _RoutingStudioState extends State<RoutingStudio> {
       );
       if (choice == null) return AppExitResponse.cancel;
       if (!choice) return AppExitResponse.exit;
-      Json destination = const {};
-      if (state['hasRuleFile'] != true) {
-        final file = await getSaveLocation(
-          suggestedName: 'routing-rules.json',
-          acceptedTypeGroups: [
-            const XTypeGroup(label: '分流规则', extensions: ['json']),
-          ],
-        );
-        if (file == null) return AppExitResponse.cancel;
-        destination = {'value': file.path};
-      }
-      final error = await _command('saveRules', destination);
+      final error = await _command('saveRules');
       if (error == null && state['dirty'] != true) return AppExitResponse.exit;
       if (context.mounted) {
         await showDialog<void>(
@@ -186,6 +193,8 @@ class _RoutingStudioState extends State<RoutingStudio> {
         platformNotice:
             issue ?? (supported ? null : '本机代理驱动尚未接入此平台；不会启用系统 VPN。'),
         command: _command,
+        readClashRules: _readClashRules,
+        readApplications: _readApplications,
       ),
     );
   }

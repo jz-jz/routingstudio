@@ -4,22 +4,33 @@ on:
   workflow_call:
     inputs:
       publish:
-        description: Publish a release for the triggering tag
+        description: Publish the verified Windows x64 MSI
         type: boolean
         default: false
-      manual_tag:
-        description: Create a release tag for a verified build of main
+      release_tag:
+        description: Version tag selected for manual publishing from main
         type: string
         default: ''
 
 jobs:
   check:
     runs-on: windows-2025
-    timeout-minutes: 35
+    timeout-minutes: 50
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
         with:
           persist-credentials: false
+      - name: Check Windows release request
+        if: inputs.publish
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          $plan = .\tool\Get-ReleasePlan.ps1 -Platform Windows
+          if ($env:GITHUB_EVENT_NAME -cne 'workflow_dispatch' -or $env:GITHUB_REF -cne 'refs/heads/main' -or
+              $env:RELEASE_TAG -cne $plan.Tag) {
+            throw 'Select main and the Windows platform, and enter the version tag from pubspec.yaml.'
+          }
       - uses: actions/setup-dotnet@2016bd2012dba4e32de620c46fe006a3ac9f0602
         with:
           dotnet-version: '10.0.x'
@@ -46,60 +57,24 @@ jobs:
           $env:ROUTINGSTUDIO_TEST_SNAPSHOTS = (Resolve-Path test/fixtures).Path
           flutter test --no-pub
           exit $LASTEXITCODE
-      - name: Check release tag
-        if: inputs.publish
-        id: release
+      - name: Build Windows and native test targets
         shell: pwsh
         env:
-          MANUAL_TAG: ${{ inputs.manual_tag }}
-        run: |
-          $version = (Select-String -LiteralPath pubspec.yaml -Pattern '^version: (\d+\.\d+\.\d+)(?:\+\d+)?$').Matches[0].Groups[1].Value
-          $tag = "v$version"
-          if ($env:GITHUB_EVENT_NAME -ceq 'workflow_dispatch') {
-            if ($env:GITHUB_REF -cne 'refs/heads/main' -or $env:MANUAL_TAG -cne $tag) {
-              throw 'Manual release must target main and match pubspec.yaml.'
-            }
-          } elseif ($env:GITHUB_REF -cne "refs/tags/$tag") {
-            throw 'Tag does not match pubspec.yaml.'
-          }
-          "tag=$tag" >> $env:GITHUB_OUTPUT
-          $installer = "RoutingStudio-$version-Windows-x64.msi"
-          "installer=$installer" >> $env:GITHUB_OUTPUT
-      - name: Build and verify installer
-        if: inputs.publish
+          FLUTTER_SUPPRESS_ANALYTICS: 'true'
+        run: .\tool\Build-WindowsBundle.ps1 -BuildNativeTests
+      - name: Build and inspect the Windows MSI
         shell: pwsh
-        env:
-          INSTALLER_NAME: ${{ steps.release.outputs.installer }}
+        run: .\Build-Release.ps1
+      - name: Run native and installer tests
+        if: ${{ !inputs.publish }}
+        shell: pwsh
         run: |
-          flutter build windows --release --no-pub
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          .\Build-Release.ps1
-          .\tool\Verify-WindowsRelease.ps1 -Directory dist -InstallerName $env:INSTALLER_NAME
-      - name: Upload draft and verify downloads before publishing
+          $plan = .\tool\Get-ReleasePlan.ps1 -Platform Windows
+          .\tool\Test-WindowsInstaller.ps1 -Directory build/release/windows -InstallerName $plan.WindowsInstaller
+      - name: Verify, stage and publish the Windows MSI
         if: inputs.publish
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-          INSTALLER_NAME: ${{ steps.release.outputs.installer }}
-          RELEASE_TAG: ${{ steps.release.outputs.tag }}
-        run: |
-          $installer = Join-Path dist $env:INSTALLER_NAME
-          if ($env:GITHUB_EVENT_NAME -ceq 'workflow_dispatch') {
-            gh api --method POST "repos/$env:GITHUB_REPOSITORY/git/refs" --silent `
-              -f "ref=refs/tags/$env:RELEASE_TAG" -f "sha=$env:GITHUB_SHA"
-            if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          }
-          gh release create $env:RELEASE_TAG $installer "$installer.sha256" `
-            --repo $env:GITHUB_REPOSITORY --verify-tag --draft --title "RoutingStudio $env:RELEASE_TAG" `
-            --notes 'Windows x64 installer and SHA-256 checksum. This build is unsigned. No Android APK is included.'
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          $download = Join-Path $env:RUNNER_TEMP 'verified-release'
-          gh release download $env:RELEASE_TAG --repo $env:GITHUB_REPOSITORY --dir $download
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          .\tool\Verify-WindowsRelease.ps1 -Directory $download -InstallerName $env:INSTALLER_NAME
-          $downloadedInstaller = Join-Path $download $env:INSTALLER_NAME
-          if ((Get-FileHash -LiteralPath $downloadedInstaller).Hash -ne (Get-FileHash -LiteralPath $installer).Hash) {
-            throw 'Downloaded installer differs from the verified build.'
-          }
-          gh release edit $env:RELEASE_TAG --repo $env:GITHUB_REPOSITORY --draft=false --verify-tag
-          exit $LASTEXITCODE
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: .\.github\workflows\scripts\Publish-WindowsRelease.ps1 -Tag $env:RELEASE_TAG

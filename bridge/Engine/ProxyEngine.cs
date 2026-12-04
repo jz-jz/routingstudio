@@ -5,9 +5,12 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Net;
+using System.Net.Http;
+using System.Net.Http.Headers;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
@@ -21,35 +24,45 @@ namespace RoutingStudio
         internal readonly string Target;
         internal readonly string Outlet;
         internal readonly string Problem;
+        internal readonly string MatchedRule;
 
-        internal ConnectionRecord(string target, string outlet, string problem)
+        internal ConnectionRecord(string target, string outlet, string problem, string matchedRule)
         {
             Target = target;
             Outlet = outlet;
             Problem = problem;
+            MatchedRule = matchedRule;
         }
     }
 
     internal sealed class ProxyEngine : IDisposable
     {
         private static readonly Regex Connection = new Regex(
-            @"\[(?:TCP|UDP)\] .*? --> (?<target>[^\s""]+) (?:(?:match .*?|doesn't match any rule) )?using (?<policy>[^""\r\n]+)",
+            @"\[(?:TCP|UDP)\] .*? --> (?<target>[^\s""]+) (?:(?:match (?<rule>.*?)|doesn't match any rule) )?using (?<policy>[^""\r\n]+)",
             RegexOptions.Compiled | RegexOptions.CultureInvariant);
         private static readonly Regex FailedConnection = new Regex(
-            @"\[(?:TCP|UDP)\] dial (?<policy>.+?)(?: \(match .*?\))? \S+ --> (?<target>[^\s""]+) error: (?<detail>.+)",
+            @"\[(?:TCP|UDP)\] dial (?<policy>.+?)(?: \(match (?<rule>.*)\))? \S+ --> (?<target>[^\s""]+) error: (?<detail>.+)",
             RegexOptions.Compiled | RegexOptions.CultureInvariant);
         private readonly object gate = new object();
         private readonly Process process;
         private readonly SafeFileHandle lifetime;
         private readonly TcpListener probe;
+        private readonly HttpClient controller;
+        private readonly int controllerPort;
+        private readonly string controllerSecret = Guid.NewGuid().ToString("N") + Guid.NewGuid().ToString("N");
+        private string activeConfiguration;
         private readonly TaskCompletionSource<bool> ready = new TaskCompletionSource<bool>();
         private readonly TaskCompletionSource<int> ended = new TaskCompletionSource<int>();
         private readonly HashSet<string> pending;
         private readonly ConcurrentQueue<ConnectionRecord> events = new ConcurrentQueue<ConnectionRecord>();
+        private readonly ConcurrentQueue<RuntimeLog> logs = new ConcurrentQueue<RuntimeLog>();
         private int eventCount;
+        private int logCount;
         private bool disposed;
         private volatile string failure;
-        internal readonly ProxyEndpoints Endpoints;
+        internal ProxyEndpoints Endpoints { get; private set; }
+        internal bool EndpointsKnown { get; private set; } = true;
+        internal int ProcessId { get { return process.Id; } }
         internal bool HasExited { get { return ended.Task.IsCompleted || process.HasExited; } }
         internal string Failure { get { return failure; } }
 
@@ -130,6 +143,15 @@ namespace RoutingStudio
                 throw new FileNotFoundException("找不到本机 Mihomo，请先选择已有的核心程序。");
 
             Endpoints = endpoints;
+            controllerPort = AvailablePorts(1, new HashSet<int>(endpoints.Applications.Values)
+                { endpoints.DefaultPort, endpoints.ProbePort })[0];
+            controller = new HttpClient(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false })
+            {
+                BaseAddress = new Uri("http://127.0.0.1:" + controllerPort + "/"),
+                Timeout = TimeSpan.FromSeconds(15),
+                MaxResponseContentBufferSize = 2 * 1024 * 1024
+            };
+            controller.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", controllerSecret);
             pending = new HashSet<string>(endpoints.Applications.Values.Select(port =>
                 "Mixed(http+socks)[" + ProxyEndpoints.ListenerName(port) + "] proxy listening at: 127.0.0.1:" + port));
             pending.Add("Mixed(http+socks) proxy listening at: 127.0.0.1:" + endpoints.DefaultPort);
@@ -202,12 +224,15 @@ namespace RoutingStudio
                 deadline.CancelAfter(validate ? 15000 : 30000);
                 try
                 {
-                    await WriteConfiguration(configuration).ConfigureAwait(false);
+                    await WriteConfiguration(ControlledConfiguration(configuration)).ConfigureAwait(false);
                     if (validate)
                         return await ended.Task.ConfigureAwait(false) == 0;
                     if (!await ready.Task.ConfigureAwait(false))
                         return false;
-                    return await ConfirmTunnel(deadline.Token).ConfigureAwait(false);
+                    bool connected = await ConfirmTunnel(deadline.Token).ConfigureAwait(false);
+                    if (connected)
+                        activeConfiguration = configuration;
+                    return connected;
                 }
                 catch (IOException)
                 {
@@ -223,6 +248,85 @@ namespace RoutingStudio
                             "启动超过 30 秒。请检查规则集是否可访问，或校验核心版本。";
                 }
             }
+        }
+
+        private string ControlledConfiguration(string configuration) =>
+            "external-controller: 127.0.0.1:" + controllerPort + "\nsecret: " + controllerSecret + "\n" + configuration;
+
+        private async Task PutConfiguration(string configuration, CancellationToken cancellation)
+        {
+            using var content = new StringContent(JsonSerializer.Serialize(new { payload = ControlledConfiguration(configuration) }),
+                Encoding.UTF8, "application/json");
+            using var reply = await controller.PutAsync("configs?force=true", content, cancellation).ConfigureAwait(false);
+            if (!reply.IsSuccessStatusCode)
+                throw new InvalidDataException("核心未接受热更新，当前代理继续使用原配置。请检查配置和规则。");
+        }
+
+        internal async Task ReloadAsync(string configuration, ProxyEndpoints endpoints, CancellationToken cancellation,
+            CancellationToken shutdown)
+        {
+            try
+            {
+                await PutConfiguration(configuration, cancellation).ConfigureAwait(false);
+            }
+            catch (Exception error) when (error is HttpRequestException or OperationCanceledException)
+            {
+                // 请求中断时结果可能已经应用；退出时会关闭核心，无需回滚。
+                shutdown.ThrowIfCancellationRequested();
+                try { await PutConfiguration(activeConfiguration, shutdown).ConfigureAwait(false); }
+                catch (Exception restoreError) when (restoreError is HttpRequestException or OperationCanceledException or InvalidDataException)
+                {
+                    shutdown.ThrowIfCancellationRequested();
+                    EndpointsKnown = false;
+                    throw new InvalidDataException("热更新结果未能确认，请停止代理后重新启动。", restoreError);
+                }
+                throw new InvalidDataException("热更新未完成，已恢复原运行配置。可以修正后重新应用。", error);
+            }
+            Endpoints = endpoints;
+            activeConfiguration = configuration;
+        }
+
+        internal async Task<ActiveConnection[]> ReadConnectionsAsync(CancellationToken cancellation)
+        {
+            using var reply = await controller.GetAsync("connections", cancellation).ConfigureAwait(false);
+            reply.EnsureSuccessStatusCode();
+            using var data = JsonDocument.Parse(await reply.Content.ReadAsStringAsync(cancellation).ConfigureAwait(false));
+            var connections = data.RootElement.GetProperty("connections");
+            if (connections.ValueKind == JsonValueKind.Null)
+                return [];
+            return connections.EnumerateArray().Take(200).Select(item =>
+            {
+                var metadata = item.GetProperty("metadata");
+                string host = metadata.GetProperty("host").GetString();
+                if (string.IsNullOrEmpty(host))
+                    host = metadata.GetProperty("destinationIP").GetString() ?? "尚未解析";
+                string target = (host.Contains(':') ? "[" + host + "]" : host) + ":" +
+                    metadata.GetProperty("destinationPort").GetString();
+                string rule = item.GetProperty("rule").GetString();
+                string payload = item.GetProperty("rulePayload").GetString();
+                return new ActiveConnection(item.GetProperty("id").GetString(),
+                    metadata.TryGetProperty("process", out var application) ? application.GetString() : null,
+                    metadata.GetProperty("network").GetString(), target,
+                    string.Join(" → ", item.GetProperty("chains").EnumerateArray().Select(chain => chain.GetString()).Reverse()),
+                    string.IsNullOrEmpty(payload) ? rule : rule + "(" + payload + ")",
+                    item.GetProperty("upload").GetInt64(), item.GetProperty("download").GetInt64(),
+                    item.GetProperty("start").GetDateTimeOffset().ToLocalTime().ToString("HH:mm:ss"));
+            }).Where(item => item.target != "127.0.0.1:" + Endpoints.ProbePort).ToArray();
+        }
+
+        private void AddLog(string level, string message)
+        {
+            logs.Enqueue(new RuntimeLog(DateTime.Now.ToString("HH:mm:ss"), level, "代理核心", message));
+            if (Interlocked.Increment(ref logCount) > 256 && logs.TryDequeue(out _))
+                Interlocked.Decrement(ref logCount);
+        }
+
+        internal bool TryReadLog(out RuntimeLog entry)
+        {
+            if (!logs.TryDequeue(out entry))
+                return false;
+            Interlocked.Decrement(ref logCount);
+            return true;
         }
 
         private async Task WriteConfiguration(string configuration)
@@ -302,6 +406,8 @@ namespace RoutingStudio
                 ConnectionRecord entry = ParseConnection(args.Data, Endpoints.ProbePort);
                 if (entry != null)
                 {
+                    AddLog(entry.Problem == null ? "info" : "warning", entry.Target + " → " + entry.Outlet + " · " +
+                        (entry.Problem ?? "连接已交给出口") + " · " + entry.MatchedRule);
                     events.Enqueue(entry);
                     if (Interlocked.Increment(ref eventCount) > 256)
                     {
@@ -310,6 +416,27 @@ namespace RoutingStudio
                             Interlocked.Decrement(ref eventCount);
                     }
                 }
+            }
+            else if (listener >= 0)
+            {
+                var address = Regex.Match(args.Data, @"127\.0\.0\.1:\d{1,5}");
+                if (address.Success)
+                    AddLog("info", "本地入口已监听 " + address.Value);
+            }
+            else if (args.Data.Contains("RESTful API listening"))
+                AddLog("info", "本机核心管理接口已就绪。");
+            else if (args.Data.Contains("Initial configuration complete"))
+                AddLog("info", "代理配置加载完成。");
+            else if (args.Data.Contains("Start initial configuration"))
+                AddLog("info", "开始加载代理配置。");
+            else if (Regex.IsMatch(args.Data, @"level=(?:warning|warn|error|fatal)|""level""\s*:\s*""(?:warning|warn|error|fatal)"""))
+            {
+                // 核心原文可能含订阅 URL、认证或本机路径，只保留已分类的诊断摘要。
+                string lower = args.Data.ToLowerInvariant();
+                string message = failure ?? (lower.Contains("provider") || lower.Contains("download") || lower.Contains("geosite") || lower.Contains("geoip")
+                    ? "节点或规则资源加载异常，请检查源配置和网络。" : lower.Contains("cache")
+                    ? "核心缓存读取异常，请查看工作区和资源目录。" : DescribeFailure(args.Data));
+                AddLog("warning", message);
             }
         }
 
@@ -324,6 +451,7 @@ namespace RoutingStudio
         internal static ConnectionRecord ParseConnection(string line, int probePort)
         {
             Match match = FailedConnection.Match(line);
+            bool failed = match.Success;
             string problem = match.Success ? (match.Groups["policy"].Value == "REJECT" ?
                 "规则拒绝连接" : DescribeFailure(match.Groups["detail"].Value)) : null;
             if (!match.Success)
@@ -331,7 +459,15 @@ namespace RoutingStudio
             string destination = match.Groups["target"].Value;
             if (!match.Success || destination == "127.0.0.1:" + probePort)
                 return null;
-            return new ConnectionRecord(destination, match.Groups["policy"].Value, problem);
+            string matchedRule = match.Groups["rule"].Value;
+            int separator = matchedRule.IndexOf('/');
+            if (failed && separator >= 0)
+                matchedRule = matchedRule.Substring(0, separator) + "(" + matchedRule.Substring(separator + 1) + ")";
+            string policy = match.Groups["policy"].Value;
+            if (policy == "REJECT" || policy == "REJECT-DROP" ||
+                policy.EndsWith("[REJECT]", StringComparison.Ordinal) || policy.EndsWith("[REJECT-DROP]", StringComparison.Ordinal))
+                problem = "规则拒绝连接";
+            return new ConnectionRecord(destination, policy, problem, matchedRule);
         }
 
         private static string DescribeFailure(string detail)
@@ -370,6 +506,8 @@ namespace RoutingStudio
                 disposed = true;
             }
             lifetime.Dispose();
+            controller.Dispose();
+            activeConfiguration = null;
             process.Dispose();
             if (probe != null)
                 probe.Stop();

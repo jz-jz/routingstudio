@@ -1,13 +1,18 @@
 #include "flutter_window.h"
 
+#include <flutter/standard_method_codec.h>
+
 #include <optional>
+#include <variant>
 
 #include "flutter/generated_plugin_registrant.h"
 
 FlutterWindow::FlutterWindow(const flutter::DartProject& project)
     : project_(project) {}
 
-FlutterWindow::~FlutterWindow() {}
+FlutterWindow::~FlutterWindow() {
+  Destroy();
+}
 
 bool FlutterWindow::OnCreate() {
   if (!Win32Window::OnCreate()) {
@@ -25,7 +30,11 @@ bool FlutterWindow::OnCreate() {
     return false;
   }
   RegisterPlugins(flutter_controller_->engine());
-  SetChildContent(flutter_controller_->view()->GetNativeWindow());
+  if (!SetChildContent(flutter_controller_->view()->GetNativeWindow())) {
+    return false;
+  }
+  RegisterWindowChromeChannel();
+  tray_.Attach(GetHandle());
 
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
     this->Show();
@@ -40,17 +49,77 @@ bool FlutterWindow::OnCreate() {
 }
 
 void FlutterWindow::OnDestroy() {
-  if (flutter_controller_) {
-    flutter_controller_ = nullptr;
+  tray_.Detach();
+  if (window_chrome_channel_) {
+    window_chrome_channel_->SetMethodCallHandler(nullptr);
+    window_chrome_channel_.reset();
   }
+  flutter_controller_.reset();
 
   Win32Window::OnDestroy();
+}
+
+void FlutterWindow::RestoreWorkspace() {
+  tray_.RestoreWindow();
+}
+
+void FlutterWindow::RegisterWindowChromeChannel() {
+  maximized_ = IsZoomed(GetHandle()) != FALSE;
+  window_chrome_channel_ = std::make_unique<flutter::MethodChannel<>>(
+      flutter_controller_->engine()->messenger(), "routingstudio/window_chrome",
+      &flutter::StandardMethodCodec::GetInstance());
+  window_chrome_channel_->SetMethodCallHandler(
+      [this](const flutter::MethodCall<>& call,
+             std::unique_ptr<flutter::MethodResult<>> result) {
+        const HWND hwnd = GetHandle();
+        const auto& method = call.method_name();
+        if (method == "isMaximized") {
+          result->Success(flutter::EncodableValue(IsZoomed(hwnd) != FALSE));
+          return;
+        }
+        if (method == "startDrag") {
+          StartDragging();
+        } else if (method == "minimize") {
+          PostMessage(hwnd, WM_SYSCOMMAND, SC_MINIMIZE, 0);
+        } else if (method == "toggleMaximize") {
+          PostMessage(hwnd, WM_SYSCOMMAND,
+                      IsZoomed(hwnd) ? SC_RESTORE : SC_MAXIMIZE, 0);
+        } else if (method == "close") {
+          PostMessage(hwnd, WM_SYSCOMMAND, SC_CLOSE, 0);
+        } else if (method == "exit") {
+          // 由 Flutter 现有的退出流程决定是否真正关闭窗口。
+          PostMessage(hwnd, WM_CLOSE, 0, 0);
+        } else if (method == "setTrayState") {
+          if (const auto* state =
+                  std::get_if<flutter::EncodableMap>(call.arguments())) {
+            const auto running = state->find(flutter::EncodableValue("running"));
+            if (running != state->end()) {
+              if (const auto* value = std::get_if<bool>(&running->second)) {
+                tray_.SetRunning(*value);
+                result->Success();
+                return;
+              }
+            }
+          }
+          result->Error("invalid-arguments",
+                        "setTrayState requires a bool running");
+          return;
+        } else {
+          result->NotImplemented();
+          return;
+        }
+        result->Success();
+      });
 }
 
 LRESULT
 FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               WPARAM const wparam,
                               LPARAM const lparam) noexcept {
+  if (tray_.HandleMessage(message, wparam, lparam)) {
+    return 0;
+  }
+
   // Give Flutter, including plugins, an opportunity to handle window messages.
   if (flutter_controller_) {
     std::optional<LRESULT> result =
@@ -59,13 +128,21 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
     if (result) {
       return *result;
     }
-  }
-
-  switch (message) {
-    case WM_FONTCHANGE:
+    if (message == WM_FONTCHANGE) {
       flutter_controller_->engine()->ReloadSystemFonts();
-      break;
+    }
   }
 
-  return Win32Window::MessageHandler(hwnd, message, wparam, lparam);
+  const LRESULT result =
+      Win32Window::MessageHandler(hwnd, message, wparam, lparam);
+  if (message == WM_SIZE && window_chrome_channel_) {
+    const bool maximized = IsZoomed(hwnd) != FALSE;
+    if (maximized != maximized_) {
+      maximized_ = maximized;
+      window_chrome_channel_->InvokeMethod(
+          "maximizedChanged",
+          std::make_unique<flutter::EncodableValue>(maximized));
+    }
+  }
+  return result;
 }

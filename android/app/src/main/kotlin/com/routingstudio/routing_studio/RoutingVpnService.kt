@@ -1,0 +1,248 @@
+package com.routingstudio.routing_studio
+
+import android.app.Application
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.net.InetAddresses
+import android.net.VpnService
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.os.Message
+import android.os.Messenger
+import android.os.Process
+import android.os.RemoteException
+import android.os.ResultReceiver
+import java.io.File
+import java.util.concurrent.Executors
+
+class RoutingVpnService : VpnService() {
+    private val main = Handler(Looper.getMainLooper())
+    private val worker = Executors.newSingleThreadExecutor()
+    private val shutdownDeadline = Runnable { finish(VpnStatus.CLEANUP_TIMEOUT) }
+    private val lifecycle = VpnServiceLifecycle()
+    private var statusReceiver: ResultReceiver? = null
+    private var statusObserver: Messenger? = null
+    private var currentStatus = VpnStatus.STOPPED
+    private val statusBinder = Messenger(Handler(Looper.getMainLooper()) { incoming ->
+        if (incoming.what != observeMessage || incoming.sendingUid != Process.myUid()) {
+            false
+        } else {
+            statusObserver = incoming.replyTo
+            notifyObserver(currentStatus)
+            true
+        }
+    })
+    private var tunnel: AndroidTunnel? = null
+
+    override fun onBind(intent: Intent): IBinder? =
+        if (intent.action == actionObserve) statusBinder.binder else super.onBind(intent)
+
+    override fun onUnbind(intent: Intent): Boolean {
+        if (intent.action == actionObserve) statusObserver = null
+        return super.onUnbind(intent)
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (Application.getProcessName() != "$packageName:vpn") {
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
+        when (intent?.action) {
+            actionStart -> start(intent)
+            actionStop -> requestStop(VpnStatus.STOPPED)
+            else -> if (lifecycle.canStart) requestStop(VpnStatus.STOPPED)
+        }
+        return START_NOT_STICKY
+    }
+
+    private fun start(intent: Intent) {
+        val receiver = readReceiver(intent)
+        if (!lifecycle.canStart) {
+            publish(receiver, VpnStatus.BUSY)
+            return
+        }
+        statusReceiver = receiver
+        val apps = intent.getStringArrayListExtra(extraPackages)?.distinct().orEmpty()
+        if (apps.size !in 1..100 || apps.any { it.isBlank() }) {
+            requestStop(VpnStatus.INVALID_SCOPE)
+            return
+        }
+        if (prepare(this) != null) {
+            requestStop(VpnStatus.PERMISSION_REQUIRED)
+            return
+        }
+        try {
+            showForeground("正在建立 VPN")
+        } catch (_: RuntimeException) {
+            requestStop(VpnStatus.FOREGROUND_DENIED)
+            return
+        }
+        lifecycle.begin()
+        updateStatus(VpnStatus.STARTING)
+        worker.execute {
+            val failure = try {
+                val profile = VpnProfileStore(this).read()
+                val home = File(noBackupFilesDir, "routing-vpn").apply {
+                    check(isDirectory || mkdir()) { "无法创建 VPN 工作区。" }
+                }
+                val session = AndroidTunnel(this)
+                tunnel = session
+                session.start(
+                    packageNames = apps,
+                    ipv4 = AndroidTunAddress(InetAddresses.parseNumericAddress("198.19.255.249"), 30),
+                    ipv6 = AndroidTunAddress(InetAddresses.parseNumericAddress("fd59:fa73:46fa::1"), 126),
+                    dns = InetAddresses.parseNumericAddress("198.19.255.250"),
+                    mtu = 1500,
+                    engine = MihomoVpnEngine(profile, home),
+                )
+                null
+            } catch (_: Exception) {
+                VpnStatus.STARTUP_FAILED
+            }
+            main.post {
+                if (lifecycle.isStarting) {
+                    if (failure != null) {
+                        requestStop(failure)
+                    } else {
+                        lifecycle.connected()
+                        getSystemService(NotificationManager::class.java)?.notify(notificationId, notification("VPN 已连接"))
+                        updateStatus(VpnStatus.CONNECTED)
+                    }
+                }
+            }
+        }
+    }
+
+    override fun onRevoke() {
+        main.post { requestStop(VpnStatus.PERMISSION_REVOKED) }
+    }
+
+    override fun onDestroy() {
+        if (Application.getProcessName() == "$packageName:vpn") requestStop(VpnStatus.STOPPED)
+        super.onDestroy()
+    }
+
+    private fun requestStop(reason: VpnStatus) {
+        when (lifecycle.requestStop(reason)) {
+            VpnServiceLifecycle.StopAction.IGNORE -> return
+            VpnServiceLifecycle.StopAction.FINISH -> {
+                finish(reason)
+                return
+            }
+            VpnServiceLifecycle.StopAction.CLEANUP -> Unit
+        }
+        updateStatus(VpnStatus.STOPPING)
+        main.postDelayed(shutdownDeadline, 5_000)
+        worker.execute {
+            val closed = try {
+                tunnel?.close()
+                true
+            } catch (_: Exception) {
+                false
+            }
+            main.post { finish(lifecycle.cleanupResult(closed)) }
+        }
+    }
+
+    private fun finish(state: VpnStatus) {
+        if (!lifecycle.finish()) return
+        main.removeCallbacks(shutdownDeadline)
+        worker.shutdown()
+        updateStatus(state)
+        statusReceiver = null
+        statusObserver = null
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+        if (Application.getProcessName() == "$packageName:vpn") {
+            Process.killProcess(Process.myPid())
+        }
+    }
+
+    private fun showForeground(text: String) {
+        val manager = requireNotNull(getSystemService(NotificationManager::class.java))
+        manager.createNotificationChannel(NotificationChannel(channelId, "RoutingStudio VPN", NotificationManager.IMPORTANCE_LOW))
+        val status = notification(text)
+        if (Build.VERSION.SDK_INT >= 34) {
+            startForeground(notificationId, status, ServiceInfo.FOREGROUND_SERVICE_TYPE_SYSTEM_EXEMPTED)
+        } else {
+            startForeground(notificationId, status)
+        }
+    }
+
+    private fun notification(text: String): Notification {
+        val stop = PendingIntent.getService(
+            this,
+            notificationId,
+            stopIntent(this),
+            PendingIntent.FLAG_IMMUTABLE,
+        )
+        return Notification.Builder(this, channelId)
+            .setSmallIcon(android.R.drawable.ic_lock_lock)
+            .setContentTitle("RoutingStudio")
+            .setContentText(text)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .addAction(Notification.Action.Builder(null, "断开", stop).build())
+            .build()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun readReceiver(intent: Intent): ResultReceiver? = if (Build.VERSION.SDK_INT >= 33) {
+        intent.getParcelableExtra(extraStatus, ResultReceiver::class.java)
+    } else {
+        intent.getParcelableExtra(extraStatus)
+    }
+
+    private fun publish(receiver: ResultReceiver?, state: VpnStatus) {
+        receiver?.send(0, Bundle().apply { putString(stateKey, state.wire) })
+    }
+
+    private fun updateStatus(state: VpnStatus) {
+        currentStatus = state
+        publish(statusReceiver, state)
+        notifyObserver(state)
+    }
+
+    private fun notifyObserver(state: VpnStatus) {
+        val recipient = statusObserver ?: return
+        try {
+            recipient.send(Message.obtain(null, observeMessage).apply {
+                data = Bundle().apply { putString(stateKey, state.wire) }
+            })
+        } catch (_: RemoteException) {
+            statusObserver = null
+        }
+    }
+
+    internal companion object {
+        private const val actionStart = "com.routingstudio.routing_studio.vpn.START"
+        private const val actionStop = "com.routingstudio.routing_studio.vpn.STOP"
+        private const val actionObserve = "com.routingstudio.routing_studio.vpn.OBSERVE"
+        private const val extraPackages = "packages"
+        private const val extraStatus = "status"
+        private const val channelId = "routing_vpn"
+        private const val notificationId = 1701
+        const val stateKey = "state"
+        const val observeMessage = 1
+
+        fun startIntent(context: Context, apps: List<String>, receiver: ResultReceiver): Intent =
+            Intent(context, RoutingVpnService::class.java)
+                .setAction(actionStart)
+                .putStringArrayListExtra(extraPackages, ArrayList(apps))
+                .putExtra(extraStatus, receiver)
+
+        fun stopIntent(context: Context): Intent =
+            Intent(context, RoutingVpnService::class.java).setAction(actionStop)
+
+        fun observeIntent(context: Context): Intent =
+            Intent(context, RoutingVpnService::class.java).setAction(actionObserve)
+    }
+}

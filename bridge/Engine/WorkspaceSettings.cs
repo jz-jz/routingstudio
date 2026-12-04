@@ -42,13 +42,24 @@ namespace RoutingStudio
         }
 
         internal string ProfilePath { get { return data.ProfilePath; } set { data.ProfilePath = value; } }
+        internal string ProfileFingerprint { get => data.ProfileFingerprint; set => data.ProfileFingerprint = value; }
+        internal string ClashSubscriptionName { get => data.ClashSubscriptionName; set => data.ClashSubscriptionName = value; }
         internal string CorePath { get { return data.CorePath; } set { data.CorePath = value; } }
         internal string RulesPath { get { return data.RulesPath; } set { data.RulesPath = value; } }
+        internal string DefaultRulesPath => Path.Combine(Path.GetDirectoryName(path), "rules.json");
         internal bool UniVpnAutoImport => data.UniVpnAutoImport;
         internal UniVpnGateway[] UniVpnGateways => data.UniVpnGateways ?? Array.Empty<UniVpnGateway>();
 
-        internal void SaveUniVpn(UniVpnGateway[] gateways, bool autoImport)
+        internal void SaveUniVpn(UniVpnGateway[] gateways, bool autoImport, bool preserveMissingUsername = true)
         {
+            if (preserveMissingUsername)
+                gateways = gateways.Select(gateway =>
+                {
+                    if (gateway.Username != null)
+                        return gateway;
+                    var previous = UniVpnGateways.Where(saved => saved.Host == gateway.Host && saved.Port == gateway.Port).ToArray();
+                    return previous.Length == 1 ? gateway with { Username = previous[0].Username } : gateway;
+                }).ToArray();
             if (UniVpnAutoImport == autoImport && UniVpnGateways.SequenceEqual(gateways))
                 return;
             SettingsData updated = data.Copy();
@@ -66,7 +77,7 @@ namespace RoutingStudio
             return data.Applications.TryGetValue(application, out port) ? port : 0;
         }
 
-        internal void SetPort(string application, int port)
+        internal void SetPort(string application, int port, int activePort)
         {
             if (!ValidPort(port))
                 throw new ArgumentException("代理端口须在 1024 到 65535 之间。");
@@ -74,7 +85,8 @@ namespace RoutingStudio
                 return;
             if (port == data.DefaultPort || data.Applications.ContainsValue(port))
                 throw new ArgumentException("该端口已经分配给工作台的其他入口。");
-            ProxyEngine.CheckPort(port);
+            if (port != activePort)
+                ProxyEngine.CheckPort(port);
             SettingsData updated = data.Copy();
             if (application == null)
                 updated.DefaultPort = port;
@@ -83,13 +95,13 @@ namespace RoutingStudio
             Save(updated);
         }
 
-        internal ProxyEndpoints GetEndpoints(IEnumerable<RouteRule> rules)
+        internal ProxyEndpoints GetEndpoints(IEnumerable<RouteRule> rules, int probePort = 0)
         {
             var active = rules.Where(rule => rule.Kind == RuleKind.Application)
                 .Select(rule => rule.Target).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
             string[] missing = active.Where(name => !data.Applications.ContainsKey(name)).ToArray();
             int missingDefault = data.DefaultPort == 0 ? 1 : 0;
-            var used = new HashSet<int>(data.Applications.Values) { data.DefaultPort };
+            var used = new HashSet<int>(data.Applications.Values) { data.DefaultPort, probePort };
             int[] ports = ProxyEngine.AvailablePorts(missing.Length + missingDefault + 1, used);
             if (missingDefault == 1 || missing.Length > 0)
             {
@@ -100,7 +112,7 @@ namespace RoutingStudio
                     updated.Applications.Add(missing[index], ports[index + 1 + missingDefault]);
                 Save(updated);
             }
-            return new ProxyEndpoints(data.DefaultPort, ports[0],
+            return new ProxyEndpoints(data.DefaultPort, probePort == 0 ? ports[0] : probePort,
                 active.ToDictionary(name => name, name => data.Applications[name], StringComparer.OrdinalIgnoreCase));
         }
 
@@ -183,11 +195,13 @@ namespace RoutingStudio
     internal sealed class SettingsData
     {
         public string ProfilePath { get; set; }
+        public string ProfileFingerprint { get; set; }
         public string CorePath { get; set; }
         public string RulesPath { get; set; }
         public int DefaultPort { get; set; }
         public Dictionary<string, int> Applications { get; set; }
         public bool UniVpnAutoImport { get; set; }
+        public string ClashSubscriptionName { get; set; }
         public UniVpnGateway[] UniVpnGateways { get; set; }
 
         internal SettingsData Copy()

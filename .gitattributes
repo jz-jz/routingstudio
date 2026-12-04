@@ -1,3 +1,8 @@
 * text=auto
 *.ps1 text eol=crlf
 *.ico binary
+android/engines/mihomo/*.go text eol=lf
+android/engines/mihomo/go.mod text eol=lf
+android/engines/mihomo/go.sum text eol=lf
+android/engines/mihomo/easytier-release.json text eol=lf
+android/engines/mihomo/easytier-patches/*.patch text eol=lf whitespace=-blank-at-eol

@@ -10,6 +10,8 @@ add_executable(${BINARY_NAME} WIN32
   "flutter_window.cpp"
   "main.cpp"
   "utils.cpp"
+  "window_activation.cpp"
+  "window_tray.cpp"
   "win32_window.cpp"
   "${FLUTTER_MANAGED_DIR}/generated_plugin_registrant.cc"
   "Runner.rc"
@@ -19,6 +21,7 @@ add_executable(${BINARY_NAME} WIN32
 # Apply the standard set of build settings. This can be removed for applications
 # that need different build settings.
 apply_standard_settings(${BINARY_NAME})
+target_compile_options(${BINARY_NAME} PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/utf-8>)
 
 # Add preprocessor definitions for the build version.
 target_compile_definitions(${BINARY_NAME} PRIVATE "FLUTTER_VERSION=\"${FLUTTER_VERSION}\"")
@@ -33,9 +36,43 @@ target_compile_definitions(${BINARY_NAME} PRIVATE "NOMINMAX")
 # Add dependency libraries and include directories. Add any application-specific
 # dependencies here.
 target_link_libraries(${BINARY_NAME} PRIVATE flutter flutter_wrapper_app)
-target_link_libraries(${BINARY_NAME} PRIVATE "dwmapi.lib")
+target_link_libraries(${BINARY_NAME} PRIVATE dwmapi shell32)
 target_link_options(${BINARY_NAME} PRIVATE "$<$<CONFIG:Release>:/PDBALTPATH:%_PDB%>")
 target_include_directories(${BINARY_NAME} PRIVATE "${CMAKE_SOURCE_DIR}")
 
 # Run the Flutter tool portions of the build. This must not be removed.
 add_dependencies(${BINARY_NAME} flutter_assemble)
+
+set(RUNNER_TEST_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../tool/test")
+add_executable(routingstudio_windows_tray_test EXCLUDE_FROM_ALL
+  "${RUNNER_TEST_DIR}/windows_tray_test.cpp"
+  "window_activation.cpp"
+  "window_tray.cpp"
+  "Runner.rc"
+)
+target_link_libraries(routingstudio_windows_tray_test PRIVATE shell32)
+
+add_executable(routingstudio_windows_frame_test EXCLUDE_FROM_ALL
+  "${RUNNER_TEST_DIR}/windows_frame_test.cpp"
+  "win32_window.cpp"
+  "Runner.rc"
+  "runner.exe.manifest"
+)
+target_link_libraries(routingstudio_windows_frame_test PRIVATE flutter dwmapi)
+add_custom_command(TARGET routingstudio_windows_frame_test POST_BUILD
+  COMMAND ${CMAKE_COMMAND} -E copy_if_different "${FLUTTER_LIBRARY}"
+          "$<TARGET_FILE_DIR:routingstudio_windows_frame_test>"
+  VERBATIM
+)
+
+add_executable(routingstudio_windows_portable_test EXCLUDE_FROM_ALL
+  "${RUNNER_TEST_DIR}/windows_portable_test.cpp"
+)
+foreach(test_target IN ITEMS routingstudio_windows_tray_test
+                             routingstudio_windows_frame_test
+                             routingstudio_windows_portable_test)
+  apply_standard_settings(${test_target})
+  target_compile_options(${test_target} PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/utf-8>)
+  set_target_properties(${test_target} PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/native-tests")
+endforeach()
