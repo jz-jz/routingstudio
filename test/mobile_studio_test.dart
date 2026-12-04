@@ -492,8 +492,10 @@ void main() {
   for (final (width, height, scale) in [
     (320.0, 640.0, 1.0),
     (320.0, 640.0, 1.6),
+    (320.0, 640.0, 2.0),
     (393.0, 851.0, 1.0),
     (480.0, 900.0, 2.0),
+    (640.0, 360.0, 1.6),
   ]) {
     testWidgets('安卓 $width px / $scale 倍字号的首页账号与规则排版', (tester) async {
       tester.view.devicePixelRatio = 1;
@@ -523,6 +525,7 @@ void main() {
       }
 
       await tester.ensureVisible(find.text('UniVPN 账号'));
+      await tester.pumpAndSettle();
       await tester.tap(find.text('UniVPN 账号'));
       await tester.pumpAndSettle();
       expect(
@@ -538,6 +541,7 @@ void main() {
       await tester.tap(find.byType(BackButton));
       await tester.pumpAndSettle();
       await tester.ensureVisible(find.text('添加分流规则'));
+      await tester.pumpAndSettle();
       await tester.tap(find.text('添加分流规则'));
       await tester.pumpAndSettle();
       await tester.enterText(

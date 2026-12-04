@@ -1036,11 +1036,9 @@ internal sealed partial class NativeTunCapture : IAsyncDisposable
             CheckWin32(GetIpInterfaceEntry(ref row), "查询自有 TUN 接口");
             if (row.Luid != luid || row.Index != index || row.Family != family)
                 throw new IOException("TUN 接口身份变化，未配置接口参数。");
-            // 应用可能绑定另一块网卡的本机源地址；自有 TUN 要能接管这类发包并回注应答。
-            row.WeakHostSend = 1;
-            row.WeakHostReceive = 1;
-            row.Mtu = 1400;
-            CheckWin32(SetIpInterfaceEntry(in row), "配置自有 TUN 接口的收发模式与 MTU");
+            row.PrepareCaptureUpdate();
+            string version = family == (ushort)AddressFamily.InterNetwork ? "IPv4" : "IPv6";
+            CheckWin32(SetIpInterfaceEntry(ref row), $"配置自有 TUN 接口的 {version} 收发模式与 MTU");
             CheckWin32(GetIpInterfaceEntry(ref row), "复核自有 TUN 接口");
             if (row.Luid != luid || row.Index != index || row.Family != family ||
                 row.WeakHostSend != 1 || row.WeakHostReceive != 1 || row.Mtu != 1400)
@@ -1120,7 +1118,18 @@ internal sealed partial class NativeTunCapture : IAsyncDisposable
         [FieldOffset(16)] internal uint Index;
         [FieldOffset(42)] internal byte WeakHostSend;
         [FieldOffset(43)] internal byte WeakHostReceive;
+        [FieldOffset(144)] internal uint SitePrefixLength;
         [FieldOffset(152)] internal uint Mtu;
+
+        internal void PrepareCaptureUpdate()
+        {
+            // IPv4 的 Get 可能返回非零前缀，但 Set 要求此字段为零；IPv6 保留读回值。
+            if (Family == (ushort)AddressFamily.InterNetwork) SitePrefixLength = 0;
+            // 应用可能绑定另一块网卡的本机源地址；自有 TUN 要能接管这类发包并回注应答。
+            WeakHostSend = 1;
+            WeakHostReceive = 1;
+            Mtu = 1400;
+        }
     }
 
     [DllImport("iphlpapi.dll", ExactSpelling = true)]
@@ -1136,7 +1145,7 @@ internal sealed partial class NativeTunCapture : IAsyncDisposable
     [DllImport("iphlpapi.dll", ExactSpelling = true)]
     private static extern uint GetIpInterfaceEntry(ref IpInterfaceRow row);
     [DllImport("iphlpapi.dll", ExactSpelling = true)]
-    private static extern uint SetIpInterfaceEntry(in IpInterfaceRow row);
+    private static extern uint SetIpInterfaceEntry(ref IpInterfaceRow row);
 
     private sealed class PrefixStream(NetworkStream inner, Socket socket, byte[] prefix) :
         Stream, NativeProxyListener.IWriteHalfClose

@@ -18,6 +18,7 @@ $testSources = @(
     'ClashYamlTest.cs'
     'NativeIpPacketTest.cs'
     'NativeNatTableTest.cs'
+    'NativeTunCaptureTest.cs'
     'NativeEgressTest.cs'
     'NativeProxyListenerTest.cs'
     'NativeRoutingPlanTest.cs'
@@ -45,6 +46,7 @@ internal static class NativeTestEntry
             (nameof(ClashYamlTest), typeof(ClashYamlTest), nameof(ClashYamlTest.Run)),
             (nameof(NativeIpPacketTest), typeof(NativeIpPacketTest), nameof(NativeIpPacketTest.Run)),
             (nameof(NativeNatTableTest), typeof(NativeNatTableTest), nameof(NativeNatTableTest.Run)),
+            ("NativeTunCaptureTest", typeof(NativeTunCapture), nameof(NativeTunCapture.AssertCaptureInterfaceWriteContract)),
             ("NativeEgressTest", typeof(NativeEgress), "Main"),
             (nameof(NativeProxyListenerTest), typeof(NativeProxyListenerTest), "Main"),
             (nameof(NativeRoutingPlanTest), typeof(NativeRoutingPlanTest), "Main"),
