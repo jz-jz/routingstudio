@@ -40,16 +40,144 @@ jobs:
       - name: Verify real TUN traffic on the disposable runner
         shell: pwsh
         run: |
-          $stage = Join-Path (Get-Location) ('build/.tmp/capture-driver-' + [Guid]::NewGuid().ToString('N'))
+          if (-not [OperatingSystem]::IsWindows() -or $env:GITHUB_ACTIONS -cne 'true' -or
+              $env:RUNNER_ENVIRONMENT -cne 'github-hosted') {
+            throw 'WinDivert capture and service cleanup require a disposable GitHub-hosted Windows runner.'
+          }
+
+          function Invoke-WinDivertSc([string] $Operation) {
+            $PSNativeCommandUseErrorActionPreference = $false
+            $lines = @(sc.exe $Operation WinDivert)
+            [pscustomobject]@{ ExitCode = $LASTEXITCODE; Lines = $lines }
+          }
+
+          function Get-WinDivertImagePath {
+            $path = (Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services\WinDivert' -Name ImagePath -ErrorAction SilentlyContinue).ImagePath
+            if ($path) {
+              $path = $path.Trim().Trim('"') -replace '^(?:\\\?\?\\|\\\\\?\\)', ''
+              if ([IO.Path]::IsPathFullyQualified($path)) { [IO.Path]::GetFullPath($path) }
+            }
+          }
+
+          $initial = Invoke-WinDivertSc query
+          if ($initial.ExitCode -ne 1060) {
+            $initial.Lines | ForEach-Object { Write-Host $_ }
+            throw "WinDivert must be absent before staging (sc query exit $($initial.ExitCode), expected 1060). No service was touched."
+          }
+          Write-Host 'Initial WinDivert sc query exit 1060: service absent before staging.'
+
+          $stage = [IO.Path]::GetFullPath((Join-Path (Get-Location) ('build/.tmp/capture-driver-' + [Guid]::NewGuid().ToString('N'))))
+          $testRoot = [IO.Path]::GetFullPath((Join-Path (Get-Location) 'build/.tmp')) + '\'
+          $divertLock = Get-Content -LiteralPath '.\licenses\WinDivert-2.2.2.lock.json' -Raw -Encoding UTF8 | ConvertFrom-Json
+          $stageDriver = [IO.Path]::GetFullPath((Join-Path (Join-Path $stage 'windivert') $divertLock.driver.path))
+          $stageDll = [IO.Path]::GetFullPath((Join-Path (Join-Path $stage 'windivert') $divertLock.dll.path))
+          $captureInvoked = $false
+
+          function Assert-CaptureProcessesExited {
+            $processes = Get-CimInstance -ClassName Win32_Process -Filter "Name = 'Tests.exe'" -Property ProcessId, ExecutablePath, CommandLine -ErrorAction Stop
+            foreach ($process in $processes) {
+              if (!$process.ExecutablePath -or ![IO.Path]::IsPathFullyQualified($process.ExecutablePath)) {
+                throw "Cannot verify Tests.exe PID $($process.ProcessId) executable path; WinDivert cleanup is unconfirmed."
+              }
+              $exe = [IO.Path]::GetFullPath($process.ExecutablePath)
+              $command = ([string]$process.CommandLine).Replace('/', '\')
+              $mentionsDll = $command.Contains($stageDll, [StringComparison]::OrdinalIgnoreCase)
+              $mentionsStage = $mentionsDll -or $command.Contains($stage, [StringComparison]::OrdinalIgnoreCase)
+              if (!$exe.StartsWith($testRoot, [StringComparison]::OrdinalIgnoreCase) -and !$mentionsStage) { continue }
+              # 监护进程的专用入口只恢复系统代理，不加载 WinDivert。
+              if (!$mentionsDll -and $command -match '^\s*(?:"[^"]+"|\S+)\s+--watch-system-proxy\s+(?:"[^"]+"|\S+)\s+[0-9a-f-]{36}\s*$') { continue }
+              if ($mentionsStage) {
+                throw "Tests.exe PID $($process.ProcessId) still references this stage; WinDivert cleanup is unconfirmed."
+              }
+              throw "Cannot verify the capture arguments of Tests.exe PID $($process.ProcessId) under this project's build/.tmp; WinDivert cleanup is unconfirmed."
+            }
+          }
+
+          function Assert-StageWinDivert($Service) {
+            $Service.Refresh()
+            if ($Service.ServiceType -ne [System.ServiceProcess.ServiceType]::KernelDriver -or
+                (Get-WinDivertImagePath) -ine $stageDriver) {
+              throw 'WinDivert does not match this stage kernel driver; the service will not be touched.'
+            }
+            $file = Get-Item -LiteralPath $stageDriver -Force
+            if ($file -isnot [IO.FileInfo]) {
+              throw 'The stage WinDivert driver is not a regular file.'
+            }
+            for ($item = $file; $null -ne $item; $item = $(if ($item -is [IO.FileInfo]) { $item.Directory } else { $item.Parent })) {
+              if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                throw 'The stage WinDivert driver path contains a filesystem link; the service will not be touched.'
+              }
+            }
+            if ((Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash -ine $divertLock.driver.sha256) {
+              throw 'The stage WinDivert driver hash does not match the source lock; the service will not be touched.'
+            }
+          }
+
+          function Remove-CaptureWinDivert {
+            if ($captureInvoked) { Assert-CaptureProcessesExited }
+            $current = Invoke-WinDivertSc query
+            if ($current.ExitCode -eq 1060) { return }
+            if ($current.ExitCode -ne 0 -or !$captureInvoked -or $initial.ExitCode -ne 1060) {
+              throw "Cannot establish ownership of WinDivert (sc query exit $($current.ExitCode)). No service was touched."
+            }
+
+            Add-Type -AssemblyName System.ServiceProcess.ServiceController
+            $service = [System.ServiceProcess.ServiceController]::new('WinDivert')
+            try {
+              Assert-StageWinDivert $service
+              if ($service.Status -notin @('Stopped', 'StopPending')) {
+                # sc stop 仅请求停止指定服务，不递归停止依赖它的服务。
+                $stop = Invoke-WinDivertSc stop
+                if ($stop.ExitCode -ne 0) {
+                  throw "Could not stop this stage's WinDivert service (sc stop exit $($stop.ExitCode))."
+                }
+              }
+              # 官方 DLL 创建服务时会标记删除。停止后，服务可能直接消失。
+              try {
+                $service.WaitForStatus([System.ServiceProcess.ServiceControllerStatus]::Stopped, [TimeSpan]::FromSeconds(30))
+              } catch {
+                if ((Invoke-WinDivertSc query).ExitCode -ne 1060) { throw }
+              }
+              $afterStop = Invoke-WinDivertSc query
+              if ($afterStop.ExitCode -eq 1060) {
+                Write-Host 'This stage WinDivert service is absent after stop; sc query confirmed exit 1060.'
+                return
+              }
+              if ($afterStop.ExitCode -ne 0) {
+                throw "Cannot verify WinDivert status after stop (sc query exit $($afterStop.ExitCode))."
+              }
+              Assert-CaptureProcessesExited
+              Assert-StageWinDivert $service
+              if ($service.Status -ne [System.ServiceProcess.ServiceControllerStatus]::Stopped) {
+                throw 'WinDivert no longer reports Stopped; the service will not be deleted.'
+              }
+            } finally {
+              $service.Dispose()
+            }
+
+            $delete = Invoke-WinDivertSc delete
+            $afterDelete = Invoke-WinDivertSc query
+            if ($delete.ExitCode -notin @(0, 1060, 1072) -or $afterDelete.ExitCode -ne 1060) {
+              throw "WinDivert removal is not confirmed (sc delete exit $($delete.ExitCode), query exit $($afterDelete.ExitCode))."
+            }
+            Write-Host 'This stage WinDivert service was stopped and deleted; sc query confirmed exit 1060.'
+          }
+
           $captureFailure = $null
           try {
             $driver = .\tool\Stage-Wintun.ps1 -OutputDirectory $stage
             $divert = .\tool\Stage-WinDivert.ps1 -OutputDirectory (Join-Path $stage 'windivert')
+            $beforeCapture = Invoke-WinDivertSc query
+            if ($beforeCapture.ExitCode -ne 1060) {
+              throw "WinDivert is no longer confirmed absent after staging (sc query exit $($beforeCapture.ExitCode))."
+            }
+            $captureInvoked = $true
             .\tool\Test-WindowsCapture.ps1 -AllowNetworkChanges -WintunDllPath $driver.Files['bridge/native/wintun.dll'] -WinDivertDllPath $divert.Files['bridge/native/WinDivert.dll']
           } catch {
             $captureFailure = $_
           } finally {
             try {
+              Remove-CaptureWinDivert
               .\tool\Recycle-BuildStage.ps1 -Path $stage
             } catch {
               $cleanupFailure = $_
@@ -59,16 +187,15 @@ jobs:
                 $item = Get-Item -LiteralPath $stagePath -Force -ErrorAction SilentlyContinue -ErrorVariable stageReadError
                 $exists = if ($item) { 'true' } elseif ($stageReadError.CategoryInfo.Category -contains 'ObjectNotFound') { 'false' } else { 'unknown' }
                 $attributes = if ($item) { $item.Attributes } else { 'unavailable' }
-                Write-Host ('Recycle stage: path={0}; exists={1}; attributes={2}; exception={3}; HResult=0x{4:X8}' -f $stagePath, $exists, $attributes, $cause.GetType().FullName, $cause.HResult)
+                Write-Host ('Capture stage cleanup: path={0}; exists={1}; attributes={2}; exception={3}; HResult=0x{4:X8}' -f $stagePath, $exists, $attributes, $cause.GetType().FullName, $cause.HResult)
 
-                $PSNativeCommandUseErrorActionPreference = $false
-                sc.exe query WinDivert
-                $imagePath = (Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services\WinDivert' -Name ImagePath -ErrorAction SilentlyContinue).ImagePath
-                $expected = Join-Path $stagePath 'windivert\bridge\native\WinDivert64.sys'
+                $query = Invoke-WinDivertSc query
+                $query.Lines | ForEach-Object { Write-Host $_ }
+                $imagePath = Get-WinDivertImagePath
                 if (!$imagePath) {
                   Write-Host 'WinDivert ImagePath: missing or unreadable'
-                } elseif (($imagePath.Trim('"') -replace '^(?:\\\?\?\\|\\\\\?\\)', '') -ieq $expected) {
-                  Write-Host "WinDivert ImagePath: $expected"
+                } elseif ($imagePath -ieq $stageDriver) {
+                  Write-Host "WinDivert ImagePath: $stageDriver"
                 } else {
                   Write-Host 'WinDivert ImagePath: set, but does not match this stage driver'
                 }

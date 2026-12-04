@@ -201,6 +201,7 @@ internal sealed class NativeDivertDevice : IAsyncDisposable
 
     // https://reqrypt.org/windivert-doc.html#filter_language
     // IPv4/IPv6 DHCP 在单播续租时仍须通过；组播和 IPv4 有限广播不进入应用分流。
+    // 2.2.2 的 DSL 只允许否定单个测试，DHCP 端口对须用等价的逐项不等式。
     internal static string BuildFilter(uint tunInterfaceIndex)
     {
         ArgumentOutOfRangeException.ThrowIfZero(tunInterfaceIndex);
@@ -209,9 +210,9 @@ internal sealed class NativeDivertDevice : IAsyncDisposable
             "(not ip or (ip.DstAddr != 255.255.255.255 and " +
             "(ip.DstAddr < 224.0.0.0 or ip.DstAddr > 239.255.255.255))) and " +
             "(not ipv6 or ipv6.DstAddr < ff00::) and " +
-            "not (udp and ((udp.SrcPort == 68 and udp.DstPort == 67) or " +
-            "(udp.SrcPort == 67 and udp.DstPort == 68) or " +
-            "(udp.SrcPort == 546 and udp.DstPort == 547) or (udp.SrcPort == 547 and udp.DstPort == 546)))";
+            "(not udp or ((udp.SrcPort != 68 or udp.DstPort != 67) and " +
+            "(udp.SrcPort != 67 or udp.DstPort != 68) and " +
+            "(udp.SrcPort != 546 or udp.DstPort != 547) and (udp.SrcPort != 547 or udp.DstPort != 546)))";
     }
 
     internal async ValueTask<NativeDivertPacket> ReadPacketAsync(CancellationToken cancellation)
