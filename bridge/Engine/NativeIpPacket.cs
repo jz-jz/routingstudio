@@ -94,6 +94,25 @@ namespace RoutingStudio
             return status;
         }
 
+        // 仅用于可信驱动捕获的出站包。false 表示相应字段未提供有效值，不能从包内容自行推断。
+        // 成功后，解析和旁路回注都应使用同一份已验证的报文。
+        internal static NativeIpPacketStatus NormalizeCapturedChecksums(Span<byte> packet,
+            bool ipChecksumValid, bool tcpChecksumValid, bool udpChecksumValid)
+        {
+            var captured = new CapturedChecksums(ipChecksumValid, tcpChecksumValid, udpChecksumValid);
+            NativeIpPacketStatus status = ReadLayout(packet, out Layout layout, captured);
+            if (status != NativeIpPacketStatus.Success)
+                return status;
+
+            bool writeIpv4 = layout.Version == 4 && !captured.IpValid;
+            bool writeTransport = !captured.TransportValid(layout.Protocol);
+            if (!writeIpv4 && !writeTransport)
+                return NativeIpPacketStatus.Success;
+
+            WriteChecksums(packet, layout, writeIpv4, writeTransport);
+            return ReadLayout(packet, out _);
+        }
+
         // 每个地址必须与报文同族；失败时不修改报文字节。IPv6 作用域编号不在 IP 头中。
         internal static NativeIpPacketStatus RewriteAddresses(Span<byte> packet, IPAddress source, IPAddress destination) =>
             RewriteEndpoints(packet, source, null, destination, null);
@@ -160,7 +179,8 @@ namespace RoutingStudio
             return NativeIpPacketStatus.Success;
         }
 
-        private static NativeIpPacketStatus ReadLayout(ReadOnlySpan<byte> packet, out Layout layout)
+        private static NativeIpPacketStatus ReadLayout(ReadOnlySpan<byte> packet, out Layout layout,
+            CapturedChecksums? captured = null)
         {
             layout = default;
             if (packet.IsEmpty)
@@ -176,7 +196,7 @@ namespace RoutingStudio
                 ipLength = (packet[0] & 0x0F) * 4;
                 if (ipLength < Ipv4Minimum || ipLength > packet.Length || Read16(packet, 2) != packet.Length)
                     return NativeIpPacketStatus.InvalidPacket;
-                if (Checksum(Sum(packet.Slice(0, ipLength))) != 0)
+                if (captured?.IpValid != false && Checksum(Sum(packet.Slice(0, ipLength))) != 0)
                     return NativeIpPacketStatus.InvalidChecksum;
                 ushort fragment = Read16(packet, 6);
                 if ((fragment & 0x8000) != 0)
@@ -233,14 +253,17 @@ namespace RoutingStudio
                 return NativeIpPacketStatus.UnsupportedTransport;
 
             var candidate = new Layout(version, ipLength, protocol, transportLength, authenticated);
-            if (protocol == ProtocolType.Udp && Read16(transport, 6) == 0)
+            if (captured?.TransportValid(protocol) != false)
             {
-                // IPv4 UDP 允许发送方省略校验和；普通 IPv6 UDP 必须提供。
-                if (version == 6)
+                if (protocol == ProtocolType.Udp && Read16(transport, 6) == 0)
+                {
+                    // IPv4 UDP 的零值表示发送方省略校验和；IPv6 必须提供。
+                    if (version == 6)
+                        return NativeIpPacketStatus.InvalidChecksum;
+                }
+                else if (TransportChecksum(packet, candidate) != 0)
                     return NativeIpPacketStatus.InvalidChecksum;
             }
-            else if (TransportChecksum(packet, candidate) != 0)
-                return NativeIpPacketStatus.InvalidChecksum;
             layout = candidate;
             return NativeIpPacketStatus.Success;
         }
@@ -346,13 +369,16 @@ namespace RoutingStudio
             return NativeIpPacketStatus.Success;
         }
 
-        private static void WriteChecksums(Span<byte> packet, Layout layout)
+        private static void WriteChecksums(Span<byte> packet, Layout layout, bool writeIpv4 = true,
+            bool writeTransport = true)
         {
-            if (layout.Version == 4)
+            if (writeIpv4 && layout.Version == 4)
             {
                 Write16(packet, Ipv4ChecksumOffset, 0);
                 Write16(packet, Ipv4ChecksumOffset, Checksum(Sum(packet.Slice(0, layout.IpHeaderLength))));
             }
+            if (!writeTransport)
+                return;
             Write16(packet, layout.ChecksumOffset, 0);
             ushort checksum = TransportChecksum(packet, layout);
             // 在线路上 UDP 的 0000 表示没有校验和，计算结果为零时编码为 FFFF。
@@ -393,6 +419,11 @@ namespace RoutingStudio
 
         private static void Write16(Span<byte> bytes, int offset, ushort value) =>
             BinaryPrimitives.WriteUInt16BigEndian(bytes.Slice(offset), value);
+
+        private readonly record struct CapturedChecksums(bool IpValid, bool TcpValid, bool UdpValid)
+        {
+            internal bool TransportValid(ProtocolType protocol) => protocol == ProtocolType.Tcp ? TcpValid : UdpValid;
+        }
 
         private readonly struct Layout
         {

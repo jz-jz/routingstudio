@@ -88,17 +88,20 @@ $checkPayload = Join-Path $PSScriptRoot 'Assert-WindowsPayloadPrivacy.ps1'
 $recycleStage = Join-Path $PSScriptRoot 'Recycle-BuildStage.ps1'
 $tempRoot = [IO.Directory]::CreateDirectory((Join-Path $build '.tmp')).FullName
 $null = Get-RegularItem $tempRoot -Directory
-$wintunStage = Join-Path $tempRoot "wintun-$([guid]::NewGuid().ToString('N'))"
+$driverStage = Join-Path $tempRoot "windows-drivers-$([guid]::NewGuid().ToString('N'))"
 $created = $false
 $completed = $false
 try {
     $wintun = $null
     try {
-        $wintun = & (Join-Path $PSScriptRoot 'Stage-Wintun.ps1') -OutputDirectory $wintunStage
+        $wintun = & (Join-Path $PSScriptRoot 'Stage-Wintun.ps1') -OutputDirectory $driverStage
+        $winDivert = & (Join-Path $PSScriptRoot 'Stage-WinDivert.ps1') -OutputDirectory (Join-Path $driverStage 'windivert')
         $files = [ordered]@{}
         foreach ($relative in (& $checkPayload -Layout)) {
             $source = if ($wintun.Files.Contains($relative)) {
                 $wintun.Files[$relative]
+            } elseif ($winDivert.Files.Contains($relative)) {
+                $winDivert.Files[$relative]
             } elseif ($relative -clike 'bridge/*') {
                 Join-Path $bridge $relative.Substring(7)
             } elseif ($relative -clike 'licenses/.NET-*') {
@@ -127,12 +130,30 @@ try {
     }
     $runtimePaths = @(& $checkPayload -Directory $output -PassThru)
     if (!$InstallerPayload) {
+        $sourceCommit = & git -C $repo rev-parse --verify HEAD
+        if ($LASTEXITCODE -ne 0 -or $sourceCommit -cnotmatch '\A[a-f0-9]{40}\z') {
+            throw '无法核验便携包来源的 40 位 Git HEAD。'
+        }
+        $sourceChanges = @(& git --no-optional-locks -C $repo status --porcelain=v1 --untracked-files=normal)
+        if ($LASTEXITCODE -ne 0) {
+            throw '无法核验便携包来源工作区是否包含未提交差异。'
+        }
+        $sourceLabel = if ($sourceChanges.Count) {
+            '本地未发布构建：工作区含未提交差异，以下 HEAD 仅为源码基线，不代表本包的完整对应源码。'
+        } else {
+            '本包对应的完整应用源码：'
+        }
         $instructions = @"
 RoutingStudio $($plan.ProductVersion) · Windows x64 · 免安装版
 
+$sourceLabel
+Git HEAD：$sourceCommit
+https://github.com/jz-jz/routingstudio/tree/$sourceCommit
+
 请保留整个文件夹并双击 RoutingStudio.exe。DLL、data 和 bridge 是必需运行文件，不需要安装开发 SDK。
 Windows 需要 Microsoft Visual C++ x64 运行库；缺失时请从微软官方安装：https://aka.ms/vs/17/release/vc_redist.x64.exe
-使用 RoutingStudio 自研分流和网关认证；随包的 Wintun 提供虚拟网卡，预编译许可见 licenses/Wintun-Prebuilt-LICENSE.txt。
+使用 RoutingStudio 自研分流和网关认证。随包的 Wintun 提供虚拟网卡，许可见 licenses/Wintun-Prebuilt-LICENSE.txt。
+随包的 WinDivert 是按 LGPLv3 分发的抓包组件；原许可与重链接说明见 licenses/WinDivert-2.2.2-LICENSE.txt 和 licenses/WinDivert-2.2.2-SOURCE.md。
 
 1. 在「配置」预览本机 Clash 配置或手动选文件，核对摘要后确认导入。
 2. 在「规则」选择应用、添加网站并指定出口，点击「保存并启动」。

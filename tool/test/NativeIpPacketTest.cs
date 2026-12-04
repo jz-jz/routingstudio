@@ -36,6 +36,7 @@ namespace RoutingStudio
             Equal((ushort)0x220D, ReferenceChecksum(Bytes("0001F203F4F5F6F7")), "RFC 1071 校验和例");
             ReadVectors();
             RewriteVectors();
+            NormalizeCapturedVectors();
             ResponseVectors();
             RejectInvalidPackets();
             RejectUnsupportedPackets();
@@ -135,6 +136,91 @@ namespace RoutingStudio
                 "改写源和目标地址");
             WireEquals(expected, packet, "改写结果与固定报文逐字节相同");
             CheckWireChecksums(packet, version, protocol, ipLength);
+        }
+
+        private static void NormalizeCapturedVectors()
+        {
+            byte[] packet = Bytes(Ipv4Tcp); // 有 IPv4 选项和奇数载荷。
+            SetWord(packet, 10, 0);
+            SetWord(packet, 40, 0x1234); // 驱动卸载字段可以是非零的中间值。
+            Status(NativeIpPacketStatus.InvalidChecksum, packet, "普通读取仍拒绝未完成校验和的包");
+            Equal(NativeIpPacketStatus.Success, NativeIpPacket.NormalizeCapturedChecksums(packet, false, false, true),
+                "重算 IPv4 头和 TCP 两个未完成字段");
+            WireEquals(Ipv4Tcp, packet, "IPv4/TCP 重算结果与固定报文一致");
+            CheckWireChecksums(packet, 4, 6, 24);
+            Status(NativeIpPacketStatus.Success, packet, "归一化输出能严格读取");
+
+            packet = Bytes(Ipv4TcpZeroChecksum);
+            SetWord(packet, 36, 0xFFFF); // TCP 校验和的等价表示；驱动已标有效便不得改写。
+            byte[] complete = (byte[])packet.Clone();
+            SetWord(packet, 10, 0);
+            Equal(NativeIpPacketStatus.Success, NativeIpPacket.NormalizeCapturedChecksums(packet, false, true, false),
+                "仅需归一化 IPv4 头，忽略与 TCP 无关的 UDP 标志");
+            Equal(true, packet.AsSpan().SequenceEqual(complete), "保留已经有效的 TCP 校验和原值");
+
+            packet = Bytes(Ipv6Tcp);
+            SetWord(packet, 56, 0);
+            Equal(NativeIpPacketStatus.Success, NativeIpPacket.NormalizeCapturedChecksums(packet, true, false, true),
+                "IPv6 TCP 只重算传输校验和");
+            WireEquals(Ipv6Tcp, packet, "IPv6/TCP 重算结果与固定报文一致");
+            CheckWireChecksums(packet, 6, 6, 40);
+
+            packet = Bytes(UdpZeroReply6);
+            SetWord(packet, 46, 0);
+            Status(NativeIpPacketStatus.InvalidChecksum, packet, "普通读取拒绝 IPv6 UDP 零校验和");
+            Equal(NativeIpPacketStatus.Success, NativeIpPacket.NormalizeCapturedChecksums(packet, false, true, false),
+                "驱动未标有效时补算 IPv6 UDP 校验和");
+            WireEquals(UdpZeroReply6, packet, "UDP 计算为零时按规范写 FFFF");
+            CheckWireChecksums(packet, 6, 17, 40);
+
+            packet = Bytes(Ipv4Udp);
+            SetWord(packet, 26, 0);
+            Status(NativeIpPacketStatus.Success, packet, "普通读取保留 IPv4 UDP 省略校验和语义");
+            complete = (byte[])packet.Clone();
+            Equal(NativeIpPacketStatus.Success, NativeIpPacket.NormalizeCapturedChecksums(packet, true, true, true),
+                "可信出站标志未指示卸载时允许 IPv4 UDP 合法省略校验和");
+            Equal(true, packet.AsSpan().SequenceEqual(complete), "不补写发送方有意省略的校验和");
+            Equal(NativeIpPacketStatus.Success, NativeIpPacket.NormalizeCapturedChecksums(packet, true, true, false),
+                "IPv4 UDP 在可信边界补算未完成字段");
+            WireEquals(Ipv4Udp, packet, "保留 IPv4 校验和并恢复 UDP 校验和");
+
+            packet = Bytes(Ipv4Tcp);
+            packet[10] ^= 1;
+            RejectCaptured(NativeIpPacketStatus.InvalidChecksum, packet, true, false, false,
+                "TCP 未填不允许掩盖标为有效却错误的 IPv4 校验和");
+            packet = Bytes(Ipv4Tcp);
+            packet[^1] ^= 1;
+            RejectCaptured(NativeIpPacketStatus.InvalidChecksum, packet, false, true, false,
+                "IPv4 未填不允许掩盖标为有效却错误的 TCP 校验和");
+            packet = Bytes(Ipv6Udp);
+            packet[^1] ^= 1;
+            RejectCaptured(NativeIpPacketStatus.InvalidChecksum, packet, false, false, true,
+                "标为有效却错误的 UDP 校验和不重算");
+
+            packet = Bytes(Ipv4Udp);
+            packet[6] = 0x20;
+            RejectCaptured(NativeIpPacketStatus.UnsupportedFragment, packet, false, false, false, "不归一化 IPv4 分片");
+            packet = Bytes(Ipv6Udp);
+            packet[6] = 44;
+            RejectCaptured(NativeIpPacketStatus.UnsupportedFragment, packet, false, false, false, "不归一化 IPv6 分片");
+            packet[6] = 60;
+            RejectCaptured(NativeIpPacketStatus.UnsupportedIpv6Extension, packet, false, false, false, "不归一化 IPv6 扩展头");
+            packet[6] = 58;
+            RejectCaptured(NativeIpPacketStatus.UnsupportedTransport, packet, false, false, false, "不归一化非 TCP/UDP");
+            packet = Bytes(Ipv6Udp);
+            SetWord(packet, 44, 8);
+            RejectCaptured(NativeIpPacketStatus.InvalidPacket, packet, false, false, false, "未完成的校验和不放宽 UDP 长度");
+            packet = Bytes(Ipv6Tcp);
+            packet[52] = 0xF0;
+            RejectCaptured(NativeIpPacketStatus.InvalidPacket, packet, false, false, false, "未完成的校验和不放宽 TCP 偏移");
+        }
+
+        private static void RejectCaptured(NativeIpPacketStatus expected, byte[] packet, bool ipValid, bool tcpValid,
+            bool udpValid, string scenario)
+        {
+            byte[] before = (byte[])packet.Clone();
+            Equal(expected, NativeIpPacket.NormalizeCapturedChecksums(packet, ipValid, tcpValid, udpValid), scenario);
+            Equal(true, packet.AsSpan().SequenceEqual(before), "拒绝时不改写原包");
         }
 
         private static void ResponseVectors()

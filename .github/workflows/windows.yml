@@ -41,12 +41,47 @@ jobs:
         shell: pwsh
         run: |
           $stage = Join-Path (Get-Location) ('build/.tmp/capture-driver-' + [Guid]::NewGuid().ToString('N'))
+          $captureFailure = $null
           try {
             $driver = .\tool\Stage-Wintun.ps1 -OutputDirectory $stage
             $divert = .\tool\Stage-WinDivert.ps1 -OutputDirectory (Join-Path $stage 'windivert')
             .\tool\Test-WindowsCapture.ps1 -AllowNetworkChanges -WintunDllPath $driver.Files['bridge/native/wintun.dll'] -WinDivertDllPath $divert.Files['bridge/native/WinDivert.dll']
+          } catch {
+            $captureFailure = $_
           } finally {
-            .\tool\Recycle-BuildStage.ps1 -Path $stage
+            try {
+              .\tool\Recycle-BuildStage.ps1 -Path $stage
+            } catch {
+              $cleanupFailure = $_
+              try {
+                $cause = $cleanupFailure.Exception.GetBaseException()
+                $stagePath = [IO.Path]::GetFullPath($stage)
+                $item = Get-Item -LiteralPath $stagePath -Force -ErrorAction SilentlyContinue -ErrorVariable stageReadError
+                $exists = if ($item) { 'true' } elseif ($stageReadError.CategoryInfo.Category -contains 'ObjectNotFound') { 'false' } else { 'unknown' }
+                $attributes = if ($item) { $item.Attributes } else { 'unavailable' }
+                Write-Host ('Recycle stage: path={0}; exists={1}; attributes={2}; exception={3}; HResult=0x{4:X8}' -f $stagePath, $exists, $attributes, $cause.GetType().FullName, $cause.HResult)
+
+                $PSNativeCommandUseErrorActionPreference = $false
+                sc.exe query WinDivert
+                $imagePath = (Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services\WinDivert' -Name ImagePath -ErrorAction SilentlyContinue).ImagePath
+                $expected = Join-Path $stagePath 'windivert\bridge\native\WinDivert64.sys'
+                if (!$imagePath) {
+                  Write-Host 'WinDivert ImagePath: missing or unreadable'
+                } elseif (($imagePath.Trim('"') -replace '^(?:\\\?\?\\|\\\\\?\\)', '') -ieq $expected) {
+                  Write-Host "WinDivert ImagePath: $expected"
+                } else {
+                  Write-Host 'WinDivert ImagePath: set, but does not match this stage driver'
+                }
+              } finally {
+                if ($captureFailure) {
+                  throw [AggregateException]::new('Windows Capture and stage recycle both failed.', [Exception[]]@($captureFailure.Exception, $cleanupFailure.Exception))
+                }
+                throw $cleanupFailure
+              }
+            }
+          }
+          if ($captureFailure) {
+            throw $captureFailure
           }
       - name: Install pinned Flutter
         shell: pwsh

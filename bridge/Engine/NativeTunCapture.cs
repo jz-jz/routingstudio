@@ -5,6 +5,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.Net;
 using System.Net.Sockets;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using System.Security.Cryptography;
@@ -20,6 +21,11 @@ internal sealed record NativeTunCaptureStats(long ReadPackets, long NatOutboundP
 {
     public NativeTunTcpStats Tcp { get; init; }
     public long SendRingDrops { get; init; }
+    public long DivertReadPackets { get; init; }
+    public long DivertPassedPackets { get; init; }
+    public long DivertInjectedPackets { get; init; }
+    public long DivertDriverDrops { get; init; }
+    public long DivertInjectionDrops { get; init; }
 }
 
 // NAT 载荷字节数是实际注入的报文长度，包含可能的 TCP 重传。
@@ -36,29 +42,37 @@ internal sealed partial class NativeTunCapture : IAsyncDisposable
     private const int MaxFlows = 8192;
     private const int MaxWorkers = 512;
     private const int MaxQueuedPacketsPerFlow = 16;
+    private const int MaxQueuedPacketBytes = 16 * 1024 * 1024;
     private const int PrefixLimit = 8192;
     private const int ChallengeSize = 16;
     private const int DnsPort = 53;
     private const int SendRingFull = 111;
+    private const int UnicastInterfaceOption = 31;
     private static readonly TimeSpan UdpIdle = TimeSpan.FromSeconds(75);
     // Relay 返回时 Windows 仍可能重传尚未确认的数据和 FIN；收尾从这里起最多保留两分钟。
     private static readonly TimeSpan TcpCloseGrace = TimeSpan.FromMinutes(2);
     private static readonly IPAddress Probe4 = IPAddress.Parse("198.19.247.4");
     private static readonly IPAddress Probe6 = IPAddress.Parse("fd7a:52a7:8b32:7300::4");
+    private static readonly IPAddress PhysicalProbe4 = IPAddress.Parse("198.51.100.84");
+    private static readonly IPAddress PhysicalProbe6 = IPAddress.Parse("2001:db8::84");
 
     private readonly NativeTunDevice device;
     private readonly ProxyEngine engine;
     private readonly Func<ReadOnlyMemory<byte>, ProxyRequest, CancellationToken, Task<bool>> rawPacket;
+    private readonly Func<NativeNatFlow, int, long, bool> isOwnEgress;
     private readonly CancellationTokenSource stopping = new();
     private readonly CancellationToken token;
     private readonly TaskCompletionSource fatal = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly ConcurrentDictionary<NativeNatFlow, FlowState> flows = new();
+    // 回包按实际 NAT 映射认领入口，不能因元组复用而取到新流的入站接口。
+    private readonly ConditionalWeakTable<NativeNatEntry, FlowState> natOwners = new();
     private readonly ConcurrentDictionary<NativeNatFlow, Probe> probes = new();
     private readonly ConcurrentDictionary<NativeIpPacketStatus, long> droppedByPacket = new();
     private readonly ConcurrentDictionary<NativeNatStatus, long> droppedByNat = new();
     private readonly Dictionary<IPAddress, DnsNames> dnsNames = new();
     private readonly object dnsGate = new();
     private readonly object workersGate = new();
+    private readonly object flowGate = new();
     private readonly object logsGate = new();
     private readonly object stopGate = new();
     private readonly Queue<RuntimeLog> logs = new();
@@ -66,19 +80,24 @@ internal sealed partial class NativeTunCapture : IAsyncDisposable
     private readonly List<Socket> sockets = new(4);
     private readonly List<string> firewall = new(4);
     private NativeNatTable nat;
+    private NativeDivertDevice divert;
     private Task cancelling;
+    private int queuedPacketBytes;
     private long readPackets, natOutbound, natReplies, rawAccepted, rawInjected, dnsReplies, dropped;
     private long tcpAccepted, tcpRelayStarted, tcpRelayCompleted, tcpOutboundBytes, tcpReplyBytes;
     private long tcpOutboundFin, tcpReplyFin, tcpQueueDrops, sendRingDrops;
+    private long divertRead, divertPassed, divertInjected, divertInjectionDrops;
     private readonly ushort probePort = (ushort)RandomNumberGenerator.GetInt32(49152, 65536);
 
     private enum PathKind { Pending, Nat, Raw, Denied }
 
-    private sealed class FlowState(uint sequence, bool bypassRaw)
+    private sealed class FlowState(uint sequence, bool bypassRaw, NativeDivertMetadata? ingress, Probe localProbe)
     {
         internal ProxyRequest Request;
         internal readonly uint Sequence = sequence;
         internal readonly bool BypassRaw = bypassRaw;
+        internal readonly NativeDivertMetadata? Ingress = ingress;
+        internal readonly Probe LocalProbe = localProbe;
         internal readonly Queue<(byte[] Packet, NativeIpPacketInfo Info)> Packets = new();
         internal volatile PathKind Path;
         internal long Last = Stopwatch.GetTimestamp();
@@ -105,11 +124,14 @@ internal sealed partial class NativeTunCapture : IAsyncDisposable
         });
     }
 
-    private sealed class Probe(byte[] challenge, bool local)
+    private sealed class Probe(byte[] challenge, bool local, int physicalIndex)
     {
         internal readonly byte[] Challenge = challenge;
         internal readonly bool Local = local;
         internal volatile bool Captured;
+
+        internal bool MatchesIngress(NativeDivertMetadata? ingress) =>
+            physicalIndex == 0 ? ingress == null : ingress?.IfIdx == (uint)physicalIndex;
     }
 
     private sealed class DnsNames
@@ -119,11 +141,13 @@ internal sealed partial class NativeTunCapture : IAsyncDisposable
     }
 
     private NativeTunCapture(NativeTunDevice device, ProxyEngine engine,
-        Func<ReadOnlyMemory<byte>, ProxyRequest, CancellationToken, Task<bool>> rawPacket)
+        Func<ReadOnlyMemory<byte>, ProxyRequest, CancellationToken, Task<bool>> rawPacket,
+        Func<NativeNatFlow, int, long, bool> isOwnEgress)
     {
         this.device = device;
         this.engine = engine;
         this.rawPacket = rawPacket;
+        this.isOwnEgress = isOwnEgress;
         token = stopping.Token;
     }
 
@@ -137,22 +161,32 @@ internal sealed partial class NativeTunCapture : IAsyncDisposable
 
     internal static async Task<NativeTunCapture> StartAsync(string dllPath, ProxyEngine engine,
         Func<ReadOnlyMemory<byte>, ProxyRequest, CancellationToken, Task<bool>> rawPacket,
-        CancellationToken startupCancellation, SystemProxyLease guardian = null)
+        CancellationToken startupCancellation, SystemProxyLease guardian = null,
+        Func<int, CancellationToken, Task<NativeDivertDevice>> openDivert = null,
+        Func<NativeNatFlow, int, long, bool> isOwnEgress = null)
     {
         ArgumentNullException.ThrowIfNull(engine);
         ArgumentNullException.ThrowIfNull(rawPacket);
+        if ((openDivert == null) != (isOwnEgress == null))
+            throw new ArgumentException("物理流量捕获必须同时提供 WinDivert 工厂和出站套接字豁免。");
         if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException("透明 TUN 捕获仅支持 Windows。");
         var device = await NativeTunDevice.StartAsync(dllPath, startupCancellation, guardian).ConfigureAwait(false);
         NativeTunCapture capture = null;
         try
         {
-            capture = new NativeTunCapture(device, engine, rawPacket);
+            capture = new NativeTunCapture(device, engine, rawPacket, isOwnEgress);
             capture.ConfigureOwnedInterface();
             var v4 = capture.OpenFamily(device.Address4, device.FakePeer4, startupCancellation, guardian);
             var v6 = capture.OpenFamily(device.Address6, device.FakePeer6, startupCancellation, guardian);
             capture.nat = new NativeNatTable(v4, v6, 1024, 65535, UdpIdle, TimeSpan.FromSeconds(8),
                 tcpCloseGrace: TcpCloseGrace);
             startupCancellation.ThrowIfCancellationRequested();
+            if (openDivert != null)
+            {
+                capture.divert = await openDivert(device.InterfaceIndex, startupCancellation).ConfigureAwait(false)
+                    ?? throw new InvalidOperationException("WinDivert 工厂没有返回捕获设备。");
+                startupCancellation.ThrowIfCancellationRequested();
+            }
             capture.Log("info", "虚拟 DNS 默认使用物理出口；其他 53 端口流量先判断 UniVPN 接管，未接管的 DNS 不走常规代理出口。");
             capture.Completion = Task.Run(capture.RunAsync);
             return capture;
@@ -202,7 +236,8 @@ internal sealed partial class NativeTunCapture : IAsyncDisposable
     {
         var loops = sockets.Select(socket => Task.Run(() => socket.ProtocolType == ProtocolType.Tcp
             ? ListenTcpAsync(socket) : ListenUdpAsync(socket))).Append(Task.Run(ReadPacketsAsync))
-            .Append(Task.Run(PruneAsync)).ToArray();
+            .Append(Task.Run(PruneAsync)).ToList();
+        if (divert != null) loops.Add(Task.Run(ReadDivertPacketsAsync));
         Exception error = null;
         try
         {
@@ -242,6 +277,11 @@ internal sealed partial class NativeTunCapture : IAsyncDisposable
     private async Task CleanupAsync()
     {
         var errors = new List<Exception>();
+        if (divert != null)
+        {
+            try { await divert.DisposeAsync().ConfigureAwait(false); }
+            catch (Exception error) { errors.Add(error); }
+        }
         foreach (Socket socket in sockets) socket.Dispose();
         for (int i = firewall.Count - 1; i >= 0; i--)
         {
@@ -294,7 +334,12 @@ internal sealed partial class NativeTunCapture : IAsyncDisposable
             Interlocked.Read(ref tcpRelayCompleted), Interlocked.Read(ref tcpOutboundBytes),
             Interlocked.Read(ref tcpReplyBytes), Interlocked.Read(ref tcpOutboundFin), Interlocked.Read(ref tcpReplyFin),
             Interlocked.Read(ref tcpQueueDrops)),
-        SendRingDrops = Interlocked.Read(ref sendRingDrops)
+        SendRingDrops = Interlocked.Read(ref sendRingDrops),
+        DivertReadPackets = Interlocked.Read(ref divertRead),
+        DivertPassedPackets = Interlocked.Read(ref divertPassed),
+        DivertInjectedPackets = Interlocked.Read(ref divertInjected),
+        DivertDriverDrops = divert?.DroppedPackets ?? 0,
+        DivertInjectionDrops = Interlocked.Read(ref divertInjectionDrops)
     };
 
     internal bool TryReadLog(out RuntimeLog entry)
@@ -373,6 +418,27 @@ internal sealed partial class NativeTunCapture : IAsyncDisposable
         if ((info.TcpFlags & NativeTcpFlags.Fin) != 0) Interlocked.Increment(ref fin);
     }
 
+    private async Task<bool> WriteReplyAsync(ReadOnlyMemory<byte> packet, FlowState flow,
+        CancellationToken cancellation)
+    {
+        if (flow.Ingress is not { } ingress)
+            return await WriteAsync(packet, cancellation).ConfigureAwait(false);
+        try { await divert.InjectInboundAsync(packet, ingress, cancellation).ConfigureAwait(false); }
+        catch (NativeDivertPacketException)
+        {
+            CountDivertInjectionDrop();
+            return false;
+        }
+        Interlocked.Increment(ref divertInjected);
+        return true;
+    }
+
+    private void CountDivertInjectionDrop()
+    {
+        Interlocked.Increment(ref divertInjectionDrops);
+        Drop();
+    }
+
     internal async Task InjectAsync(ReadOnlyMemory<byte> packet, CancellationToken cancellation)
     {
         token.ThrowIfCancellationRequested();
@@ -386,7 +452,17 @@ internal sealed partial class NativeTunCapture : IAsyncDisposable
             return;
         }
         Interlocked.Exchange(ref flow.Last, Stopwatch.GetTimestamp());
-        if (await WriteAsync(packet, cancellation).ConfigureAwait(false)) Interlocked.Increment(ref rawInjected);
+        if (flow.Ingress != null && info.IpVersion == 4 && info.Protocol == ProtocolType.Udp &&
+            BinaryPrimitives.ReadUInt16BigEndian(packet.Span[(info.IpHeaderLength + 6)..]) == 0)
+        {
+            // IPv4 UDP 可缺省校验和；WinDivert 入站注入要求实算值。
+            var normalized = packet.ToArray();
+            status = NativeIpPacket.NormalizeCapturedChecksums(normalized, true, true, false);
+            if (status != NativeIpPacketStatus.Success) { Drop(status); return; }
+            packet = normalized;
+        }
+        if (await WriteReplyAsync(packet, flow, cancellation).ConfigureAwait(false))
+            Interlocked.Increment(ref rawInjected);
     }
 
     private static NativeNatFlow Tuple(NativeIpPacketInfo info) =>
@@ -403,7 +479,8 @@ internal sealed partial class NativeTunCapture : IAsyncDisposable
             var incoming = nat.TranslateInbound(packet);
             if (incoming.Status == NativeNatStatus.Success)
             {
-                if (await WriteAsync(packet, token).ConfigureAwait(false))
+                if (!natOwners.TryGetValue(incoming.Entry, out var owner)) { Drop(); continue; }
+                if (await WriteReplyAsync(packet, owner, token).ConfigureAwait(false))
                 {
                     Interlocked.Increment(ref natReplies);
                     CountTcpInjection(info, ref tcpReplyBytes, ref tcpReplyFin);
@@ -411,37 +488,77 @@ internal sealed partial class NativeTunCapture : IAsyncDisposable
                 continue;
             }
             if (incoming.Status != NativeNatStatus.NotListenerReply) { Drop(incoming); continue; }
+            AdmitOutbound(packet, info, null);
+        }
+    }
 
-            var key = Tuple(info);
-            probes.TryGetValue(key, out var probe);
-            if (probe != null) probe.Captured = true;
-            bool localProbe = probe?.Local == true;
-            // TCP 即使发往虚拟 DNS，也要先让回调识别已绑到 UniVPN 会话的内部 socket。
-            bool virtualDnsUdp = key.Protocol == ProtocolType.Udp && IsDns(key) &&
-                key.DestinationAddress.Equals(VirtualDns4);
+    private async Task ReadDivertPacketsAsync()
+    {
+        while (!token.IsCancellationRequested)
+        {
+            var received = await divert.ReadPacketAsync(token).ConfigureAwait(false);
+            Interlocked.Increment(ref divertRead);
+            var ingress = received.Metadata;
+            if (ingress.IfIdx == 0 || ingress.IfIdx > int.MaxValue || ingress.IfIdx == device.InterfaceIndex)
+            { Drop(); continue; }
+            if (isOwnEgress(ingress.OriginalFlow, ingress.InterfaceIndex, ingress.Timestamp))
+            {
+                // 放行自有出站时保留原报文及其卸载标志，不把用于 NAT 的副本送到网上。
+                try
+                {
+                    await divert.ReinjectOriginalAsync(received, token).ConfigureAwait(false);
+                    Interlocked.Increment(ref divertPassed);
+                }
+                catch (NativeDivertPacketException) { CountDivertInjectionDrop(); }
+                continue;
+            }
+            // 设备侧已按捕获标志补齐缺失校验和，并用现有解析器严格核验。
+            if (received.Bytes.Length > ushort.MaxValue) { Drop(NativeIpPacketStatus.InvalidPacket); continue; }
+            AdmitOutbound(received.Bytes.ToArray(), received.Info, ingress);
+        }
+    }
 
-            bool syn = info.Protocol == ProtocolType.Tcp &&
-                (info.TcpFlags & (NativeTcpFlags.Syn | NativeTcpFlags.Ack | NativeTcpFlags.Rst | NativeTcpFlags.Fin))
-                    == NativeTcpFlags.Syn;
+    private void AdmitOutbound(byte[] packet, NativeIpPacketInfo info, NativeDivertMetadata? ingress)
+    {
+        var key = Tuple(info);
+        probes.TryGetValue(key, out var probe);
+        Probe localProbe = probe is { Local: true } && probe.MatchesIngress(ingress) ? probe : null;
+        // TCP 即使发往虚拟 DNS，也要先让回调识别已绑到 UniVPN 会话的内部 socket。
+        bool virtualDnsUdp = key.Protocol == ProtocolType.Udp && IsDns(key) &&
+            key.DestinationAddress.Equals(VirtualDns4);
+        bool syn = info.Protocol == ProtocolType.Tcp &&
+            (info.TcpFlags & (NativeTcpFlags.Syn | NativeTcpFlags.Ack | NativeTcpFlags.Rst | NativeTcpFlags.Fin))
+                == NativeTcpFlags.Syn;
+        lock (flowGate)
+        {
             flows.TryGetValue(key, out var state);
-            if (syn && state?.TcpTailExpired(nat) == true)
+            if (syn && state is { PacketWorkerRunning: false } && state.TcpTailExpired(nat))
             {
                 flows.TryRemove(new KeyValuePair<NativeNatFlow, FlowState>(key, state));
                 state = null;
             }
-            if (!localProbe && IsProbeAddress(info.DestinationAddress) && state?.BypassRaw != true)
-            { Drop(); continue; }
+            // 挑战完成后仅允许已接入的 TCP 流继续收尾，不能创建新的探针流。
+            if (localProbe == null && IsProbeAddress(info.DestinationAddress) &&
+                (state?.LocalProbe == null || syn || key.Protocol != ProtocolType.Tcp))
+            { Drop(); return; }
             if (state == null)
             {
-                if (info.Protocol == ProtocolType.Tcp && !syn || flows.Count >= MaxFlows) { Drop(); continue; }
-                state = new FlowState(info.TcpSequenceNumber, localProbe || virtualDnsUdp);
-                if (!flows.TryAdd(key, state)) throw new InvalidOperationException("TUN 流登记重复。");
+                if (info.Protocol == ProtocolType.Tcp && !syn || flows.Count >= MaxFlows) { Drop(); return; }
+                state = new FlowState(info.TcpSequenceNumber, localProbe != null || virtualDnsUdp, ingress,
+                    localProbe);
+                if (!flows.TryAdd(key, state)) throw new InvalidOperationException("透明接入流登记重复。");
             }
             else
             {
+                // 同一元组只固定一个入口。TUN 与物理包不能重复驱动 NAT 或改写返程接口。
+                if (state.Ingress?.IfIdx != ingress?.IfIdx ||
+                    state.Ingress?.SubIfIdx != ingress?.SubIfIdx ||
+                    syn && info.TcpSequenceNumber != state.Sequence)
+                { Drop(); return; }
                 Interlocked.Exchange(ref state.Last, Stopwatch.GetTimestamp());
-                if (syn && info.TcpSequenceNumber != state.Sequence) { Drop(); continue; }
             }
+            if (probe != null && (!probe.Local || localProbe != null && ReferenceEquals(localProbe, state.LocalProbe)))
+                probe.Captured = true;
             EnqueuePacket(key, state, packet, info);
         }
     }
@@ -452,12 +569,14 @@ internal sealed partial class NativeTunCapture : IAsyncDisposable
         lock (state.Packets)
         {
             if (state.Path == PathKind.Denied) { Drop(); return; }
-            if (state.Packets.Count >= MaxQueuedPacketsPerFlow)
+            if (state.Packets.Count >= MaxQueuedPacketsPerFlow ||
+                Volatile.Read(ref queuedPacketBytes) + packet.Length > MaxQueuedPacketBytes)
             {
                 if (key.Protocol == ProtocolType.Tcp) Interlocked.Increment(ref tcpQueueDrops);
                 Drop();
                 return;
             }
+            Interlocked.Add(ref queuedPacketBytes, packet.Length);
             state.Packets.Enqueue((packet, info));
             if (state.PacketWorkerRunning) return;
             state.PacketWorkerRunning = true;
@@ -465,6 +584,7 @@ internal sealed partial class NativeTunCapture : IAsyncDisposable
             state.PacketWorkerRunning = false;
             Interlocked.Add(ref dropped, state.Packets.Count);
             if (key.Protocol == ProtocolType.Tcp) Interlocked.Add(ref tcpQueueDrops, state.Packets.Count);
+            foreach (var item in state.Packets) Interlocked.Add(ref queuedPacketBytes, -item.Packet.Length);
             state.Packets.Clear();
             if (state.Path == PathKind.Pending) flows.TryRemove(new KeyValuePair<NativeNatFlow, FlowState>(key, state));
         }
@@ -482,6 +602,7 @@ internal sealed partial class NativeTunCapture : IAsyncDisposable
                     state.PacketWorkerRunning = false;
                     return;
                 }
+                Interlocked.Add(ref queuedPacketBytes, -item.Packet.Length);
             }
             if (state.Path == PathKind.Pending)
             {
@@ -543,13 +664,15 @@ internal sealed partial class NativeTunCapture : IAsyncDisposable
             if (state.Path != PathKind.Nat) { Drop(); continue; }
             if (key.Protocol == ProtocolType.Udp && IsDns(key))
             {
-                await DnsDatagramAsync(item.Packet, item.Info).ConfigureAwait(false);
+                await DnsDatagramAsync(item.Packet, item.Info, state).ConfigureAwait(false);
                 continue;
             }
             if (!state.BypassRaw && key.Protocol == ProtocolType.Tcp && IsOwnAddress(key.DestinationAddress))
             { Drop(); continue; }
             var outbound = nat.TranslateOutbound(item.Packet, state.Request.Process, state.ClosingTcp);
             if (outbound.Status != NativeNatStatus.Success) { Drop(outbound); continue; }
+            if (!ReferenceEquals(natOwners.GetOrAdd(outbound.Entry, state), state))
+            { Drop(); continue; }
             if (await WriteAsync(item.Packet, token).ConfigureAwait(false))
             {
                 Interlocked.Increment(ref natOutbound);
@@ -559,8 +682,13 @@ internal sealed partial class NativeTunCapture : IAsyncDisposable
     }
 
     private bool IsOwnAddress(IPAddress address) => address.Equals(Address4) || address.Equals(Address6);
-    private static bool IsProbeAddress(IPAddress address) => address.Equals(Probe4) || address.Equals(Probe6);
+    private static bool IsProbeAddress(IPAddress address) => address.Equals(Probe4) || address.Equals(Probe6) ||
+        address.Equals(PhysicalProbe4) || address.Equals(PhysicalProbe6);
     private static bool IsDns(NativeNatFlow flow) => flow.DestinationPort == DnsPort;
+
+    private bool TryGetCurrentNatOwner(NativeNatEntry entry, out FlowState owner) =>
+        natOwners.TryGetValue(entry, out owner) && flows.TryGetValue(entry.OriginalFlow, out var current) &&
+        ReferenceEquals(owner, current);
 
     private async Task ListenTcpAsync(Socket listener)
     {
@@ -576,7 +704,7 @@ internal sealed partial class NativeTunCapture : IAsyncDisposable
         using (client)
         {
             if (!nat.TryGetByPeer((IPEndPoint)client.RemoteEndPoint, ProtocolType.Tcp, out var entry) ||
-                !flows.TryGetValue(entry.OriginalFlow, out var state) || !nat.MarkActive(entry))
+                !TryGetCurrentNatOwner(entry, out var state) || !nat.MarkActive(entry))
             { Drop(); return; }
             NativeNatFlow key = entry.OriginalFlow;
             state.Active = true;
@@ -587,7 +715,8 @@ internal sealed partial class NativeTunCapture : IAsyncDisposable
                 using var stream = new NetworkStream(client, ownsSocket: false);
                 if (IsProbeAddress(key.DestinationAddress))
                 {
-                    if (!probes.TryGetValue(key, out var probe) || !probe.Local) { Drop(); return; }
+                    if (!probes.TryGetValue(key, out var probe) || !ReferenceEquals(probe, state.LocalProbe))
+                    { Drop(); return; }
                     await EchoProbeAsync(stream, probe, token).ConfigureAwait(false);
                 }
                 else if (IsDns(key)) await DnsStreamAsync(stream, key).ConfigureAwait(false);
@@ -627,8 +756,20 @@ internal sealed partial class NativeTunCapture : IAsyncDisposable
                 wildcard, token).ConfigureAwait(false);
             var peer = (IPEndPoint)received.RemoteEndPoint;
             if (!nat.TryGetByPeer(peer, ProtocolType.Udp, out var entry) ||
-                !flows.TryGetValue(entry.OriginalFlow, out var state))
+                !TryGetCurrentNatOwner(entry, out var state))
             { Drop(); continue; }
+            var key = entry.OriginalFlow;
+            if (IsProbeAddress(key.DestinationAddress))
+            {
+                // 不提前释放 NAT 条目；回显要先经 Wintun 读回，再从原物理入口注回。
+                if (!probes.TryGetValue(key, out var probe) || !ReferenceEquals(probe, state.LocalProbe) ||
+                    received.ReceivedBytes != ChallengeSize ||
+                    !CryptographicOperations.FixedTimeEquals(bytes.AsSpan(0, ChallengeSize), probe.Challenge))
+                { Drop(); continue; }
+                if (await listener.SendToAsync(bytes.AsMemory(0, ChallengeSize), SocketFlags.None, peer, token)
+                    .ConfigureAwait(false) != ChallengeSize) Drop();
+                continue;
+            }
             UdpFlow flow = Volatile.Read(ref state.Udp);
             if (flow == null)
             {
@@ -705,16 +846,19 @@ internal sealed partial class NativeTunCapture : IAsyncDisposable
             var now = Stopwatch.GetTimestamp();
             foreach (var pair in flows)
             {
-                if (pair.Value.ClosingTcp != null)
+                lock (flowGate)
                 {
-                    if (!pair.Value.PacketWorkerRunning && pair.Value.TcpTailExpired(nat))
+                    if (pair.Value.ClosingTcp != null)
+                    {
+                        if (!pair.Value.PacketWorkerRunning && pair.Value.TcpTailExpired(nat))
+                            flows.TryRemove(pair);
+                        continue;
+                    }
+                    var timeout = pair.Key.Protocol == ProtocolType.Udp ? UdpIdle : TimeSpan.FromMinutes(15);
+                    if (!pair.Value.Active && !pair.Value.PacketWorkerRunning &&
+                        Stopwatch.GetElapsedTime(Interlocked.Read(ref pair.Value.Last), now) >= timeout)
                         flows.TryRemove(pair);
-                    continue;
                 }
-                var timeout = pair.Key.Protocol == ProtocolType.Udp ? UdpIdle : TimeSpan.FromMinutes(15);
-                if (!pair.Value.Active && !pair.Value.PacketWorkerRunning &&
-                    Stopwatch.GetElapsedTime(Interlocked.Read(ref pair.Value.Last), now) >= timeout)
-                    flows.TryRemove(pair);
             }
             lock (dnsGate)
             {
@@ -727,7 +871,7 @@ internal sealed partial class NativeTunCapture : IAsyncDisposable
         }
     }
 
-    private async Task DnsDatagramAsync(byte[] packet, NativeIpPacketInfo info)
+    private async Task DnsDatagramAsync(byte[] packet, NativeIpPacketInfo info, FlowState flow)
     {
         try
         {
@@ -745,7 +889,8 @@ internal sealed partial class NativeTunCapture : IAsyncDisposable
             }
             var result = NativeIpPacket.CreateUdpResponse(packet, answer, out byte[] reply);
             if (result != NativeIpPacketStatus.Success) { Drop(result); return; }
-            if (await WriteAsync(reply, token).ConfigureAwait(false)) Interlocked.Increment(ref dnsReplies);
+            if (await WriteReplyAsync(reply, flow, token).ConfigureAwait(false))
+                Interlocked.Increment(ref dnsReplies);
         }
         catch (Exception error) when (IsFlowFailure(error) || error is ArgumentException)
         { FlowFailure("UDP DNS", Tuple(info), error); }
@@ -865,6 +1010,55 @@ internal sealed partial class NativeTunCapture : IAsyncDisposable
         return new NativeTunHealthResult(true, true);
     }
 
+    internal async Task ProbePhysicalHealthAsync(PhysicalNetworkInterface physical, CancellationToken cancellation)
+    {
+        ArgumentNullException.ThrowIfNull(physical);
+        cancellation.ThrowIfCancellationRequested();
+        if (divert == null) throw new IOException("物理接入自检需要已启动的 WinDivert 捕获。");
+        var families = new List<Task<IOException[]>>(2);
+        if (physical.Index4 > 0 && physical.Address4 != null)
+            families.Add(ProbePhysicalFamilyAsync(PhysicalProbe4, physical.Address4, physical.Index4, cancellation));
+        if (physical.Index6 > 0 && physical.Address6 != null)
+            families.Add(ProbePhysicalFamilyAsync(PhysicalProbe6, physical.Address6, physical.Index6, cancellation));
+        if (families.Count == 0) throw new IOException("物理接入自检没有可用的源地址和接口。");
+
+        var results = await Task.WhenAll(families).ConfigureAwait(false);
+        var failures = results.SelectMany(result => result).ToArray();
+        if (results.All(result => result.Length != 0))
+            throw new IOException("物理接入未通过双向自检：" + string.Join("；", failures.Select(failure => failure.Message)),
+                new AggregateException(failures));
+        foreach (var failure in failures) Log("warning", failure.Message);
+    }
+
+    private async Task<IOException[]> ProbePhysicalFamilyAsync(IPAddress destination, IPAddress source, int index,
+        CancellationToken cancellation)
+    {
+        var target = new IPEndPoint(destination, probePort);
+        var checks = await Task.WhenAll(CheckAsync(ProtocolType.Tcp), CheckAsync(ProtocolType.Udp)).ConfigureAwait(false);
+        return checks.Where(error => error != null).ToArray();
+
+        async Task<IOException> CheckAsync(ProtocolType protocol)
+        {
+            try
+            {
+                await ProbeAsync(target, protocol, true, cancellation, source, index).ConfigureAwait(false);
+                return null;
+            }
+            catch (Exception error) when (error is IOException or SocketException or TimeoutException)
+            {
+                string family = destination.AddressFamily == AddressFamily.InterNetwork ? "IPv4" : "IPv6";
+                string transport = protocol == ProtocolType.Tcp ? "TCP" : "UDP";
+                string code = error.GetBaseException() switch
+                {
+                    SocketException socket => $"Socket {(int)socket.SocketErrorCode}",
+                    Win32Exception win32 => $"Win32 {win32.NativeErrorCode}",
+                    var cause => $"HRESULT 0x{cause.HResult:X8}"
+                };
+                return new IOException($"物理双向自检 {family} {transport} 失败（{code}）。", error);
+            }
+        }
+    }
+
     internal async Task<NativeTunHealthResult> ProbeHealthAsync(IPEndPoint echoTarget, ProtocolType protocol,
         CancellationToken cancellation)
     {
@@ -875,21 +1069,33 @@ internal sealed partial class NativeTunCapture : IAsyncDisposable
         return echoTarget.AddressFamily == AddressFamily.InterNetwork ? new(true, null) : new(null, true);
     }
 
-    private async Task ProbeAsync(IPEndPoint target, ProtocolType protocol, bool local, CancellationToken cancellation)
+    private async Task ProbeAsync(IPEndPoint target, ProtocolType protocol, bool local, CancellationToken cancellation,
+        IPAddress bindAddress = null, int physicalIndex = 0)
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellation, token);
         deadline.CancelAfter(TimeSpan.FromSeconds(5));
-        var source = target.AddressFamily == AddressFamily.InterNetwork ? Address4 : Address6;
+        bool ipv4 = target.AddressFamily == AddressFamily.InterNetwork;
+        var source = bindAddress ?? (ipv4 ? Address4 : Address6);
         using var socket = new Socket(target.AddressFamily,
             protocol == ProtocolType.Tcp ? SocketType.Stream : SocketType.Dgram, protocol);
+        if (physicalIndex != 0)
+        {
+            // 仅健康探针固定出口；保留文档地址的报文即使未被接管也不能越过首跳。
+            socket.SetSocketOption(ipv4 ? SocketOptionLevel.IP : SocketOptionLevel.IPv6,
+                (SocketOptionName)UnicastInterfaceOption, ipv4 ? IPAddress.HostToNetworkOrder(physicalIndex) : physicalIndex);
+            socket.Ttl = 1;
+        }
         socket.Bind(new IPEndPoint(source, 0));
-        var key = new NativeNatFlow(protocol, source, (ushort)((IPEndPoint)socket.LocalEndPoint).Port,
+        var tupleAddress = !ipv4 && source.ScopeId != 0 ? new IPAddress(source.GetAddressBytes()) : source;
+        var key = new NativeNatFlow(protocol, tupleAddress, (ushort)((IPEndPoint)socket.LocalEndPoint).Port,
             target.Address, checked((ushort)target.Port));
-        var probe = new Probe(RandomNumberGenerator.GetBytes(ChallengeSize), local);
+        var probe = new Probe(RandomNumberGenerator.GetBytes(ChallengeSize), local, physicalIndex);
         if (!probes.TryAdd(key, probe)) throw new IOException("透明 TUN 探针元组已被占用。");
+        string phase = "连接";
         try
         {
             await socket.ConnectAsync(target, deadline.Token).ConfigureAwait(false);
+            phase = "挑战回显";
             byte[] answer = new byte[ChallengeSize];
             if (protocol == ProtocolType.Tcp)
             {
@@ -907,10 +1113,14 @@ internal sealed partial class NativeTunCapture : IAsyncDisposable
                 datagram.AsSpan(0, ChallengeSize).CopyTo(answer);
             }
             if (!probe.Captured || !CryptographicOperations.FixedTimeEquals(answer, probe.Challenge))
-                throw new IOException($"透明 TUN {target.AddressFamily} 探针未经过捕获或回显不匹配。");
+                throw new IOException(physicalIndex == 0 ? $"透明 TUN {target.AddressFamily} 探针未经过捕获或回显不匹配。" :
+                    "未从指定物理接口进入 WinDivert，或挑战回显不匹配。");
         }
         catch (OperationCanceledException) when (!cancellation.IsCancellationRequested && !token.IsCancellationRequested)
-        { throw new TimeoutException($"透明 TUN {target.AddressFamily} 双向探针超时。"); }
+        {
+            throw new TimeoutException(physicalIndex == 0 ? $"透明 TUN {target.AddressFamily} 双向探针超时。" :
+                $"{phase}超时（{(probe.Captured ? "已" : "未")}从指定物理接口进入 WinDivert）。");
+        }
         finally { probes.TryRemove(key, out _); }
     }
 

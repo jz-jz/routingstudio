@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Diagnostics;
 using System.Globalization;
 using System.Net;
 using System.Net.NetworkInformation;
@@ -19,13 +20,53 @@ internal static partial class NativeEgress
     const int DnsHeaderSize = 12;
     const int MaxUdpDnsQuery = 1232;
     const int DnsPort = 53;
+    const int MaxOwnedSockets = 16384;
     const ushort A = 1, Cname = 5, Aaaa = 28, Internet = 1;
     static Binding current;
+    static readonly object ownedGate = new();
+    static readonly Dictionary<(NativeNatFlow Flow, int InterfaceIndex), OwnedSocketRegistration> ownedSockets = new();
+    static long pruneOwnedAt;
 
     internal sealed record Binding(PhysicalNetworkInterface Interface, ulong Luid4, ulong Luid6);
     sealed record Adapter(NetworkInterface Interface, IPInterfaceProperties Properties);
     internal readonly record struct DnsQuestion(string Name, ushort Type, ushort Class);
     readonly record struct Answer(DnsQuestion Question, IPAddress Address, string Alias);
+
+    sealed class OwnedSocketRegistration((NativeNatFlow Flow, int InterfaceIndex) key, Socket socket, long registeredAt)
+        : IDisposable
+    {
+        readonly WeakReference<Socket> reference = new(socket);
+        internal long RegisteredAt => registeredAt;
+        internal bool IsOpen => reference.TryGetTarget(out var owner) &&
+            owner.SafeHandle is { IsClosed: false, IsInvalid: false };
+
+        public void Dispose()
+        {
+            lock (ownedGate)
+                if (ownedSockets.TryGetValue(key, out var latest) && ReferenceEquals(latest, this))
+                    ownedSockets.Remove(key);
+        }
+    }
+
+    // 仅查询原始出站元组；捕获时间必须是驱动记录的 QPC 时间，不是读取队列时的当前时间。
+    internal static bool MatchesOwnedOutbound(NativeNatFlow flow, int interfaceIndex, long capturedAt)
+    {
+        if (interfaceIndex <= 0 || flow.Protocol is not (ProtocolType.Tcp or ProtocolType.Udp) ||
+            flow.SourceAddress == null || flow.DestinationAddress == null)
+            return false;
+        var key = (flow with
+        {
+            SourceAddress = WithoutScope(flow.SourceAddress),
+            DestinationAddress = WithoutScope(flow.DestinationAddress)
+        }, interfaceIndex);
+        lock (ownedGate)
+        {
+            if (!ownedSockets.TryGetValue(key, out var registration)) return false;
+            if (registration.IsOpen) return capturedAt >= registration.RegisteredAt;
+            ownedSockets.Remove(key);
+            return false;
+        }
+    }
 
     internal static PhysicalNetworkInterface ReadPhysicalInterface()
     {
@@ -139,20 +180,20 @@ internal static partial class NativeEgress
     internal static void Deactivate() => Interlocked.Exchange(ref current, null);
 
     internal static Task<Socket> ConnectAsync(string host, int port, bool allowIpv6, CancellationToken cancellation) =>
-        ConnectAsync(host, port, allowIpv6, SocketType.Stream, Volatile.Read(ref current), false, cancellation);
+        ConnectAsync(host, port, allowIpv6, SocketType.Stream, Volatile.Read(ref current), cancellation);
 
     internal static Task<Socket> ConnectAsync(string host, int port, bool allowIpv6, Binding physical,
         CancellationToken cancellation)
     {
         ArgumentNullException.ThrowIfNull(physical);
-        return ConnectAsync(host, port, allowIpv6, SocketType.Stream, physical, true, cancellation);
+        return ConnectAsync(host, port, allowIpv6, SocketType.Stream, physical, cancellation);
     }
 
     internal static Task<Socket> ConnectUdpAsync(string host, int port, bool allowIpv6, CancellationToken cancellation) =>
-        ConnectAsync(host, port, allowIpv6, SocketType.Dgram, Volatile.Read(ref current), false, cancellation);
+        ConnectAsync(host, port, allowIpv6, SocketType.Dgram, Volatile.Read(ref current), cancellation);
 
     static async Task<Socket> ConnectAsync(string host, int port, bool allowIpv6, SocketType type, Binding binding,
-        bool bindPhysicalSource, CancellationToken cancellation)
+        CancellationToken cancellation)
     {
         if (port is < 1 or > ushort.MaxValue)
             throw new ArgumentOutOfRangeException(nameof(port));
@@ -163,22 +204,24 @@ internal static partial class NativeEgress
             cancellation.ThrowIfCancellationRequested();
             var endpoint = new IPEndPoint(WithInterfaceScope(address, binding), port);
             Socket socket = null;
+            OwnedSocketRegistration registration = null;
             bool connected = false;
             try
             {
-                socket = OpenSocket(address.AddressFamily, type, binding);
-                if (bindPhysicalSource || (binding != null && type == SocketType.Dgram))
-                {
-                    var local = address.AddressFamily == AddressFamily.InterNetwork
-                        ? binding.Interface.Address4 : binding.Interface.Address6;
-                    socket.Bind(new IPEndPoint(WithInterfaceScope(local, binding), 0));
-                }
+                socket = OpenPeerSocket(endpoint, type, binding, out registration);
                 await socket.ConnectAsync(endpoint, cancellation).ConfigureAwait(false);
                 connected = true;
                 return socket;
             }
             catch (SocketException ex) { failure = ex.SocketErrorCode; }
-            finally { if (!connected) socket?.Dispose(); }
+            finally
+            {
+                if (!connected)
+                {
+                    registration?.Dispose();
+                    socket?.Dispose();
+                }
+            }
         }
         throw new SocketException((int)failure);
     }
@@ -368,7 +411,8 @@ internal static partial class NativeEgress
             attempt.CancelAfter(TimeSpan.FromSeconds(2));
             if (wire.Length <= MaxUdpDnsQuery)
             {
-                using var udp = OpenSocket(endpoint.AddressFamily, SocketType.Dgram, binding);
+                using var udp = OpenPeerSocket(endpoint, SocketType.Dgram, binding, out var udpRegistration);
+                using var ownedUdp = udpRegistration;
                 await udp.ConnectAsync(endpoint, attempt.Token).ConfigureAwait(false);
                 if (await udp.SendAsync(wire.AsMemory(), SocketFlags.None, attempt.Token).ConfigureAwait(false) != wire.Length)
                     throw new IOException("未能发送完整的 DNS 数据报。");
@@ -388,7 +432,8 @@ internal static partial class NativeEgress
             if (response == null)
             {
                 attempt.CancelAfter(TimeSpan.FromSeconds(2));
-                using var tcp = OpenSocket(endpoint.AddressFamily, SocketType.Stream, binding);
+                using var tcp = OpenPeerSocket(endpoint, SocketType.Stream, binding, out var tcpRegistration);
+                using var ownedTcp = tcpRegistration;
                 var frame = new byte[wire.Length + 2];
                 Write16(frame, 0, (ushort)wire.Length);
                 wire.CopyTo(frame, 2);
@@ -534,6 +579,59 @@ internal static partial class NativeEgress
     static ushort Read16(ReadOnlySpan<byte> packet, int offset) => BinaryPrimitives.ReadUInt16BigEndian(packet[offset..]);
     static void Write16(Span<byte> packet, int offset, ushort value) => BinaryPrimitives.WriteUInt16BigEndian(packet[offset..], value);
     static InvalidDataException InvalidDns() => new("DNS 报文格式、大小或问题不符合协议。");
+
+    static Socket OpenPeerSocket(IPEndPoint peer, SocketType type, Binding binding, out OwnedSocketRegistration registration)
+    {
+        var socket = OpenSocket(peer.AddressFamily, type, binding);
+        registration = null;
+        if (binding == null) return socket;
+        try
+        {
+            var source = peer.AddressFamily == AddressFamily.InterNetwork ? binding.Interface.Address4 : binding.Interface.Address6;
+            socket.ExclusiveAddressUse = true;
+            socket.Bind(new IPEndPoint(WithInterfaceScope(source, binding), 0));
+            registration = RegisterBoundSocket(socket, peer, InterfaceIndex(binding, peer.AddressFamily));
+            return socket;
+        }
+        catch
+        {
+            socket.Dispose();
+            throw;
+        }
+    }
+
+    static OwnedSocketRegistration RegisterBoundSocket(Socket socket, IPEndPoint peer, int interfaceIndex)
+    {
+        var local = (IPEndPoint)socket.LocalEndPoint;
+        var flow = new NativeNatFlow(socket.ProtocolType, new IPAddress(local.Address.GetAddressBytes()), (ushort)local.Port,
+            new IPAddress(peer.Address.GetAddressBytes()), (ushort)peer.Port);
+        var key = (flow, interfaceIndex);
+        lock (ownedGate)
+        {
+            long now = Stopwatch.GetTimestamp();
+            if (now >= pruneOwnedAt)
+            {
+                foreach (var pair in ownedSockets)
+                    if (!pair.Value.IsOpen) ownedSockets.Remove(pair.Key);
+                pruneOwnedAt = now + 5 * Stopwatch.Frequency;
+            }
+            if (ownedSockets.TryGetValue(key, out var previous))
+            {
+                if (previous.IsOpen) throw new IOException("物理出口的套接字元组已登记。");
+            }
+            else if (ownedSockets.Count >= MaxOwnedSockets)
+                throw new IOException("物理出口的套接字登记已满。");
+
+            var registration = new OwnedSocketRegistration(key, socket, now);
+            ownedSockets[key] = registration;
+            return registration;
+        }
+    }
+
+    // 包内 IPv6 地址没有 ScopeId；链路本地地址通过键中的接口索引区分。
+    static IPAddress WithoutScope(IPAddress address) =>
+        address.AddressFamily == AddressFamily.InterNetworkV6 && address.ScopeId != 0
+            ? new IPAddress(address.GetAddressBytes()) : address;
 
     static Socket OpenSocket(AddressFamily family, SocketType type, Binding binding)
     {

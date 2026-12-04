@@ -79,7 +79,9 @@ flutter test --no-pub
 
 Windows 打包所需的 Wintun 由 `tool/Stage-Wintun.ps1` 准备。缓存缺失时，脚本从 [Wintun 许可锁](licenses/Wintun-0.14.1.lock.json) 固定的官方 HTTPS URL 自动下载，不跟随重定向。ZIP 的 SHA-256 验证通过后才写入 `build/native-driver`，供本轮多次暂存复用；每次展开前仍会校验。暂存也核验 DLL 和许可原文的散列，并要求 DLL 的 Authenticode 签名状态为 `Valid`、签名者为 WireGuard LLC。ZIP 只留在本轮构建缓存，随 `build` 回收，不进入便携目录或 MSI。
 
-本地免安装验收使用 `tool/Export-WindowsPortable.ps1`。传入 Flutter Release 的 `-FlutterBundle`、本轮自包含桥接的 `-BridgePublish`、同一次 `dotnet restore` 生成的 `project.assets.json`（`-RestoreAssets`），以及 `build` 下尚不存在的 `-OutputDirectory`。脚本核对桥接中实际使用的 .NET 版本和还原结果，将对应许可、Wintun DLL 和官方预编译许可纳入运行文件夹及逐文件 `SHA256SUMS`。
+Windows 打包同时用 `tool/Stage-WinDivert.ps1` 暂存 [锁定的 WinDivert 2.2.2-A 官方包](licenses/WinDivert-2.2.2.lock.json)，核验 ZIP、DLL、SYS 和原许可散列，以及 SYS 的 Authenticode 签名。便携目录和 MSI 都包含这两个二进制、原许可及[对应源码与重链接说明](licenses/WinDivert-2.2.2-SOURCE.md)；ZIP 和构建依赖锁不随包交付。独立 CI 的驱动加载探针只验证可加载和关闭，不能作为显式绑定物理 IP 的应用流量已接管的证据。
+
+本地免安装验收使用 `tool/Export-WindowsPortable.ps1`。传入 Flutter Release 的 `-FlutterBundle`、本轮自包含桥接的 `-BridgePublish`、同一次 `dotnet restore` 生成的 `project.assets.json`（`-RestoreAssets`），以及 `build` 下尚不存在的 `-OutputDirectory`。脚本核对桥接实际使用的 .NET 版本和还原结果，生成完整运行目录及逐文件 `SHA256SUMS`。
 
 CI 用 `.\tool\Build-WindowsBundle.ps1 -BuildNativeTests` 构建托盘、窗口与程序启动测试，并用 `.\Build-Release.ps1` 生成 `build/release/windows` 下的 MSI 和 SHA-256。MSI 只含运行文件和许可；校验覆盖实际安装路径、桥接依赖、包内本机路径与常见凭据格式。只在 GitHub 托管的临时 runner 安装、测试、卸载。个人电脑可运行 `tool/Verify-WindowsRelease.ps1` 只读核对 MSI 数据库和散列，或用解包工具检查实际文件，无需运行 Windows 安装器。
 
@@ -197,5 +199,7 @@ rules:
 RoutingStudio 自有代码和文档按 [MIT](LICENSE) 许可发布。Windows 包在 `data/flutter_assets/NOTICES.Z` 中保留 Flutter 及其依赖的许可声明，并附带 .NET 运行时的 `licenses/.NET-LICENSE.TXT` 和 `licenses/.NET-THIRD-PARTY-NOTICES.TXT`。
 
 Windows 包的 `bridge/native/wintun.dll` 是 WireGuard LLC 官方 Wintun 0.14.1 预编译 DLL，适用随包的 `licenses/Wintun-Prebuilt-LICENSE.txt`。根据第 3(d) 条，未经事先书面同意，仅可将未修改的 DLL 随只通过 `wintun.h` 许可 API 使用它的软件一并分发。Windows 版的协议认证与分流由 RoutingStudio 实现，Wintun 仅提供虚拟网卡。
+
+Windows 包中的 WinDivert 2.2.2-A 按 LGPLv3 分发，原许可见 `licenses/WinDivert-2.2.2-LICENSE.txt`，[取源与重链接方式](licenses/WinDivert-2.2.2-SOURCE.md)随包提供。WinDivert 提供包捕获和注入接口；协议、认证和分流由 RoutingStudio 自有代码实现。
 
 包含 Mihomo 的历史 Android APK 不按纯 MIT 分发；正式包的对应源码入口和第三方声明随该版提供。发布要求见[贡献指南](CONTRIBUTING.md#发版)。

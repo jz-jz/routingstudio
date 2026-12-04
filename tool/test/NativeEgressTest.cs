@@ -1,9 +1,10 @@
+using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
 
 namespace RoutingStudio;
 
-// 单独和 NativeEgress.cs 编译；只使用真实回环对端，不启用系统出口策略。
+// Native Core 测试只使用真实回环对端，不启用系统出口策略。
 internal static partial class NativeEgress
 {
     static async Task Main(string[] args)
@@ -88,6 +89,9 @@ internal static partial class NativeEgress
         using var connected = await ConnectAsync("127.0.0.1", endpoint.Port, false, cancellation);
         using var accepted = await listener.AcceptSocketAsync(cancellation);
         Check(connected.Connected && accepted.Connected && connected.AddressFamily == AddressFamily.InterNetwork, "inactive IPv4 TCP");
+        Check(!MatchesOwnedOutbound(EgressFlow(ProtocolType.Tcp, (IPEndPoint)connected.LocalEndPoint, endpoint),
+            System.Net.NetworkInformation.NetworkInterface.LoopbackInterfaceIndex, Stopwatch.GetTimestamp()),
+            "ordinary socket without a physical binding is not registered");
         await RejectAsync<SocketException>(() => ConnectAsync("::1", endpoint.Port, false, cancellation), "IPv6 disabled");
         await RejectAsync<ArgumentOutOfRangeException>(() => ConnectAsync("127.0.0.1", 0, false, cancellation), "invalid port");
         Console.WriteLine("PASS: loopback TCP, DNS UDP/TCP fallback, ID/name/type checks, A/AAAA/CNAME, NXDOMAIN, malformed packets, timeout and cancellation");
@@ -96,7 +100,7 @@ internal static partial class NativeEgress
         {
             await CheckBoundLoopbackAsync(AddressFamily.InterNetwork, cancellation);
             if (Socket.OSSupportsIPv6) await CheckBoundLoopbackAsync(AddressFamily.InterNetworkV6, cancellation);
-            Console.WriteLine("PASS: Winsock unicast interface options on actual loopback TCP and DNS sockets");
+            Console.WriteLine("PASS: Winsock binding and exact live egress registration for TCP, UDP and DNS on loopback");
         }
     }
 
@@ -114,15 +118,78 @@ internal static partial class NativeEgress
         var endpoint = (IPEndPoint)listener.LocalEndpoint;
         using var udp = new UdpClient(endpoint);
         var question = new DnsQuestion("dns.example", A, Internet);
-        var responder = ServeTruncatedAsync(udp, listener, cancellation);
+        var responder = ServeTruncatedAsync(udp, listener, cancellation, index);
         var answer = await ExchangeDnsAsync(BuildQuery(question), question, endpoint, binding, cancellation);
         await responder;
         Check(ReadAddressAnswers(answer, question, out _).Length == 1, "bound loopback resolver");
+
+        using (var tcp = OpenPeerSocket(endpoint, SocketType.Stream, binding, out var tcpRegistration))
+        using (tcpRegistration)
+        {
+            var tcpFlow = EgressFlow(ProtocolType.Tcp, (IPEndPoint)tcp.LocalEndPoint, endpoint);
+            Check(!tcp.Connected && MatchesOwnedOutbound(tcpFlow, index, Stopwatch.GetTimestamp()),
+                "TCP already bound and registered before the first SYN");
+            await tcp.ConnectAsync(endpoint, cancellation);
+            using var accepted = await listener.AcceptSocketAsync(cancellation);
+            Check(MatchesOwnedOutbound(tcpFlow, index, Stopwatch.GetTimestamp()),
+                "connected TCP remains registered without a global activation");
+            tcp.Dispose();
+            Check(!MatchesOwnedOutbound(tcpFlow, index, Stopwatch.GetTimestamp()), "closed TCP is not exempt");
+        }
+
+        using var datagram = OpenPeerSocket(endpoint, SocketType.Dgram, binding, out var registration);
+        using var udpRegistration = registration;
+        var local = (IPEndPoint)datagram.LocalEndPoint;
+        var flow = EgressFlow(ProtocolType.Udp, local, endpoint);
+        long originalCapture = Stopwatch.GetTimestamp();
+        Check(MatchesOwnedOutbound(flow, index, originalCapture), "UDP registered before connect/send");
+        Check(!MatchesOwnedOutbound(flow, index + 1, originalCapture) &&
+            !MatchesOwnedOutbound(flow with { Protocol = ProtocolType.Tcp }, index, originalCapture) &&
+            !MatchesOwnedOutbound(flow with { SourcePort = 1 }, index, originalCapture) &&
+            !MatchesOwnedOutbound(flow with { DestinationPort = 1 }, index, originalCapture) &&
+            !MatchesOwnedOutbound(flow with { SourceAddress = ipv4 ? IPAddress.Parse("127.0.0.2") : IPAddress.Parse("::2") },
+                index, originalCapture) &&
+            !MatchesOwnedOutbound(flow with { DestinationAddress = ipv4 ? IPAddress.Parse("127.0.0.2") : IPAddress.Parse("::2") },
+                index, originalCapture) &&
+            !MatchesOwnedOutbound(EgressFlow(ProtocolType.Udp, endpoint, local), index, originalCapture),
+            "interface, protocol, both endpoint addresses and ports, and packet direction must match");
+        await datagram.ConnectAsync(endpoint, cancellation);
+        byte[] response = new byte[1];
+        for (byte value = 1; value <= 2; value++)
+        {
+            await datagram.SendAsync(new byte[] { value }.AsMemory(), SocketFlags.None, cancellation);
+            var request = await udp.ReceiveAsync(cancellation);
+            Check(request.RemoteEndPoint.Equals(local) && request.Buffer.SequenceEqual(new byte[] { value }),
+                "live UDP uses the registered source port on every send");
+            await udp.SendAsync(request.Buffer.AsMemory(), request.RemoteEndPoint, cancellation);
+            int received = await datagram.ReceiveAsync(response.AsMemory(), SocketFlags.None, cancellation);
+            Check(received == 1 && response[0] == value && MatchesOwnedOutbound(flow, index, Stopwatch.GetTimestamp()),
+                "multiple UDP replies do not retire or broaden the outbound entry");
+        }
+
+        datagram.Dispose();
+        using var replacement = OpenSocket(family, SocketType.Dgram, binding);
+        replacement.ExclusiveAddressUse = true;
+        replacement.Bind(local);
+        Check(!MatchesOwnedOutbound(flow, index, Stopwatch.GetTimestamp()),
+            "closed UDP cannot exempt a different socket reusing the exact source port");
+        using var replacementRegistration = RegisterBoundSocket(replacement, endpoint, index);
+        udpRegistration.Dispose();
+        Check(!MatchesOwnedOutbound(flow, index, originalCapture) &&
+            MatchesOwnedOutbound(flow, index, Stopwatch.GetTimestamp()),
+            "new registration rejects old queued packets and survives previous generation cleanup");
     }
 
-    static async Task ServeTruncatedAsync(UdpClient udp, TcpListener listener, CancellationToken cancellation)
+    static NativeNatFlow EgressFlow(ProtocolType protocol, IPEndPoint local, IPEndPoint peer) =>
+        new(protocol, local.Address, (ushort)local.Port, peer.Address, (ushort)peer.Port);
+
+    static async Task ServeTruncatedAsync(UdpClient udp, TcpListener listener, CancellationToken cancellation,
+        int ownedInterface = 0)
     {
         var request = await udp.ReceiveAsync(cancellation);
+        if (ownedInterface != 0)
+            Check(MatchesOwnedOutbound(EgressFlow(ProtocolType.Udp, request.RemoteEndPoint, (IPEndPoint)udp.Client.LocalEndPoint),
+                ownedInterface, Stopwatch.GetTimestamp()), "physical DNS UDP sends on a registered socket");
         var wrongId = Reply(request.Buffer, 0x80, 1);
         wrongId[0] ^= 1;
         await udp.SendAsync(wrongId.AsMemory(), request.RemoteEndPoint, cancellation);
@@ -137,6 +204,9 @@ internal static partial class NativeEgress
         await udp.SendAsync(truncated.AsMemory(), request.RemoteEndPoint, cancellation);
 
         using var peer = await listener.AcceptTcpClientAsync(cancellation);
+        if (ownedInterface != 0)
+            Check(MatchesOwnedOutbound(EgressFlow(ProtocolType.Tcp, (IPEndPoint)peer.Client.RemoteEndPoint, (IPEndPoint)listener.LocalEndpoint),
+                ownedInterface, Stopwatch.GetTimestamp()), "physical DNS TCP fallback connects on a registered socket");
         using var stream = peer.GetStream();
         var length = new byte[2];
         await stream.ReadExactlyAsync(length.AsMemory(), cancellation);

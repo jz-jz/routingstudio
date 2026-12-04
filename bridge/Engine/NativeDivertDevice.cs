@@ -1,17 +1,124 @@
+using System.Buffers.Binary;
 using System.ComponentModel;
+using System.Globalization;
+using System.Net.Sockets;
+using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
+using System.Threading.Channels;
 using Microsoft.Win32.SafeHandles;
 
 namespace RoutingStudio;
 
-internal static class NativeDivertDevice
+// https://github.com/basil00/WinDivert/blob/v2.2.2/include/windivert.h#L126
+[StructLayout(LayoutKind.Explicit, Size = 80)]
+internal struct NativeDivertAddress
+{
+    // x64 的 UINT32 位域依声明顺序从低位分配；NETWORK 联合体从偏移 16 开始。
+    internal const uint Sniffed = 1u << 16, Outbound = 1u << 17, Loopback = 1u << 18,
+        Impostor = 1u << 19, Ipv6 = 1u << 20, IpChecksum = 1u << 21,
+        TcpChecksum = 1u << 22, UdpChecksum = 1u << 23;
+    [FieldOffset(0)] internal long Timestamp;
+    [FieldOffset(8)] internal uint Flags;
+    [FieldOffset(16)] internal uint IfIdx;
+    [FieldOffset(20)] internal uint SubIfIdx;
+
+    internal readonly bool Has(uint value) => (Flags & value) != 0;
+    internal readonly bool IsNetworkPacket => (Flags & 0xffff) == 0;
+
+    internal readonly NativeDivertAddress WithValidatedChecksums(NativeIpPacketInfo info)
+    {
+        var address = this;
+        address.Flags = (Flags & ~(IpChecksum | TcpChecksum | UdpChecksum)) |
+            (info.IpVersion == 4 ? IpChecksum : 0) |
+            (info.Protocol == ProtocolType.Tcp ? TcpChecksum : UdpChecksum);
+        return address;
+    }
+}
+
+internal readonly record struct NativeDivertMetadata(long Timestamp, uint IfIdx, uint SubIfIdx, uint Flags)
+{
+    internal int InterfaceIndex => checked((int)IfIdx);
+    internal long Generation { get; init; }
+    internal NativeNatFlow OriginalFlow { get; init; }
+
+    internal bool MatchesReply(NativeIpPacketInfo reply) =>
+        reply.Protocol == OriginalFlow.Protocol &&
+        reply.SourceAddress.Equals(OriginalFlow.DestinationAddress) &&
+        reply.SourcePort == OriginalFlow.DestinationPort &&
+        reply.DestinationAddress.Equals(OriginalFlow.SourceAddress) &&
+        reply.DestinationPort == OriginalFlow.SourcePort;
+}
+
+internal sealed class NativeDivertPacket(
+    byte[] normalized, NativeIpPacketInfo info, NativeDivertAddress address, long generation)
+{
+    private int _reinjectStarted;
+    internal ReadOnlyMemory<byte> Bytes => Normalized;
+    internal NativeIpPacketInfo Info { get; } = info;
+    internal NativeDivertMetadata Metadata { get; } =
+        new(address.Timestamp, address.IfIdx, address.SubIfIdx, address.Flags)
+        {
+            Generation = generation,
+            OriginalFlow = new NativeNatFlow(info.Protocol, info.SourceAddress, info.SourcePort,
+                info.DestinationAddress, info.DestinationPort)
+        };
+    internal readonly byte[] Normalized = normalized;
+    internal readonly NativeDivertAddress ReinjectAddress = address.WithValidatedChecksums(info);
+    internal bool ClaimOriginal() => Interlocked.Exchange(ref _reinjectStarted, 1) == 0;
+}
+
+// 单包未通过或不能注入；捕获循环可丢弃该包，句柄并未整体失效。
+internal sealed class NativeDivertPacketException(string message, Exception inner = null) : IOException(message, inner);
+
+internal sealed class NativeDivertDevice : IAsyncDisposable
 {
     // 2.2.2 的 dll/windivert.c 使用 WINDIVERT_DEVICE_NAME，其值在 include/windivert_device.h 中定义。
     private const string ServiceName = "WinDivert";
     private const int NetworkLayer = 0;
+    // WinDivert 2.2.2 公开头文件：NO_INSTALL=0x0010，版本 GetParam 参数为 3/4。
+    private const ulong NoInstall = 0x0010;
+    private const int VersionMajor = 3, VersionMinor = 4;
     private const uint LoadLibrarySearchSystem32 = 0x800;
     private const int ErrorServiceDoesNotExist = 1060;
+    private const int ErrorNoData = 232, ErrorOperationAborted = 995, ErrorInvalidHandle = 6;
+    private const int ErrorInsufficientBuffer = 122, ErrorHostUnreachable = 1232;
+    private const int ShutdownBoth = 3;
+    private const int MaximumPacketSize = 40 + 0xffff, ReceiveCapacity = 256;
+    private static readonly object OpenGate = new();
+    private static bool activeFilter;
+    private static long nextGeneration;
+    private readonly long _generation = Interlocked.Increment(ref nextGeneration);
+    private readonly uint _tunInterfaceIndex;
+    private readonly VerifiedModule _files;
+    private readonly DivertHandle _handle;
+    private readonly IntPtr _nativeHandle;
+    private readonly ReceiveDelegate _receive;
+    private readonly SendDelegate _send;
+    private readonly ShutdownDelegate _shutdown;
+    private readonly Channel<NativeDivertPacket> _packets = Channel.CreateBounded<NativeDivertPacket>(
+        new BoundedChannelOptions(ReceiveCapacity) { SingleWriter = true });
+    private readonly TaskCompletionSource _readerEnded = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly object _sendGate = new();
+    private readonly object _closeGate = new();
+    private Task _closingTask;
+    private volatile bool _closing;
+    private Exception _receiveFailure;
+    private long _dropped;
+
+    internal long DroppedPackets => Interlocked.Read(ref _dropped);
+
+    private NativeDivertDevice(VerifiedModule files, DivertHandle handle, uint tunInterfaceIndex,
+        ReceiveDelegate receive, SendDelegate send, ShutdownDelegate shutdown)
+    {
+        _files = files;
+        _handle = handle;
+        _nativeHandle = handle.DangerousGetHandle();
+        _tunInterfaceIndex = tunInterfaceIndex;
+        _receive = receive;
+        _send = send;
+        _shutdown = shutdown;
+    }
 
     // 摘要由隔离测试从仓库的依赖锁读取，不从 DLL 所在目录读取。
     internal static void Probe(string dllPath, string expectedDllSha256, string expectedDriverSha256)
@@ -24,8 +131,321 @@ internal static class NativeDivertDevice
             Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT") != "github-hosted" ||
             Environment.GetEnvironmentVariable("RUNNER_OS") != "Windows")
             throw new InvalidOperationException("只允许在 GitHub 托管的 Windows CI 中调用 WinDivert 探针。");
+        using var files = LoadVerifiedModule(dllPath, expectedDllSha256, expectedDriverSha256);
+        lock (OpenGate)
+        {
+            RequireFreshDriver();
+            using var handle = new DivertHandle(GetExport<CloseDelegate>(files.Library, "WinDivertClose"));
+            handle.Open(GetExport<OpenDelegate>(files.Library, "WinDivertOpen"), "false", 0);
+            handle.Dispose();
+            if (handle.CloseError is int error)
+                throw Win32Failure("WinDivertClose 关闭探针句柄", error);
+        }
+    }
+
+    internal static Task<NativeDivertDevice> StartAsync(string dllPath, string expectedDllSha256,
+        string expectedDriverSha256, int tunInterfaceIndex, CancellationToken cancellation)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(tunInterfaceIndex);
+        // 只有启动会进线程池；同步 Recv 由专属线程承担。
+        return Task.Run(() => Start(dllPath, expectedDllSha256, expectedDriverSha256,
+            (uint)tunInterfaceIndex, cancellation), cancellation);
+    }
+
+    private static NativeDivertDevice Start(string dllPath, string dllHash, string driverHash, uint tunInterfaceIndex,
+        CancellationToken cancellation)
+    {
+        VerifiedModule files = LoadVerifiedModule(dllPath, dllHash, driverHash);
+        DivertHandle handle = null;
+        bool started = false, openedFilter = false;
+        try
+        {
+            var library = files.Library;
+            var receive = GetExport<ReceiveDelegate>(library, "WinDivertRecv");
+            var send = GetExport<SendDelegate>(library, "WinDivertSend");
+            var shutdown = GetExport<ShutdownDelegate>(library, "WinDivertShutdown");
+            var getParam = GetExport<GetParamDelegate>(library, "WinDivertGetParam");
+            handle = new DivertHandle(GetExport<CloseDelegate>(library, "WinDivertClose"));
+            lock (OpenGate)
+            {
+                cancellation.ThrowIfCancellationRequested();
+                if (activeFilter)
+                    throw new InvalidOperationException("RoutingStudio 已有 WinDivert 物理接管句柄。");
+                bool existing = NativeDivertService.VerifyExistingOrAbsent(files.Driver, driverHash);
+                handle.Open(GetExport<OpenDelegate>(library, "WinDivertOpen"), BuildFilter(tunInterfaceIndex),
+                    existing ? NoInstall : 0);
+                activeFilter = openedFilter = true;
+                NativeDivertService.VerifyVersion(handle.GetParam(getParam, VersionMajor),
+                    handle.GetParam(getParam, VersionMinor));
+            }
+            cancellation.ThrowIfCancellationRequested();
+            var device = new NativeDivertDevice(files, handle, tunInterfaceIndex, receive, send, shutdown);
+            new Thread(device.ReadLoop) { IsBackground = true, Name = "RoutingStudio WinDivert receive" }.Start();
+            started = true;
+            return device;
+        }
+        finally
+        {
+            if (!started)
+            {
+                try
+                {
+                    handle?.Dispose();
+                    if (openedFilter && handle.CloseError == null)
+                        ReleaseFilter();
+                }
+                finally { files.Dispose(); }
+            }
+        }
+    }
+
+    // https://reqrypt.org/windivert-doc.html#filter_language
+    // IPv4/IPv6 DHCP 在单播续租时仍须通过；组播和 IPv4 有限广播不进入应用分流。
+    internal static string BuildFilter(uint tunInterfaceIndex)
+    {
+        ArgumentOutOfRangeException.ThrowIfZero(tunInterfaceIndex);
+        string index = tunInterfaceIndex.ToString(CultureInfo.InvariantCulture);
+        return $"outbound and !loopback and ifIdx != {index} and (tcp or udp) and " +
+            "(not ip or (ip.DstAddr != 255.255.255.255 and " +
+            "(ip.DstAddr < 224.0.0.0 or ip.DstAddr > 239.255.255.255))) and " +
+            "(not ipv6 or ipv6.DstAddr < ff00::) and " +
+            "not (udp and ((udp.SrcPort == 68 and udp.DstPort == 67) or " +
+            "(udp.SrcPort == 67 and udp.DstPort == 68) or " +
+            "(udp.SrcPort == 546 and udp.DstPort == 547) or (udp.SrcPort == 547 and udp.DstPort == 546)))";
+    }
+
+    internal async ValueTask<NativeDivertPacket> ReadPacketAsync(CancellationToken cancellation)
+    {
+        cancellation.ThrowIfCancellationRequested();
+        try
+        {
+            ThrowIfReceiveStopped();
+            NativeDivertPacket packet = await _packets.Reader.ReadAsync(cancellation).ConfigureAwait(false);
+            ThrowIfReceiveStopped();
+            return packet;
+        }
+        catch (ChannelClosedException error) when (error.InnerException != null)
+        {
+            ExceptionDispatchInfo.Throw(error.InnerException);
+            throw;
+        }
+        catch (ChannelClosedException error)
+        {
+            throw new IOException("WinDivert 物理接管已停止。", error);
+        }
+    }
+
+    internal ValueTask ReinjectOriginalAsync(NativeDivertPacket packet, CancellationToken cancellation)
+    {
+        ArgumentNullException.ThrowIfNull(packet);
+        cancellation.ThrowIfCancellationRequested();
+        if (packet.Metadata.Generation != _generation)
+            throw new ArgumentException("物理原包不属于本次 WinDivert 接管。", nameof(packet));
+        if (!NativeEgress.MatchesOwnedOutbound(packet.Metadata.OriginalFlow, packet.Metadata.InterfaceIndex,
+            packet.Metadata.Timestamp))
+            throw new NativeDivertPacketException("原包已没有有效的自有物理套接字登记。");
+        if (!packet.ClaimOriginal())
+            throw new InvalidOperationException("同一个 WinDivert 原包不能重复回送。");
+
+        // 同一优先级不会再次截获；回送使用与 Bytes 相同的已校验字节，只修正了必要的校验和。
+        SendPacket(packet.Normalized, packet.ReinjectAddress, cancellation);
+        return ValueTask.CompletedTask;
+    }
+
+    internal ValueTask InjectInboundAsync(ReadOnlyMemory<byte> reply, NativeDivertMetadata metadata,
+        CancellationToken cancellation)
+    {
+        cancellation.ThrowIfCancellationRequested();
+        if (metadata.Generation != _generation || metadata.IfIdx == 0 || metadata.IfIdx == _tunInterfaceIndex ||
+            (metadata.Flags & (0xffffu | NativeDivertAddress.Outbound | NativeDivertAddress.Loopback))
+            != NativeDivertAddress.Outbound)
+            throw new ArgumentException("入站回包缺少本次物理出站流的接口元数据。", nameof(metadata));
+        if (NativeIpPacket.Read(reply.Span, out NativeIpPacketInfo info) != NativeIpPacketStatus.Success ||
+            (info.IpVersion == 6) != ((metadata.Flags & NativeDivertAddress.Ipv6) != 0) ||
+            !metadata.MatchesReply(info) ||
+            (info.Protocol == ProtocolType.Udp &&
+                BinaryPrimitives.ReadUInt16BigEndian(reply.Span[(info.IpHeaderLength + 6)..]) == 0))
+            throw new InvalidDataException("WinDivert 入站回包未匹配原流，或结构及校验和无效。");
+
+        // 出站过滤器不捕获这里的入站回包；接口索引来自该流原包，而不是默认物理网卡。
+        var address = new NativeDivertAddress
+        {
+            Timestamp = metadata.Timestamp,
+            IfIdx = metadata.IfIdx,
+            SubIfIdx = metadata.SubIfIdx,
+            Flags = info.IpVersion == 6 ? NativeDivertAddress.Ipv6 : 0
+        }.WithValidatedChecksums(info);
+        SendPacket(reply.ToArray(), address, cancellation);
+        return ValueTask.CompletedTask;
+    }
+
+    private void ReadLoop()
+    {
+        Exception failure = null;
+        try
+        {
+            byte[] buffer = new byte[MaximumPacketSize];
+            while (!_closing)
+            {
+                if (_receive(_nativeHandle, buffer, (uint)buffer.Length, out uint count, out var address) == 0)
+                {
+                    int error = Marshal.GetLastPInvokeError();
+                    if (_closing && error is ErrorNoData or ErrorOperationAborted or ErrorInvalidHandle)
+                        break;
+                    // WinDivertRecv 文档：122 表示此包大于缓冲区，不表示捕获句柄失效。
+                    if (error == ErrorInsufficientBuffer)
+                    {
+                        Interlocked.Increment(ref _dropped);
+                        continue;
+                    }
+                    throw Win32Failure("接收 WinDivert 物理报文", error);
+                }
+                if (_closing) break;
+                if (count == 0 || count > buffer.Length || !address.IsNetworkPacket)
+                    throw new InvalidDataException("WinDivert NETWORK ABI 返回了无效的报文长度或事件。");
+                if (!address.Has(NativeDivertAddress.Outbound) ||
+                    address.Has(NativeDivertAddress.Loopback) || address.IfIdx == 0 ||
+                    address.IfIdx == _tunInterfaceIndex ||
+                    !TryDecode(buffer.AsSpan(0, (int)count), address, _generation, out NativeDivertPacket packet) ||
+                    !_packets.Writer.TryWrite(packet))
+                    Interlocked.Increment(ref _dropped);
+            }
+        }
+        catch (Exception error)
+        {
+            failure = error;
+        }
+        finally
+        {
+            Volatile.Write(ref _receiveFailure, failure);
+            _packets.Writer.TryComplete(failure);
+            _readerEnded.TrySetResult();
+            if (failure != null) _ = BeginClose();
+        }
+    }
+
+    private void ThrowIfReceiveStopped()
+    {
+        if (!_closing) return;
+        if (Volatile.Read(ref _receiveFailure) is { } error)
+            ExceptionDispatchInfo.Throw(error);
+        throw new IOException("WinDivert 物理接管已停止。");
+    }
+
+    internal static bool TryDecode(ReadOnlySpan<byte> captured, NativeDivertAddress address, long generation,
+        out NativeDivertPacket packet)
+    {
+        packet = null;
+        var status = NativeIpPacket.Read(captured, out NativeIpPacketInfo info);
+        if (status is not (NativeIpPacketStatus.Success or NativeIpPacketStatus.InvalidChecksum))
+            return false;
+        byte[] normalized = captured.ToArray();
+        if (status == NativeIpPacketStatus.InvalidChecksum)
+        {
+            // 只修驱动未声明有效的校验和；结构校验和普通严格 Read 仍是关口。
+            status = NativeIpPacket.NormalizeCapturedChecksums(normalized, address.Has(NativeDivertAddress.IpChecksum),
+                address.Has(NativeDivertAddress.TcpChecksum), address.Has(NativeDivertAddress.UdpChecksum));
+            if (status != NativeIpPacketStatus.Success ||
+                NativeIpPacket.Read(normalized, out info) != NativeIpPacketStatus.Success)
+                return false;
+        }
+
+        // IPv4 UDP 的零值可以通过严格 Read，但表示未填写，不能以“已校验”标志回送。
+        if (info.Protocol == ProtocolType.Udp &&
+            BinaryPrimitives.ReadUInt16BigEndian(normalized.AsSpan(info.IpHeaderLength + 6)) == 0)
+        {
+            if (NativeIpPacket.NormalizeCapturedChecksums(normalized, true, true, false) != NativeIpPacketStatus.Success ||
+                NativeIpPacket.Read(normalized, out info) != NativeIpPacketStatus.Success)
+                return false;
+        }
+        if ((info.IpVersion == 6) != address.Has(NativeDivertAddress.Ipv6))
+            return false;
+        packet = new NativeDivertPacket(normalized, info, address, generation);
+        return true;
+    }
+
+    private void SendPacket(byte[] packet, NativeDivertAddress address, CancellationToken cancellation)
+    {
+        lock (_sendGate)
+        {
+            cancellation.ThrowIfCancellationRequested();
+            if (_closing) throw new IOException("WinDivert 物理接管已停止。");
+            System.Diagnostics.Debug.Assert(
+                NativeIpPacket.Read(packet, out NativeIpPacketInfo verified) == NativeIpPacketStatus.Success &&
+                (verified.Protocol != ProtocolType.Udp ||
+                 BinaryPrimitives.ReadUInt16BigEndian(packet.AsSpan(verified.IpHeaderLength + 6)) != 0),
+                "WinDivertSend 的报文必须已填写并通过校验和检查。");
+            if (_send(_nativeHandle, packet, (uint)packet.Length, out uint sent, in address) == 0)
+            {
+                int error = Marshal.GetLastPInvokeError();
+                cancellation.ThrowIfCancellationRequested();
+                if (_closing && error is ErrorNoData or ErrorOperationAborted or ErrorInvalidHandle)
+                    throw new IOException("WinDivert 物理接管已停止。");
+                // 官方 Send 将 impostor 的 TTL/HopLimit 耗尽报告成 1232，只影响此包。
+                if (error == ErrorHostUnreachable)
+                    throw new NativeDivertPacketException("WinDivert 无法注入此报文（Win32 1232）。",
+                        new Win32Exception(error));
+                throw Win32Failure("注入 WinDivert 报文", error);
+            }
+            if (sent != (uint)packet.Length)
+                throw new InvalidOperationException("WinDivertSend 返回成功，但注入长度与报文不一致。");
+        }
+    }
+
+    public ValueTask DisposeAsync() => new(BeginClose());
+
+    private Task BeginClose()
+    {
+        lock (_closeGate)
+        {
+            _closing = true;
+            return _closingTask ??= CloseCoreAsync();
+        }
+    }
+
+    private async Task CloseCoreAsync()
+    {
+        int? shutdownError = null;
+        try
+        {
+            if (_shutdown(_nativeHandle, ShutdownBoth) == 0)
+            {
+                shutdownError = Marshal.GetLastPInvokeError();
+                // 正常情况下 Shutdown 唤醒接收线程；失败时关闭句柄以撤下过滤器并中断接收。
+                lock (_sendGate) _handle.Dispose();
+            }
+            await _readerEnded.Task.ConfigureAwait(false);
+            _packets.Writer.TryComplete();
+            while (_packets.Reader.TryRead(out _)) { }
+        }
+        finally
+        {
+            try
+            {
+                lock (_sendGate) _handle.Dispose();
+                if (_handle.CloseError == null)
+                    ReleaseFilter();
+            }
+            finally { _files.Dispose(); }
+        }
+        if (_handle.CloseError is int closeError)
+            throw Win32Failure("WinDivertClose 关闭物理接管句柄", closeError);
+        if (shutdownError is int error)
+            throw Win32Failure("WinDivertShutdown 停止物理接管", error);
+    }
+
+    private static void ReleaseFilter()
+    {
+        lock (OpenGate) activeFilter = false;
+    }
+
+    private static VerifiedModule LoadVerifiedModule(string dllPath, string expectedDllSha256, string expectedDriverSha256)
+    {
+        if (!OperatingSystem.IsWindows() || RuntimeInformation.ProcessArchitecture != Architecture.X64 ||
+            RuntimeInformation.OSArchitecture != Architecture.X64)
+            throw new PlatformNotSupportedException("WinDivert 物理接管需要 Windows x64 和 x64 进程。");
         if (!NativeTunDevice.IsElevated)
-            throw new Win32Exception(5, "WinDivert 探针需要管理员权限（Win32 5）。");
+            throw new Win32Exception(5, "WinDivert 需要管理员权限（Win32 5）。");
         if (!Path.IsPathFullyQualified(dllPath))
             throw new ArgumentException("请指定可信暂存目录内 WinDivert.dll 的绝对路径。", nameof(dllPath));
         dllPath = Path.GetFullPath(dllPath);
@@ -41,21 +461,40 @@ internal static class NativeDivertDevice
                 throw new IOException($"WinDivert 路径不能经过重解析点：{entry.FullName}");
 
         string driverPath = Path.Combine(directory.FullName, "WinDivert64.sys");
-        // Stage 已按依赖锁校验驱动签名。这里复核两份文件的哈希，持有只读句柄至探针结束。
-        using var dll = OpenVerifiedFile(dllPath, expectedDllSha256);
-        using var driver = OpenVerifiedFile(driverPath, expectedDriverSha256);
-        RequireFreshDriver();
+        // Stage 校验签名；运行时复核两份锁定哈希，持有只读句柄直到关闭。
+        FileStream dll = null, driver = null;
+        ModuleHandle library = null;
+        try
+        {
+            dll = OpenVerifiedFile(dllPath, expectedDllSha256);
+            driver = OpenVerifiedFile(driverPath, expectedDriverSha256);
+            library = LoadLibraryExW(dllPath, IntPtr.Zero, LoadLibrarySearchSystem32);
+            if (library.IsInvalid) throw Win32Failure("加载 WinDivert.dll", Marshal.GetLastPInvokeError());
+            return new VerifiedModule(dll, driver, library);
+        }
+        catch
+        {
+            library?.Dispose();
+            driver?.Dispose();
+            dll?.Dispose();
+            throw;
+        }
+    }
 
-        // 显式加载已校验的 DLL；其依赖仅从系统目录解析。
-        using var library = LoadLibraryExW(dllPath, IntPtr.Zero, LoadLibrarySearchSystem32);
-        if (library.IsInvalid) throw Win32Failure("加载 WinDivert.dll", Marshal.GetLastPInvokeError());
-        var open = GetExport<OpenDelegate>(library, "WinDivertOpen");
-        var close = GetExport<CloseDelegate>(library, "WinDivertClose");
-        using var handle = new DivertHandle(close);
-        handle.Open(open);
-        handle.Dispose();
-        if (handle.CloseError is int error)
-            throw Win32Failure("WinDivertClose 关闭探针句柄", error);
+    private sealed class VerifiedModule(FileStream dll, FileStream driver, ModuleHandle library) : IDisposable
+    {
+        internal FileStream Driver { get; } = driver;
+        internal ModuleHandle Library { get; } = library;
+
+        public void Dispose()
+        {
+            try { Library.Dispose(); }
+            finally
+            {
+                try { Driver.Dispose(); }
+                finally { dll.Dispose(); }
+            }
+        }
     }
 
     private static FileStream OpenVerifiedFile(string path, string expectedSha256)
@@ -108,17 +547,38 @@ internal static class NativeDivertDevice
     [UnmanagedFunctionPointer(CallingConvention.Cdecl, SetLastError = true)]
     private delegate int CloseDelegate(IntPtr handle);
 
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl, SetLastError = true)]
+    private delegate int ReceiveDelegate(IntPtr handle, [Out] byte[] packet, uint packetLength, out uint received,
+        out NativeDivertAddress address);
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl, SetLastError = true)]
+    private delegate int SendDelegate(IntPtr handle, [In] byte[] packet, uint packetLength, out uint sent,
+        in NativeDivertAddress address);
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl, SetLastError = true)]
+    private delegate int ShutdownDelegate(IntPtr handle, int how);
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl, SetLastError = true)]
+    private delegate int GetParamDelegate(IntPtr handle, int param, out ulong value);
+
     private sealed class DivertHandle(CloseDelegate close) : SafeHandleZeroOrMinusOneIsInvalid(true)
     {
         internal int? CloseError { get; private set; }
 
-        internal void Open(OpenDelegate open)
+        internal void Open(OpenDelegate open, string filter, ulong flags)
         {
-            IntPtr value = open("false", NetworkLayer, 0, 0);
-            if (value == new IntPtr(-1))
-                throw Win32Failure("WinDivertOpen(\"false\", NETWORK, 0, 0) 加载并打开驱动",
+            IntPtr value = open(filter, NetworkLayer, 0, flags);
+            if (value == new IntPtr(-1) || value == IntPtr.Zero)
+                throw Win32Failure("WinDivertOpen 打开 NETWORK 句柄",
                     Marshal.GetLastPInvokeError());
             SetHandle(value);
+        }
+
+        internal ulong GetParam(GetParamDelegate get, int param)
+        {
+            if (get(handle, param, out ulong value) == 0)
+                throw Win32Failure("WinDivertGetParam 核验驱动版本", Marshal.GetLastPInvokeError());
+            return value;
         }
 
         protected override bool ReleaseHandle()

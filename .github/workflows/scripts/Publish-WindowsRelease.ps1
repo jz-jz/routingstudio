@@ -22,7 +22,13 @@ $apiHeaders = @{
     Authorization = "Bearer $env:GH_TOKEN"
     'X-GitHub-Api-Version' = '2022-11-28'
 }
-$notes = 'Windows x64 MSI 与 SHA-256。包含自研 HTTP/SOCKS5 分流和 Wintun TUN 接入；应用安装器未签名，Wintun 使用官方签名版本。UniVPN 为 v1 IPv4 兼容路径，真实企业网关仍需用户验收。本次不含 Android APK；安卓中文排版修改包含在源码中。'
+$notes = @(
+    'Windows x64 MSI 与 SHA-256。包含自研 HTTP/SOCKS5 分流和 Wintun TUN 接入，随包提供官方 Wintun 和 WinDivert 组件。安装器自身未签名。本次不含 Android APK；安卓中文排版修改包含在源码中。'
+    'MIT 仅适用于 RoutingStudio 自有源码。WinDivert 2.2.2-A 按 LGPLv3 分发，其 DLL、SYS、原许可和取源重链接说明随 MSI 提供；不附上游 ZIP。'
+    "完整应用对应源码及构建脚本：https://github.com/$env:GITHUB_REPOSITORY/tree/$commit"
+    "WinDivert 对应源码及重链接说明：https://github.com/$env:GITHUB_REPOSITORY/blob/$commit/licenses/WinDivert-2.2.2-SOURCE.md"
+    'UniVPN 为 v1 IPv4 兼容路径，真实企业网关仍需用户验收。'
+) -join [char]10
 $checksumName = "$($plan.WindowsInstaller).sha256"
 
 function Read-GitHubJson([string[]] $Arguments) {

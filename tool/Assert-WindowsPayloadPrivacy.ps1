@@ -10,6 +10,9 @@ param(
 $ErrorActionPreference = 'Stop'
 $wintunLock = Join-Path $PSScriptRoot '../licenses/Wintun-0.14.1.lock.json'
 $wintun = Get-Content -LiteralPath $wintunLock -Raw -Encoding UTF8 | ConvertFrom-Json
+$winDivertLock = Join-Path $PSScriptRoot '../licenses/WinDivert-2.2.2.lock.json'
+$winDivert = Get-Content -LiteralPath $winDivertLock -Raw -Encoding UTF8 | ConvertFrom-Json
+$lockedFiles = @($wintun.dll, $wintun.license, $winDivert.dll, $winDivert.driver, $winDivert.license)
 $bridgeDllPattern = '\Abridge/[A-Za-z0-9][A-Za-z0-9._-]*\.dll\z'
 $fixed = @(
     'RoutingStudio.exe', 'flutter_windows.dll', 'file_selector_windows_plugin.dll',
@@ -19,9 +22,10 @@ $fixed = @(
     'data/flutter_assets/fonts/MaterialIcons-Regular.otf',
     'data/flutter_assets/shaders/ink_sparkle.frag', 'data/flutter_assets/shaders/stretch_effect.frag',
     'bridge/RoutingBridge.exe', 'bridge/RoutingBridge.deps.json', 'bridge/RoutingBridge.runtimeconfig.json',
-    'bridge/createdump.exe', $wintun.dll.path,
-    'LICENSE', 'licenses/.NET-LICENSE.TXT', 'licenses/.NET-THIRD-PARTY-NOTICES.TXT', $wintun.license.path
-)
+    'bridge/createdump.exe',
+    'LICENSE', 'licenses/.NET-LICENSE.TXT', 'licenses/.NET-THIRD-PARTY-NOTICES.TXT',
+    'licenses/WinDivert-2.2.2-SOURCE.md'
+) + $lockedFiles.path
 $requiredDlls = @(
     'bridge/RoutingBridge.dll', 'bridge/coreclr.dll',
     'bridge/hostfxr.dll', 'bridge/hostpolicy.dll'
@@ -33,7 +37,7 @@ function Assert-RuntimePaths([string[]] $Paths) {
     foreach ($relative in $Paths) {
         if (!$seen.Add($relative) -or ($relative -cnotin $fixed -and (
             $relative -cnotmatch $bridgeDllPattern -or
-            $relative -match 'mihomo|clash|univpn|wintun'
+            $relative -match 'mihomo|clash|univpn|wintun|windivert'
         ))) {
             throw 'Windows payload contains a duplicate path or a file outside the runtime layout.'
         }
@@ -90,13 +94,9 @@ function Assert-PrivateBytes([byte[]] $Bytes, [string] $Relative) {
 for ($i = 0; $i -lt $files.Count; $i++) {
     $bytes = [IO.File]::ReadAllBytes($files[$i].FullName)
     $relative = $paths[$i]
-    $lockedFile = if ($relative -ceq $wintun.dll.path) {
-        $wintun.dll
-    } elseif ($relative -ceq $wintun.license.path) {
-        $wintun.license
-    }
+    $lockedFile = $lockedFiles | Where-Object path -CEQ $relative
     if ($lockedFile -and [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)) -ine $lockedFile.sha256) {
-        throw "Windows payload contains a Wintun file that differs from the source lock: $relative"
+        throw "Windows payload contains a driver file or notice that differs from the source lock: $relative"
     }
     # 官方 DLL 保留上游的 PDB 构建路径；只有该路径上通过锁定哈希的原件可跳过隐私扫描。
     if ($relative -ceq $wintun.dll.path) { continue }

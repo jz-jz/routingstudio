@@ -8,6 +8,9 @@ namespace RoutingStudio;
 // 只管理本次接管的资源；每个底层组件仍负责自身失败时的收尾。
 internal sealed class SystemCaptureSession : IAsyncDisposable
 {
+    // 与 licenses/WinDivert-2.2.2.lock.json 中安装包的 x64 文件一致。
+    private const string DivertDllSha256 = "c1e060ee19444a259b2162f8af0f3fe8c4428a1c6f694dce20de194ac8d7d9a2";
+    private const string DivertDriverSha256 = "8da085332782708d8767bcace5327a6ec7283c17cfb85e40b03cd2323a90ddc2";
     private readonly ProxyEngine engine;
     private readonly UniVpnCoordinator accounts;
     private readonly Dictionary<string, UniVpnGateway> gateways;
@@ -51,16 +54,21 @@ internal sealed class SystemCaptureSession : IAsyncDisposable
         try
         {
             cancellation.ThrowIfCancellationRequested();
-            NativeEgress.Activate(NativeEgress.ReadPhysicalInterface());
+            var physical = NativeEgress.ReadPhysicalInterface();
+            NativeEgress.Activate(physical);
             session.physicalActive = true;
             var guardian = await Task.Run(() => SystemProxyLease.Prepare(recoveryDirectory,
                 id => StartWatchdog(recoveryDirectory, id), cancellation), cancellation).ConfigureAwait(false);
             session.guardian = guardian;
-            string driver = Path.Combine(AppContext.BaseDirectory, "native", "wintun.dll");
+            string nativeDirectory = Path.Combine(AppContext.BaseDirectory, "native");
+            string driver = Path.Combine(nativeDirectory, "wintun.dll");
+            string divertDll = Path.Combine(nativeDirectory, "WinDivert.dll");
             NativeTunCapture capture;
             try
             {
-                capture = await NativeTunCapture.StartAsync(driver, engine, session.RouteRawAsync, cancellation, guardian)
+                capture = await NativeTunCapture.StartAsync(driver, engine, session.RouteRawAsync, cancellation, guardian,
+                    openDivert: (index, token) => NativeDivertDevice.StartAsync(divertDll, DivertDllSha256,
+                        DivertDriverSha256, index, token), isOwnEgress: NativeEgress.MatchesOwnedOutbound)
                     .ConfigureAwait(false);
             }
             catch (AggregateException)
@@ -72,7 +80,9 @@ internal sealed class SystemCaptureSession : IAsyncDisposable
             session.capture = capture;
             var health = await capture.ProbeHealthAsync(cancellation).ConfigureAwait(false);
             if (!health.Healthy) throw new IOException("系统流量接入未通过双向自检。");
+            await capture.ProbePhysicalHealthAsync(physical, cancellation).ConfigureAwait(false);
             bool CaptureAlive() => !capture.Completion.IsCompleted && !engine.HasExited;
+            if (!CaptureAlive()) throw new IOException("系统流量接入在启动完成前已中断。");
             await Task.Run(() => guardian.Apply(engine.Endpoints.DefaultPort, cancellation, CaptureAlive), cancellation)
                 .ConfigureAwait(false);
             cancellation.ThrowIfCancellationRequested();

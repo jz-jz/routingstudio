@@ -73,6 +73,7 @@ $divertLock = Get-Content -LiteralPath (Join-Path $root 'licenses/WinDivert-2.2.
 
 $entrySource = @'
 using System.Buffers.Binary;
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Net;
 using System.Net.NetworkInformation;
@@ -212,6 +213,16 @@ internal sealed partial class NativeTunCapture
     internal bool TestObservedNatTcp(IPEndPoint source, IPEndPoint destination) =>
         flows.TryGetValue(new NativeNatFlow(ProtocolType.Tcp, source.Address, checked((ushort)source.Port),
             destination.Address, checked((ushort)destination.Port)), out var state) && state.Path == PathKind.Nat;
+
+    internal bool TestObservedUdp(IPEndPoint source, IPEndPoint destination, int? physicalIndex)
+    {
+        var key = new NativeNatFlow(ProtocolType.Udp, source.Address, checked((ushort)source.Port),
+            destination.Address, checked((ushort)destination.Port));
+        if (!flows.TryGetValue(key, out var state)) return false;
+        return physicalIndex is int index
+            ? state.Ingress is { } ingress && ingress.InterfaceIndex == index && ingress.OriginalFlow == key
+            : state.Ingress == null;
+    }
 }
 
 internal sealed class NativeTestEntry
@@ -251,9 +262,10 @@ internal sealed class NativeTestEntry
             await Task.Delay(TimeSpan.FromMinutes(1));
             return 0;
         }
-        if (args is ["--capture-child", string childDll, "--allow-network-changes"])
+        if (args is ["--capture-child", string childDll, string childDivertDll, string childDivertDllSha256,
+            string childDivertDriverSha256, "--allow-network-changes"])
         {
-            await RunCaptureChildAsync(childDll);
+            await RunCaptureChildAsync(childDll, childDivertDll, childDivertDllSha256, childDivertDriverSha256);
             return 0;
         }
         if (args is not [string dll, "--windivert-probe", string divertDll, string divertDllSha256,
@@ -265,16 +277,17 @@ internal sealed class NativeTestEntry
         Console.WriteLine("PASS WinDivert 驱动可加载且探针句柄已关闭；此项不验收流量转发");
         await VerifyProxyLeaseAsync();
         var failures = new List<Exception>();
-        try { await new NativeTestEntry().RunAsync(dll); }
+        try { await new NativeTestEntry().RunAsync(dll, divertDll, divertDllSha256, divertDriverSha256); }
         catch (Exception error) { failures.Add(error); }
-        try { await VerifyCaptureCrashAsync(dll); }
+        try { await VerifyCaptureCrashAsync(dll, divertDll, divertDllSha256, divertDriverSha256); }
         catch (Exception error) { failures.Add(error); }
         if (failures.Count != 0) throw new AggregateException("Windows Capture CI 验收失败。", failures);
         Console.WriteLine("PASS Windows Capture 全部验收");
         return 0;
     }
 
-    private static async Task RunCaptureChildAsync(string dll)
+    private static async Task RunCaptureChildAsync(string dll, string divertDll, string divertDllSha256,
+        string divertDriverSha256)
     {
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(35));
         var token = deadline.Token;
@@ -282,16 +295,21 @@ internal sealed class NativeTestEntry
         using var engine = new ProxyEngine(new ProxyEndpoints(ports[0], ports[1], new Dictionary<string, int>()));
         await engine.SubmitAsync("""{"rules":["MATCH,DIRECT"]}""", validate: false, token);
         string before = SystemProxyLease.CaptureTestFingerprint();
-        NativeEgress.Activate(NativeEgress.ReadPhysicalInterface());
+        var physical = NativeEgress.ReadPhysicalInterface();
+        NativeEgress.Activate(physical);
         try
         {
             int watchdogPid = 0;
             using var guardian = SystemProxyLease.Prepare(CaptureCrashLease,
                 id => StartWatchdog(CaptureCrashLease, id, out watchdogPid), token);
-            await using var owned = await NativeTunCapture.StartAsync(dll, engine, (_, _, _) => Task.FromResult(false), token, guardian);
+            await using var owned = await NativeTunCapture.StartAsync(dll, engine, (_, _, _) => Task.FromResult(false), token,
+                guardian, openDivert: (tunIndex, ct) => NativeDivertDevice.StartAsync(divertDll, divertDllSha256,
+                    divertDriverSha256, tunIndex, ct), isOwnEgress: NativeEgress.MatchesOwnedOutbound);
             var health = await owned.ProbeHealthAsync(token);
-            if (!health.Healthy || SystemProxyLease.CaptureTestFingerprint() != before)
-                throw new IOException("Capture 未通过健康检查，或 Prepare 阶段提前修改了系统代理。");
+            if (!health.Healthy) throw new IOException("Capture 未通过健康检查。");
+            await owned.ProbePhysicalHealthAsync(physical, token);
+            if (SystemProxyLease.CaptureTestFingerprint() != before)
+                throw new IOException("Prepare 阶段提前修改了系统代理。");
             guardian.Apply(engine.Endpoints.DefaultPort, token, () => !owned.Completion.IsCompleted);
             if (!Guid.TryParse(CaptureAdapter()?.Id, out Guid adapter) || adapter == Guid.Empty)
                 throw new IOException("未找到本次 Capture 的网卡 GUID。");
@@ -306,13 +324,14 @@ internal sealed class NativeTestEntry
         finally { NativeEgress.Deactivate(); }
     }
 
-    private static async Task VerifyCaptureCrashAsync(string dll)
+    private static async Task VerifyCaptureCrashAsync(string dll, string divertDll, string divertDllSha256,
+        string divertDriverSha256)
     {
         Console.WriteLine("RUN 带 guardian 的真实 Capture 崩溃回收");
         if (NativeEgress.TestCaptureAdapterPresent() || CaptureAdapter() != null || ProductFirewallRules() != 0)
             throw new IOException("已有产品网卡或规则，拒绝启动新的崩溃测试。");
         string before = SystemProxyLease.CaptureTestFingerprint();
-        var start = Self("--capture-child", dll, "--allow-network-changes");
+        var start = Self("--capture-child", dll, divertDll, divertDllSha256, divertDriverSha256, "--allow-network-changes");
         start.RedirectStandardOutput = true;
         using var child = Process.Start(start) ?? throw new IOException("无法启动 Capture 所属子进程。");
         var errors = new List<Exception>();
@@ -325,6 +344,7 @@ internal sealed class NativeTestEntry
         var beforeKill = new Dictionary<string, FirewallObservation>();
         string adapterBeforeKill = null;
         FirewallObservation modified = null, unrelated = null;
+        bool killed = false;
         try
         {
             string ready = await child.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(40));
@@ -333,7 +353,7 @@ internal sealed class NativeTestEntry
                 watchdogPid == Environment.ProcessId || !int.TryParse(networkIndex, out index) || index <= 0 ||
                 !Guid.TryParse(identity, out adapter) || adapter == Guid.Empty || child.HasExited)
                 throw new IOException("未收到实际 Capture 和 guardian 的健康握手。");
-            watchdog = Process.GetProcessById(watchdogPid);
+            watchdog = OpenWatchdogObserver(watchdogPid);
             AssertLeaseApplied(CaptureCrashLease, before, child.Id);
             registered = SystemProxyLease.TestRegisteredFirewallRules(CaptureCrashLease, child.Id);
             names = registered.Select(rule => rule.Name).ToArray();
@@ -356,13 +376,26 @@ internal sealed class NativeTestEntry
                 if (child.HasExited) throw new IOException("Capture 所属进程在父进程执行 Kill 前已退出。");
                 child.Kill(entireProcessTree: false);
                 await child.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10));
+                killed = true;
             }
             catch (Exception error) { errors.Add(error); }
             try { await AssertLeaseRestoredAsync(CaptureCrashLease, before, watchdog); }
             catch (Exception error) { errors.Add(error); }
             Diagnose("读取 Capture watchdog 退出码", () => { if (watchdog?.HasExited == true) watchdogExit = watchdog.ExitCode; });
         }
-        try { await AssertCaptureGoneAsync(adapter, index); }
+        try
+        {
+            await AssertCaptureGoneAsync(adapter, index);
+            if (adapter != Guid.Empty && killed)
+            {
+                Console.WriteLine("RUN Capture 崩溃后：验证物理 HTTPS 不再被残留过滤句柄接管");
+                // 不重开 WinDivert。若崩溃子进程的过滤器仍接管物理出站，新连接无法转发。
+                NativeEgress.Activate(NativeEgress.ReadPhysicalInterface());
+                try { await ReadDirectHttpsAsync(CancellationToken.None); }
+                finally { NativeEgress.Deactivate(); }
+                Console.WriteLine("PASS Capture 崩溃后：物理 HTTPS 能直接收发");
+            }
+        }
         catch (Exception error) { errors.Add(error); }
         try
         {
@@ -405,7 +438,7 @@ internal sealed class NativeTestEntry
             }
         }
         if (errors.Count != 0) throw new AggregateException("Capture 崩溃恢复或防火墙归属验收失败。", errors);
-        Console.WriteLine("PASS Capture 子进程崩溃：网卡、路由和三条自有规则回收；修改及无关规则原样保留；代理和 journal 恢复");
+        Console.WriteLine("PASS Capture 子进程崩溃：物理 HTTPS 恢复；网卡、路由和三条自有规则回收；修改及无关规则原样保留；代理和 journal 恢复");
     }
 
     private static async Task AssertCaptureGoneAsync(Guid adapter, int index)
@@ -435,7 +468,7 @@ internal sealed class NativeTestEntry
         {
             using var lease = SystemProxyLease.Acquire(port, NormalLease,
                 id => StartWatchdog(NormalLease, id, out watchdogPid), deadline.Token);
-            watchdog = Process.GetProcessById(watchdogPid);
+            watchdog = OpenWatchdogObserver(watchdogPid);
             AssertLeaseApplied(NormalLease, before, Environment.ProcessId);
         }
         finally
@@ -455,7 +488,7 @@ internal sealed class NativeTestEntry
                 !int.TryParse(ready.AsSpan(LeaseReady.Length), out watchdogPid) || watchdogPid <= 0 ||
                 watchdogPid == child.Id || watchdogPid == Environment.ProcessId || child.HasExited)
                 throw new IOException("租约子进程未完成真实 watchdog 握手。");
-            watchdog = Process.GetProcessById(watchdogPid);
+            watchdog = OpenWatchdogObserver(watchdogPid);
             AssertLeaseApplied(CrashLease, before, child.Id);
         }
         finally
@@ -492,6 +525,24 @@ internal sealed class NativeTestEntry
         return watchdog;
     }
 
+    private static Process OpenWatchdogObserver(int pid)
+    {
+        var observer = Process.GetProcessById(pid);
+        try
+        {
+            // guardian 持有其启动对象；测试在 watchdog 存活时打开独立句柄，持有至退出码核对完毕。
+            _ = observer.SafeHandle;
+            if (observer.HasExited)
+                throw new IOException("测试打开观察句柄前 watchdog 已退出。");
+            return observer;
+        }
+        catch
+        {
+            observer.Dispose();
+            throw;
+        }
+    }
+
     private static void AssertLeaseApplied(string directory, string before, int owner)
     {
         if (SystemProxyLease.CaptureTestFingerprint() == before || !SystemProxyLease.TestJournalArmed(directory, owner))
@@ -515,7 +566,7 @@ internal sealed class NativeTestEntry
         { throw new TimeoutException("系统代理未恢复原指纹或加密恢复记录未清空。", error); }
     }
 
-    private async Task RunAsync(string dll)
+    private async Task RunAsync(string dll, string divertDll, string divertDllSha256, string divertDriverSha256)
     {
         using var time = new CancellationTokenSource(TimeSpan.FromSeconds(90));
         using var echoDatagrams = udpEcho;
@@ -561,10 +612,20 @@ internal sealed class NativeTestEntry
                         $"IP-CIDR,{Target4}/32,ci-echo", $"IP-CIDR6,{Target6}/128,ci-echo", "MATCH,REJECT")
                 };
                 await engine.SubmitAsync(plan.ToJsonString(), validate: false, token);
-                // 代理租约在本用例前单独恢复；公网出口仅开放明确的 STUN 目标。
+                // 代理租约已单独恢复；公网 HTTPS 由生产物理出口直连，无需添加分流规则。
                 NativeEgress.Activate(physical);
                 physicalActive = true;
-                capture = await NativeTunCapture.StartAsync(dll, engine, RouteRawAsync, token);
+                var ownedHttps = new ConcurrentDictionary<NativeNatFlow, byte>();
+                capture = await NativeTunCapture.StartAsync(dll, engine, RouteRawAsync, token,
+                    openDivert: (tunIndex, ct) => NativeDivertDevice.StartAsync(divertDll, divertDllSha256,
+                        divertDriverSha256, tunIndex, ct),
+                    isOwnEgress: (flow, interfaceIndex, capturedAt) =>
+                    {
+                        bool owned = NativeEgress.MatchesOwnedOutbound(flow, interfaceIndex, capturedAt);
+                        if (owned && flow.Protocol == ProtocolType.Tcp && flow.DestinationPort == 443)
+                            ownedHttps.TryAdd(flow, 0);
+                        return owned;
+                    });
                 index = capture.InterfaceIndex;
                 var adapter = CaptureAdapter() ?? throw new IOException("启动后未观察到产品网卡。");
                 var properties = adapter.GetIPProperties();
@@ -580,11 +641,14 @@ internal sealed class NativeTestEntry
                 if (!health.Healthy || health.Ipv4 != true || health.Ipv6 != true)
                     throw new IOException("Capture 内置双栈探针未通过。");
                 Console.WriteLine("PASS Capture 内置双栈探针");
+                await capture.ProbePhysicalHealthAsync(physical, token);
+                Console.WriteLine("PASS Capture 内置物理 TCP/UDP 随机挑战");
+                await VerifyOwnedHttpsAsync(ownedHttps, token);
                 await ExerciseAsync("IPv4", Target4, capture.Address4, v4.Mtu, token);
                 await ExerciseAsync("IPv6", Target6, capture.Address6, v6.Mtu, token);
                 await VerifyCurlAsync(engine, processRule, token);
                 await VerifyStunAsync(engine, stun, stunRule, token);
-                await ExerciseAsync("绑定物理 IPv4", Target4, physical.Address4, v4.Mtu, token, physicalSource: true);
+                await ExerciseAsync("绑定物理 IPv4", Target4, physical.Address4, v4.Mtu, token, physicalIndex: physical.Index4);
                 if (capture.Completion.IsCompleted)
                     throw new IOException("验证期间 Capture 提前退出。", capture.Completion.Exception);
             }
@@ -646,6 +710,55 @@ internal sealed class NativeTestEntry
             !(ip[0] == 192 && (ip[1] == 168 || (ip[1] == 0 && ip[2] is 0 or 2))) &&
             !(ip[0] == 198 && (ip[1] is 18 or 19 || (ip[1] == 51 && ip[2] == 100))) &&
             !(ip[0] == 203 && ip[1] == 0 && ip[2] == 113);
+    }
+
+    private async Task VerifyOwnedHttpsAsync(ConcurrentDictionary<NativeNatFlow, byte> ownedHttps,
+        CancellationToken cancellation)
+    {
+        Console.WriteLine("RUN WinDivert 自有 TCP 出口：Capture 活跃期间直连 ipify HTTPS");
+        long before = capture.GetStats().DivertPassedPackets;
+        NativeNatFlow? connection = null;
+        await ReadDirectHttpsAsync(cancellation, flow => connection = flow);
+        long passed = capture.GetStats().DivertPassedPackets - before;
+        // DNS 或其他连接的放行计数不能替代本次 HTTPS 套接字的真实登记匹配。
+        if (connection is not { } flow || !ownedHttps.ContainsKey(flow) || passed <= 0)
+            throw new IOException($"ipify HTTPS 已响应，但未证明本次 TCP 套接字走自有出口（WinDivert 放行增量 {passed}）。");
+        Console.WriteLine($"PASS WinDivert 自有 TCP 出口：HTTPS 返回公网 IP，匹配本次套接字（放行增量 {passed}）");
+    }
+
+    private static async Task ReadDirectHttpsAsync(CancellationToken cancellation, Action<NativeNatFlow> observe = null)
+    {
+        using var scenario = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
+        scenario.CancelAfter(TimeSpan.FromSeconds(12));
+        CancellationToken token = scenario.Token;
+        using var handler = ExitIpDetection.CreateHandler(0);
+        if (observe != null)
+        {
+            var connectDirect = handler.ConnectCallback;
+            handler.ConnectCallback = async (context, ct) =>
+            {
+                // 原样使用生产直连拨号，只记录完成连接的套接字两端。
+                var stream = (NetworkStream)await connectDirect(context, ct);
+                var source = (IPEndPoint)stream.Socket.LocalEndPoint;
+                var destination = (IPEndPoint)stream.Socket.RemoteEndPoint;
+                observe(new NativeNatFlow(ProtocolType.Tcp, source.Address, checked((ushort)source.Port),
+                    destination.Address, checked((ushort)destination.Port)));
+                return stream;
+            };
+        }
+        using var client = new HttpClient(handler, disposeHandler: false);
+        using var response = await client.GetAsync("https://api.ipify.org/", HttpCompletionOption.ResponseHeadersRead, token);
+        response.EnsureSuccessStatusCode();
+        using var body = await response.Content.ReadAsStreamAsync(token);
+        byte[] buffer = new byte[65];
+        int length = await body.ReadAtLeastAsync(buffer, buffer.Length, false, token);
+        string value = Encoding.UTF8.GetString(buffer, 0, length).Trim();
+        if (length == buffer.Length || !IPAddress.TryParse(value, out var address) ||
+            (address.AddressFamily == AddressFamily.InterNetwork
+                ? address.ToString() != value || !IsPublicIpv4(address)
+                : address.ScopeId != 0 || (address.GetAddressBytes()[0] & 0xe0) != 0x20))
+            throw new IOException("ipify HTTPS 未返回有效公网 IP。");
+
     }
 
     private async Task VerifyCurlAsync(ProxyEngine engine, string rule, CancellationToken cancellation)
@@ -809,10 +922,10 @@ internal sealed class NativeTestEntry
     }
 
     private async Task ExerciseAsync(string label, IPAddress target, IPAddress source, int mtu, CancellationToken token,
-        bool physicalSource = false)
+        int? physicalIndex = null)
     {
         Console.WriteLine($"RUN  {label} TCP NAT / UDP 捕获回注");
-        if (physicalSource)
+        if (physicalIndex != null)
         {
             // 带源地址的路由查询不代表已绑定 socket 的实际发包路径，以 Capture 观测验收。
             Diagnose("物理源地址路由查询", () =>
@@ -827,8 +940,8 @@ internal sealed class NativeTestEntry
         if (mtu < (target.AddressFamily == AddressFamily.InterNetwork ? 576 : 1280) || mtu > ushort.MaxValue)
             throw new IOException("TUN MTU 不在有效范围。");
         await ProbeTcpAsync(target, source, checked(mtu * 64 + 31), token);
-        await ProbeUdpAsync(target, source, 19, token);
-        await ProbeUdpAsync(target, source, maxUdp, token);
+        await ProbeUdpAsync(target, source, 19, token, physicalIndex);
+        await ProbeUdpAsync(target, source, maxUdp, token, physicalIndex);
         var after = capture.GetStats();
         if (after.NatOutboundPackets <= before.NatOutboundPackets || after.NatReplyPackets <= before.NatReplyPackets ||
             after.RawAcceptedPackets <= before.RawAcceptedPackets || after.RawInjectedPackets <= before.RawInjectedPackets)
@@ -960,7 +1073,8 @@ internal sealed class NativeTestEntry
         throw new IOException("测试出口收到的 HTTP 请求头超长。");
     }
 
-    private async Task ProbeUdpAsync(IPAddress target, IPAddress source, int length, CancellationToken cancellation)
+    private async Task ProbeUdpAsync(IPAddress target, IPAddress source, int length, CancellationToken cancellation,
+        int? physicalIndex)
     {
         using var scenario = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
         scenario.CancelAfter(TimeSpan.FromSeconds(8));
@@ -973,12 +1087,18 @@ internal sealed class NativeTestEntry
             using var client = new UdpClient(target.AddressFamily);
             client.Client.Bind(new IPEndPoint(source, 0));
             if (target.AddressFamily == AddressFamily.InterNetwork) client.DontFragment = true;
-            client.Connect(target, UdpPort);
+            var destination = new IPEndPoint(target, UdpPort);
+            client.Connect(destination);
+            var bound = (IPEndPoint)client.Client.LocalEndPoint;
+            if (!bound.Address.Equals(source) || bound.Port == 0)
+                throw new IOException("UDP 客户端实际绑定地址或端口与用例不符。");
             await client.SendAsync(payload.AsMemory(), token);
             UdpReceiveResult reply = await client.ReceiveAsync(token);
             if (!reply.Buffer.AsSpan().SequenceEqual(payload) ||
-                !reply.RemoteEndPoint.Equals(new IPEndPoint(target, UdpPort)))
+                !reply.RemoteEndPoint.Equals(destination))
                 throw new IOException("UDP 回显内容或回注端点不符。");
+            if (!capture.TestObservedUdp(bound, destination, physicalIndex))
+                throw new IOException($"Capture 未观察到该 UDP 五元组的预期接口和入口：{bound} 到 {destination}。");
         }
 
         async Task ServeEcho()

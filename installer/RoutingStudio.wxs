@@ -29,8 +29,12 @@
       </Files>
       <Files Include="$(Bundle)\bridge\*" Directory="BridgeFolder" />
       <Files Include="$(Bundle)\bridge\native\wintun.dll" Directory="BridgeNativeFolder" />
+      <Files Include="$(Bundle)\bridge\native\WinDivert.dll" Directory="BridgeNativeFolder" />
+      <Files Include="$(Bundle)\bridge\native\WinDivert64.sys" Directory="BridgeNativeFolder" />
       <Files Include="$(Bundle)\licenses\.NET-*.TXT" Directory="LicensesFolder" />
       <Files Include="$(Bundle)\licenses\Wintun-Prebuilt-LICENSE.txt" Directory="LicensesFolder" />
+      <Files Include="$(Bundle)\licenses\WinDivert-2.2.2-LICENSE.txt" Directory="LicensesFolder" />
+      <Files Include="$(Bundle)\licenses\WinDivert-2.2.2-SOURCE.md" Directory="LicensesFolder" />
       <ComponentRef Id="RoutingStudioShortcut" />
     </Feature>
   </Package>
