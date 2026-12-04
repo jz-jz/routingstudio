@@ -1,6 +1,7 @@
 * text=auto
 *.ps1 text eol=crlf
 *.ico binary
+licenses/WinDivert-2.2.2-LICENSE.txt -text whitespace=-blank-at-eof
 android/engines/mihomo/*.go text eol=lf
 android/engines/mihomo/go.mod text eol=lf
 android/engines/mihomo/go.sum text eol=lf

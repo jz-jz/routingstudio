@@ -43,7 +43,8 @@ jobs:
           $stage = Join-Path (Get-Location) ('build/.tmp/capture-driver-' + [Guid]::NewGuid().ToString('N'))
           try {
             $driver = .\tool\Stage-Wintun.ps1 -OutputDirectory $stage
-            .\tool\Test-WindowsCapture.ps1 -AllowNetworkChanges -WintunDllPath $driver.Files['bridge/native/wintun.dll']
+            $divert = .\tool\Stage-WinDivert.ps1 -OutputDirectory (Join-Path $stage 'windivert')
+            .\tool\Test-WindowsCapture.ps1 -AllowNetworkChanges -WintunDllPath $driver.Files['bridge/native/wintun.dll'] -WinDivertDllPath $divert.Files['bridge/native/WinDivert.dll']
           } finally {
             .\tool\Recycle-BuildStage.ps1 -Path $stage
           }

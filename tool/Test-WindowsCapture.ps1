@@ -3,7 +3,8 @@
 [CmdletBinding()]
 param(
     [switch] $AllowNetworkChanges,
-    [string] $WintunDllPath
+    [string] $WintunDllPath,
+    [string] $WinDivertDllPath
 )
 
 Set-StrictMode -Version Latest
@@ -59,6 +60,16 @@ if ($signature.Status -ne 'Valid' -or $signature.SignatureType -ne 'Authenticode
     $signature.SignerCertificate.GetNameInfo('SimpleName', $false) -cne $driverLock.dll.signer) {
     throw 'Wintun DLL 签名与项目锁不符。'
 }
+
+if ([string]::IsNullOrWhiteSpace($WinDivertDllPath)) {
+    throw '需要传入经 Stage-WinDivert.ps1 验证的 -WinDivertDllPath。'
+}
+$divert = Get-Item -LiteralPath $WinDivertDllPath -Force
+if ($divert.PSIsContainer -or $divert.Name -ine 'WinDivert.dll') {
+    throw '-WinDivertDllPath 必须是 WinDivert DLL 文件。'
+}
+$divertLock = Get-Content -LiteralPath (Join-Path $root 'licenses/WinDivert-2.2.2.lock.json') -Raw -Encoding utf8 |
+    ConvertFrom-Json
 
 $entrySource = @'
 using System.Buffers.Binary;
@@ -245,9 +256,13 @@ internal sealed class NativeTestEntry
             await RunCaptureChildAsync(childDll);
             return 0;
         }
-        if (args is not [string dll, "--allow-network-changes"])
-            throw new ArgumentException("缺少 Capture DLL 或显式授权参数。");
+        if (args is not [string dll, "--windivert-probe", string divertDll, string divertDllSha256,
+            string divertDriverSha256, "--allow-network-changes"])
+            throw new ArgumentException("缺少 Capture DLL、WinDivert 锁定参数或显式授权参数。");
 
+        Console.WriteLine("RUN WinDivert 官方驱动可用性：保持默认防护，Open(false) 后关闭");
+        NativeDivertDevice.Probe(divertDll, divertDllSha256, divertDriverSha256);
+        Console.WriteLine("PASS WinDivert 驱动可加载且探针句柄已关闭；此项不验收流量转发");
         await VerifyProxyLeaseAsync();
         var failures = new List<Exception>();
         try { await new NativeTestEntry().RunAsync(dll); }
@@ -1171,4 +1186,6 @@ internal sealed class NativeTestEntry
 }
 '@
 
-& (Join-Path $PSScriptRoot 'Invoke-NativeTestProject.ps1') -Suite WindowsCapture -EntrySource $entrySource -EntryArguments @($driver.FullName, '--allow-network-changes')
+$entryArguments = @($driver.FullName, '--windivert-probe', $divert.FullName, $divertLock.dll.sha256,
+    $divertLock.driver.sha256, '--allow-network-changes')
+& (Join-Path $PSScriptRoot 'Invoke-NativeTestProject.ps1') -Suite WindowsCapture -EntrySource $entrySource -EntryArguments $entryArguments
