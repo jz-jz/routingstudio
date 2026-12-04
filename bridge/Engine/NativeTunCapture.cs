@@ -41,6 +41,8 @@ internal sealed partial class NativeTunCapture : IAsyncDisposable
     private const int DnsPort = 53;
     private const int SendRingFull = 111;
     private static readonly TimeSpan UdpIdle = TimeSpan.FromSeconds(75);
+    // Relay 返回时 Windows 仍可能重传尚未确认的数据和 FIN；收尾从这里起最多保留两分钟。
+    private static readonly TimeSpan TcpCloseGrace = TimeSpan.FromMinutes(2);
     private static readonly IPAddress Probe4 = IPAddress.Parse("198.19.247.4");
     private static readonly IPAddress Probe6 = IPAddress.Parse("fd7a:52a7:8b32:7300::4");
 
@@ -82,7 +84,17 @@ internal sealed partial class NativeTunCapture : IAsyncDisposable
         internal long Last = Stopwatch.GetTimestamp();
         internal volatile bool Active;
         internal volatile bool PacketWorkerRunning;
+        internal volatile NativeNatEntry ClosingTcp;
         internal UdpFlow Udp;
+
+        internal void CloseTcp(NativeNatTable table, NativeNatEntry entry)
+        {
+            table.Release(entry);
+            ClosingTcp = entry;
+            Active = false;
+        }
+
+        internal bool TcpTailExpired(NativeNatTable table) => ClosingTcp is { } entry && !table.IsRetained(entry);
     }
 
     private sealed class UdpFlow
@@ -138,7 +150,8 @@ internal sealed partial class NativeTunCapture : IAsyncDisposable
             capture.ConfigureOwnedInterface();
             var v4 = capture.OpenFamily(device.Address4, device.FakePeer4, startupCancellation, guardian);
             var v6 = capture.OpenFamily(device.Address6, device.FakePeer6, startupCancellation, guardian);
-            capture.nat = new NativeNatTable(v4, v6, 1024, 65535, UdpIdle, TimeSpan.FromSeconds(8));
+            capture.nat = new NativeNatTable(v4, v6, 1024, 65535, UdpIdle, TimeSpan.FromSeconds(8),
+                tcpCloseGrace: TcpCloseGrace);
             startupCancellation.ThrowIfCancellationRequested();
             capture.Log("info", "虚拟 DNS 默认使用物理出口；其他 53 端口流量先判断 UniVPN 接管，未接管的 DNS 不走常规代理出口。");
             capture.Completion = Task.Run(capture.RunAsync);
@@ -403,7 +416,6 @@ internal sealed partial class NativeTunCapture : IAsyncDisposable
             probes.TryGetValue(key, out var probe);
             if (probe != null) probe.Captured = true;
             bool localProbe = probe?.Local == true;
-            if (!localProbe && IsProbeAddress(info.DestinationAddress)) { Drop(); continue; }
             // TCP 即使发往虚拟 DNS，也要先让回调识别已绑到 UniVPN 会话的内部 socket。
             bool virtualDnsUdp = key.Protocol == ProtocolType.Udp && IsDns(key) &&
                 key.DestinationAddress.Equals(VirtualDns4);
@@ -411,7 +423,15 @@ internal sealed partial class NativeTunCapture : IAsyncDisposable
             bool syn = info.Protocol == ProtocolType.Tcp &&
                 (info.TcpFlags & (NativeTcpFlags.Syn | NativeTcpFlags.Ack | NativeTcpFlags.Rst | NativeTcpFlags.Fin))
                     == NativeTcpFlags.Syn;
-            if (!flows.TryGetValue(key, out var state))
+            flows.TryGetValue(key, out var state);
+            if (syn && state?.TcpTailExpired(nat) == true)
+            {
+                flows.TryRemove(new KeyValuePair<NativeNatFlow, FlowState>(key, state));
+                state = null;
+            }
+            if (!localProbe && IsProbeAddress(info.DestinationAddress) && state?.BypassRaw != true)
+            { Drop(); continue; }
+            if (state == null)
             {
                 if (info.Protocol == ProtocolType.Tcp && !syn || flows.Count >= MaxFlows) { Drop(); continue; }
                 state = new FlowState(info.TcpSequenceNumber, localProbe || virtualDnsUdp);
@@ -528,7 +548,7 @@ internal sealed partial class NativeTunCapture : IAsyncDisposable
             }
             if (!state.BypassRaw && key.Protocol == ProtocolType.Tcp && IsOwnAddress(key.DestinationAddress))
             { Drop(); continue; }
-            var outbound = nat.TranslateOutbound(item.Packet, state.Request.Process);
+            var outbound = nat.TranslateOutbound(item.Packet, state.Request.Process, state.ClosingTcp);
             if (outbound.Status != NativeNatStatus.Success) { Drop(outbound); continue; }
             if (await WriteAsync(item.Packet, token).ConfigureAwait(false))
             {
@@ -590,8 +610,8 @@ internal sealed partial class NativeTunCapture : IAsyncDisposable
             { FlowFailure(IsDns(key) ? "TCP DNS" : "透明 TCP", key, error); }
             finally
             {
-                nat.Release(entry);
-                flows.TryRemove(new KeyValuePair<NativeNatFlow, FlowState>(key, state));
+                // Relay 只结束用户态 I/O。保留原流向，后续 ACK 可进入 NAT 并送给 Windows TCP。
+                state.CloseTcp(nat, entry);
             }
         }
     }
@@ -685,6 +705,12 @@ internal sealed partial class NativeTunCapture : IAsyncDisposable
             var now = Stopwatch.GetTimestamp();
             foreach (var pair in flows)
             {
+                if (pair.Value.ClosingTcp != null)
+                {
+                    if (!pair.Value.PacketWorkerRunning && pair.Value.TcpTailExpired(nat))
+                        flows.TryRemove(pair);
+                    continue;
+                }
                 var timeout = pair.Key.Protocol == ProtocolType.Udp ? UdpIdle : TimeSpan.FromMinutes(15);
                 if (!pair.Value.Active && !pair.Value.PacketWorkerRunning &&
                     Stopwatch.GetElapsedTime(Interlocked.Read(ref pair.Value.Last), now) >= timeout)

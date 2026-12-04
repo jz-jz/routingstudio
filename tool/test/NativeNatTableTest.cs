@@ -49,6 +49,7 @@ internal static class NativeNatTableTest
         DirectionAndPacketRejections();
         FlowIsolation();
         AgingAndRelease();
+        TcpTailUsesIndependentDeadline();
         ParallelAllocation();
         return checks;
     }
@@ -233,6 +234,42 @@ internal static class NativeNatTableTest
         clock.Advance(Idle);
         Equal(false, table.TryGetByPeer(peer, ProtocolType.Tcp, out _), "查询时也会淘汰过期映射");
         Equal(0, table.Prune(), "按需回收也移去正向索引");
+    }
+
+    private static void TcpTailUsesIndependentDeadline()
+    {
+        var clock = new ManualClock();
+        var tcpGrace = TimeSpan.FromMinutes(2);
+        var table = new NativeNatTable(Binding4, Binding6, FirstPort, FirstPort, Idle, Grace, clock,
+            tcpCloseGrace: tcpGrace);
+        Vector tcp = Vectors[0], udp = Vectors[1];
+        NativeNatEntry oldTcp = table.TranslateOutbound(Bytes(tcp.Original)).Entry;
+        NativeNatEntry oldUdp = table.TranslateOutbound(Bytes(udp.Original)).Entry;
+        Equal(true, table.MarkActive(oldTcp), "监听器认领 TCP");
+        Equal(true, table.MarkActive(oldUdp), "监听器认领 UDP");
+        Equal(true, table.Release(oldTcp), "Relay 结束时 TCP 进入收尾");
+        Equal(true, table.Release(oldUdp), "UDP 按原期限回收");
+        clock.Advance(TimeSpan.FromSeconds(12));
+
+        Equal(false, table.IsRetained(oldUdp), "延长 TCP 收尾不影响 UDP");
+        Equal(true, table.IsRetained(oldTcp), "跨过 UDP 期限及原用例时间仍保留 TCP");
+        byte[] ack = Bytes(tcp.Original);
+        ack[33] = 0x10;
+        RepairWireChecksum(ack);
+        Equal(oldTcp, table.TranslateOutbound((byte[])ack.Clone(), expected: oldTcp).Entry, "Relay 结束后原 ACK 仍发给旧映射");
+        byte[] fin = Bytes(tcp.Listener);
+        fin[33] = 0x11;
+        RepairWireChecksum(fin);
+        Equal(oldTcp, table.TranslateInbound(fin).Entry, "Relay 结束后旧 FIN 重传仍回注");
+        NoChange(ChangeWord(tcp.Original, 20, 34999), p => table.TranslateOutbound(p),
+            NativeNatStatus.PortPoolExhausted, "尚未确认的尾包期间不复用端口");
+        clock.Advance(tcpGrace - TimeSpan.FromSeconds(12));
+        Equal(false, table.IsRetained(oldTcp), "ACK 或 FIN 重传不延长硬截止期限");
+
+        var replacement = table.TranslateOutbound(Bytes(tcp.Original)).Entry;
+        Equal(oldTcp.NatPort, replacement.NatPort, "截止后可以复用原端口");
+        NoChange(ack, p => table.TranslateOutbound(p, expected: oldTcp), NativeNatStatus.NoMapping,
+            "旧队列中的 ACK 不能命中复用的新映射");
     }
 
     private static void ParallelAllocation()

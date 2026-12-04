@@ -63,12 +63,13 @@ internal sealed class NativeNatTable
     private readonly ushort lastPort;
     private readonly TimeSpan inactiveTimeout;
     private readonly TimeSpan closeGrace;
+    private readonly TimeSpan tcpCloseGrace;
     private readonly TimeProvider clock;
 
     // 绑定地址由 TUN 所属方从保留网段选定；传 null 可禁用一个地址族。
     // NAT 端口池按地址族和传输协议独立，端口范围两端均包含。
     internal NativeNatTable(NativeNatBinding ipv4, NativeNatBinding ipv6, ushort firstPort, ushort lastPort,
-        TimeSpan inactiveTimeout, TimeSpan closeGrace, TimeProvider clock = null)
+        TimeSpan inactiveTimeout, TimeSpan closeGrace, TimeProvider clock = null, TimeSpan? tcpCloseGrace = null)
     {
         if (ipv4 == null && ipv6 == null)
             throw new ArgumentException("至少需要配置一个地址族。");
@@ -78,6 +79,8 @@ internal sealed class NativeNatTable
             throw new ArgumentOutOfRangeException(nameof(inactiveTimeout));
         if (closeGrace <= TimeSpan.Zero)
             throw new ArgumentOutOfRangeException(nameof(closeGrace));
+        if (tcpCloseGrace is TimeSpan tcpGrace && tcpGrace <= TimeSpan.Zero)
+            throw new ArgumentOutOfRangeException(nameof(tcpCloseGrace));
 
         this.ipv4 = ipv4 == null ? null : new Family(ipv4, AddressFamily.InterNetwork, firstPort);
         this.ipv6 = ipv6 == null ? null : new Family(ipv6, AddressFamily.InterNetworkV6, firstPort);
@@ -85,12 +88,13 @@ internal sealed class NativeNatTable
         this.lastPort = lastPort;
         this.inactiveTimeout = inactiveTimeout;
         this.closeGrace = closeGrace;
+        this.tcpCloseGrace = tcpCloseGrace ?? closeGrace;
         this.clock = clock ?? TimeProvider.System;
     }
 
     // 仅接收原应用方向的报文。若调用方处理虚拟 DNS，先在表外分流。
     // 首包的 Process 随映射保留；后续包可以省略它。
-    internal NativeNatResult TranslateOutbound(Span<byte> packet, string process = null)
+    internal NativeNatResult TranslateOutbound(Span<byte> packet, string process = null, NativeNatEntry expected = null)
     {
         NativeIpPacketStatus parsed = NativeIpPacket.Read(packet, out NativeIpPacketInfo info);
         if (parsed != NativeIpPacketStatus.Success)
@@ -115,6 +119,9 @@ internal sealed class NativeNatTable
             long now = clock.GetTimestamp();
             flows.TryGetValue(flow, out Mapping current);
             current = DropIfExpired(lane, current, now);
+            // 收尾队列里可能还有旧 ACK，不能让它们命中已复用的五元组。
+            if (expected != null && !ReferenceEquals(current?.Entry, expected))
+                return new NativeNatResult(NativeNatStatus.NoMapping);
             if (current != null)
             {
                 if (initialSyn && current.State == State.Closing)
@@ -219,6 +226,12 @@ internal sealed class NativeNatTable
         }
     }
 
+    // 收尾中的映射仍为原流保留端口，但不能被新的监听器认领。
+    internal bool IsRetained(NativeNatEntry entry)
+    {
+        lock (gate) return FindEntry(entry, clock.GetTimestamp()) != null;
+    }
+
     internal int Prune()
     {
         lock (gate)
@@ -266,7 +279,8 @@ internal sealed class NativeNatTable
     private Mapping DropIfExpired(Lane lane, Mapping mapping, long now)
     {
         if (mapping == null || mapping.State == State.Active ||
-            clock.GetElapsedTime(mapping.Timestamp, now) < (mapping.State == State.Closing ? closeGrace : inactiveTimeout))
+            clock.GetElapsedTime(mapping.Timestamp, now) < (mapping.State == State.Closing
+                ? (mapping.Flow.Protocol == ProtocolType.Tcp ? tcpCloseGrace : closeGrace) : inactiveTimeout))
             return mapping;
         flows.Remove(mapping.Flow);
         lane.Mappings.Remove(mapping.Entry.NatPort);
