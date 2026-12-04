@@ -12,7 +12,9 @@ if (-not [OperatingSystem]::IsWindows() -or $env:GITHUB_ACTIONS -cne 'true' -or
     throw 'The installer smoke test runs only on a disposable GitHub-hosted Windows runner.'
 }
 
-function Test-InstalledBridge([string] $Executable, [string] $State, [string] $Roaming) {
+$initialWorkspace = '{"DefaultPort":0,"Applications":{}}'
+
+function Start-InstalledBridge([string] $Executable, [string] $State, [string] $Roaming) {
     $options = [Diagnostics.ProcessStartInfo]::new($Executable)
     $options.ArgumentList.Add($State)
     $options.WorkingDirectory = Split-Path -Parent $Executable
@@ -22,8 +24,13 @@ function Test-InstalledBridge([string] $Executable, [string] $State, [string] $R
     $options.RedirectStandardInput = $true
     $options.RedirectStandardOutput = $true
     $options.RedirectStandardError = $true
+    $options.StandardInputEncoding = [Text.UTF8Encoding]::new($false)
     $options.StandardOutputEncoding = [Text.Encoding]::UTF8
-    $bridge = [Diagnostics.Process]::Start($options)
+    [Diagnostics.Process]::Start($options)
+}
+
+function Test-InstalledBridge([string] $Executable, [string] $State, [string] $Roaming) {
+    $bridge = Start-InstalledBridge $Executable $State $Roaming
     try {
         $output = $bridge.StandardOutput.ReadLineAsync()
         $stderr = $bridge.StandardError.ReadToEndAsync()
@@ -45,6 +52,99 @@ function Test-InstalledBridge([string] $Executable, [string] $State, [string] $R
     }
 }
 
+function Invoke-InstalledBridge([Diagnostics.Process] $Bridge, [string] $Command, [string] $Value) {
+    $request = @{ id = 1; command = $Command }
+    if ($PSBoundParameters.ContainsKey('Value')) { $request.value = $Value }
+    $Bridge.StandardInput.WriteLine((ConvertTo-Json -InputObject $request -Compress))
+    $Bridge.StandardInput.Flush()
+    $line = $Bridge.StandardOutput.ReadLineAsync()
+    if (!$line.Wait(10000) -or !$line.Result) { throw "No installed Bridge reply to '$Command'." }
+    $reply = $line.Result | ConvertFrom-Json
+    if ($reply.id -ne 1) { throw "Installed Bridge returned an unexpected reply to '$Command'." }
+    if ($reply.error) { throw "Installed Bridge rejected '${Command}': $($reply.error)" }
+    if (!$reply.state) { throw "Installed Bridge returned no state for '$Command'." }
+    $reply.state
+}
+
+function Wait-InstalledBridgeState([Diagnostics.Process] $Bridge, [string] $Phase, [scriptblock] $Ready) {
+    $elapsed = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        $state = Invoke-InstalledBridge $Bridge state
+        if ($state.recoveryIssue) { throw "Installed Bridge recovery failed during ${Phase}: $($state.recoveryIssue)" }
+        if (& $Ready $state) { return }
+        if ($state.busy -ne $true) { break }
+        Start-Sleep -Milliseconds 200
+    } while ($elapsed.Elapsed.TotalSeconds -lt 45)
+    throw "Installed Bridge did not reach ${Phase}: status=$($state.status); busy=$($state.busy); running=$($state.running); capture=$($state.capture.mode)/$($state.capture.active); message=$($state.message)"
+}
+
+function Get-ServiceImageFullPath([string] $Path) {
+    $pathName = $Path.Trim().Trim('"') -replace '^(?:\\\?\?\\|\\\\\?\\)', ''
+    if ([IO.Path]::IsPathFullyQualified($pathName)) { [IO.Path]::GetFullPath($pathName) }
+}
+
+function Test-InstalledTun([string] $Executable, [string] $Directory, [string] $Roaming, [string] $Driver) {
+    $serviceKey = 'HKLM:\SYSTEM\CurrentControlSet\Services\WinDivert'
+    if (Test-Path -LiteralPath $serviceKey) {
+        throw 'WinDivert already exists before the installed TUN smoke test; refusing to use it.'
+    }
+    $profile = Join-Path $Directory 'direct.yaml'
+    $statePath = Join-Path $Directory 'tun-workspace.json'
+    [IO.File]::WriteAllText($profile, "rules:`n  - MATCH,DIRECT`n", [Text.UTF8Encoding]::new($false))
+    [IO.File]::WriteAllText($statePath, $initialWorkspace, [Text.UTF8Encoding]::new($false))
+    $bridge = Start-InstalledBridge $Executable $statePath $Roaming
+    $failure = $null
+    try {
+        $null = $bridge.StandardError.BaseStream.CopyToAsync([IO.Stream]::Null)
+        Wait-InstalledBridgeState $bridge 'initial recovery' { param($state) $state.busy -eq $false }
+        $null = Invoke-InstalledBridge $bridge profile $profile
+        $null = Invoke-InstalledBridge $bridge confirmClashImport
+        $null = Invoke-InstalledBridge $bridge setCaptureMode tun
+        $null = Invoke-InstalledBridge $bridge start
+        # 生产 Bridge 只有在内置 TUN 和物理 TCP/UDP 自检通过后才发布 capture.active。
+        Wait-InstalledBridgeState $bridge 'healthy TUN startup' {
+            param($state)
+            $state.busy -eq $false -and $state.running -eq $true -and
+                $state.capture.mode -ceq 'tun' -and $state.capture.active -eq $true
+        }
+        $image = Get-ItemPropertyValue -LiteralPath $serviceKey -Name ImagePath
+        if ((Get-ServiceImageFullPath $image) -ine $Driver) {
+            throw 'WinDivert SCM ImagePath does not match the MSI-installed SYS.'
+        }
+        Write-Host 'Installed Bridge TUN is active after physical TCP/UDP health; WinDivert ImagePath matches the installed SYS.'
+        $null = Invoke-InstalledBridge $bridge stop
+        Wait-InstalledBridgeState $bridge 'normal TUN stop' {
+            param($state)
+            $state.busy -eq $false -and $state.running -eq $false -and $state.capture.active -eq $false
+        }
+    } catch {
+        $failure = $_
+    } finally {
+        try {
+            try { $bridge.StandardInput.Close() }
+            finally {
+                if (!$bridge.WaitForExit(20000)) {
+                    # 只终止本次 Bridge，不终止仍可能负责恢复的 watchdog。
+                    $bridge.Kill()
+                    if (!$bridge.WaitForExit(10000)) { throw 'The installed TUN Bridge could not be stopped after EOF.' }
+                    throw 'The installed TUN Bridge did not exit normally after EOF.'
+                }
+            }
+            if ($bridge.ExitCode -ne 0) { throw "The installed TUN Bridge exited with $($bridge.ExitCode) after EOF." }
+        } catch {
+            if ($failure) {
+                throw [AggregateException]::new('Installed TUN test and Bridge shutdown both failed.',
+                    [Exception[]]@($failure.Exception, $_.Exception))
+            }
+            throw
+        } finally {
+            $bridge.Dispose()
+        }
+    }
+    if ($failure) { throw $failure }
+    Write-Host 'Installed Bridge completed normal TUN stop and exited successfully after EOF.'
+}
+
 $repo = Split-Path -Parent $PSScriptRoot
 $plan = & (Join-Path $PSScriptRoot 'Get-ReleasePlan.ps1') -Platform Windows
 if ($InstallerName -cne $plan.WindowsInstaller) { throw 'The installer must match the checked-out version.' }
@@ -64,19 +164,52 @@ foreach ($test in 'routingstudio_windows_tray_test', 'routingstudio_windows_fram
 }
 
 $sandbox = Join-Path $repo "build/.tmp/installer-smoke-$([Guid]::NewGuid().ToString('N'))"
+$installedDivertDriver = [IO.Path]::GetFullPath((Join-Path $target 'bridge/native/WinDivert64.sys'))
+
+function Test-DriverPendingDeletion([string] $Driver) {
+    $sessionManager = Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager'
+    foreach ($name in 'PendingFileRenameOperations', 'PendingFileRenameOperations2') {
+        $property = $sessionManager.PSObject.Properties[$name]
+        if (!$property) { continue }
+        [string[]] $operations = $property.Value
+        for ($i = 0; $i -lt $operations.Count; $i += 2) {
+            # 多字符串按源、目标成对排列；删除的目标为空，末尾空项也可能省略。
+            if (($i + 1 -ge $operations.Count -or !$operations[$i + 1]) -and
+                (Get-ServiceImageFullPath $operations[$i]) -ieq $Driver) { return $true }
+        }
+    }
+    return $false
+}
 
 function Invoke-Installer([string] $Operation, [string] $LogName) {
     $log = Join-Path $sandbox $LogName
     $process = Start-Process -FilePath (Join-Path $env:SystemRoot 'System32/msiexec.exe') `
         -ArgumentList "$Operation `"$msi`" /qn /norestart /L*v `"$log`"" -WindowStyle Hidden -Wait -PassThru
     try {
-        if ($process.ExitCode -ne 0) {
-            if (Test-Path -LiteralPath $log) { Get-Content -LiteralPath $log -Tail 45 | Write-Host }
-            throw "Windows Installer $Operation failed (exit $($process.ExitCode))."
+        $code = $process.ExitCode
+        Write-Host "Windows Installer $Operation raw exit code: $code."
+        $pendingDeletion = $false
+        if ($Operation -ceq '/x') {
+            $sysRemains = 'unknown'
+            try {
+                $sysRemains = Test-Path -LiteralPath $installedDivertDriver
+                $pendingDeletion = Test-DriverPendingDeletion $installedDivertDriver
+                Write-Host "MSI uninstall WinDivert64.sys: present=$sysRemains; pending reboot deletion=$pendingDeletion."
+            } catch {
+                Write-Host "MSI uninstall WinDivert64.sys: present=$sysRemains; pending reboot deletion=unknown."
+                if ($code -eq 0) { throw }
+            }
         }
+        if ($code -ne 0) {
+            try {
+                if (Test-Path -LiteralPath $log) { Get-Content -LiteralPath $log -Tail 45 | Write-Host }
+            } finally { throw "Windows Installer $Operation failed (exit $code)." }
+        }
+        if ($pendingDeletion) { throw 'Uninstall scheduled the installed WinDivert SYS for deletion at reboot.' }
     } finally { $process.Dispose() }
 }
 
+$failures = [Collections.Generic.List[System.Management.Automation.ErrorRecord]]::new()
 try {
     $null = [IO.Directory]::CreateDirectory($sandbox)
     Invoke-Installer '/i' 'install.log'
@@ -104,24 +237,38 @@ try {
         $roaming = [IO.Directory]::CreateDirectory((Join-Path $sandbox 'roaming')).FullName
         $workspace = [IO.Directory]::CreateDirectory((Join-Path $target 'bridge/workspace')).FullName
         $state = Join-Path $workspace 'workspace.json'
-        $stateText = '{"DefaultPort":0,"Applications":{}}'
-        [IO.File]::WriteAllText($state, $stateText, [Text.UTF8Encoding]::new($false))
+        [IO.File]::WriteAllText($state, $initialWorkspace, [Text.UTF8Encoding]::new($false))
         Test-InstalledBridge -Executable $bridgePath -State $state -Roaming $roaming
+        Test-InstalledTun -Executable $bridgePath -Directory $sandbox -Roaming $roaming -Driver $installedDivertDriver
+    } catch {
+        $failures.Add($_)
     } finally {
-        Invoke-Installer '/x' 'uninstall.log'
+        # 不预先停止 WinDivert；这里测正常停止 TUN 后用户直接卸载的结果。
+        try { Invoke-Installer '/x' 'uninstall.log' }
+        catch { $failures.Add($_) }
     }
 
-    foreach ($relative in $verified.RuntimePaths) {
-        if (Test-Path -LiteralPath (Join-Path $target $relative)) {
-            throw "A packaged runtime file remains after uninstall: $relative"
+    if (!$failures.Count) {
+        foreach ($relative in $verified.RuntimePaths) {
+            if (Test-Path -LiteralPath (Join-Path $target $relative)) {
+                throw "A packaged runtime file remains after uninstall: $relative"
+            }
+        }
+        if ((Test-Path -LiteralPath $shortcut) -or
+            $null -ne (Get-ItemPropertyValue -LiteralPath $registration -Name Installed -ErrorAction SilentlyContinue) -or
+            (Get-Content -LiteralPath $state -Raw -Encoding UTF8) -cne $initialWorkspace) {
+            throw 'Uninstall did not remove integration and preserve the workspace.'
         }
     }
-    if ((Test-Path -LiteralPath $shortcut) -or
-        $null -ne (Get-ItemPropertyValue -LiteralPath $registration -Name Installed -ErrorAction SilentlyContinue) -or
-        (Get-Content -LiteralPath $state -Raw -Encoding UTF8) -cne $stateText) {
-        throw 'Uninstall did not remove integration and preserve the workspace.'
-    }
-    Write-Output 'Verified Windows native tests, per-user installation, bridge startup and uninstall with workspace retention.'
+} catch {
+    $failures.Add($_)
 } finally {
-    & (Join-Path $PSScriptRoot 'Recycle-BuildStage.ps1') -Path $sandbox
+    try { & (Join-Path $PSScriptRoot 'Recycle-BuildStage.ps1') -Path $sandbox }
+    catch { $failures.Add($_) }
 }
+if ($failures.Count -eq 1) { throw $failures[0] }
+if ($failures.Count -gt 1) {
+    throw [AggregateException]::new('Installed Windows smoke test or cleanup failed.',
+        [Exception[]]@($failures | ForEach-Object Exception))
+}
+Write-Output 'Verified Windows native tests, per-user installation, installed Bridge TUN and uninstall with workspace retention.'
