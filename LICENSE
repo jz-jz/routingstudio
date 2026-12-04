@@ -19,3 +19,13 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+Third-party software
+--------------------
+
+The MIT License above applies to RoutingStudio's own code and documentation.
+The official WireGuard LLC Wintun 0.14.1 prebuilt DLL is covered by the upstream
+Prebuilt Binaries License, included in Windows packages as
+licenses/Wintun-Prebuilt-LICENSE.txt. Section 3(d) permits redistribution without
+prior written consent only alongside software that uses the DLL solely through
+the permitted API in wintun.h. RoutingStudio distributes the DLL unmodified.

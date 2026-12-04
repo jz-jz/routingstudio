@@ -39,14 +39,14 @@ ThemeData routingTheme({
     vertical: 10,
   );
   final buttonSize = Size(0, desktop ? 43 : 48);
-  return ThemeData(
+  final theme = ThemeData(
     useMaterial3: true,
     colorScheme: colors,
     scaffoldBackgroundColor: dark ? const Color(0xff111827) : routingCanvas,
-    fontFamily: desktop ? 'Segoe UI' : null,
+    fontFamily: desktop ? 'Segoe UI' : 'sans-serif',
     fontFamilyFallback: desktop
         ? const ['Microsoft YaHei UI', 'Noto Sans CJK SC']
-        : null,
+        : const ['Noto Sans CJK SC', 'Noto Sans SC'],
     appBarTheme: AppBarTheme(
       backgroundColor: colors.surface,
       foregroundColor: colors.onSurface,
@@ -99,6 +99,52 @@ ThemeData routingTheme({
         padding: buttonPadding,
         shape: rounded,
       ),
+    ),
+  );
+  if (desktop) return theme;
+  final text = theme.textTheme;
+  TextStyle mobileType(
+    TextStyle base,
+    double size,
+    double height,
+    FontWeight weight,
+  ) => base.copyWith(
+    fontSize: size,
+    height: height,
+    fontWeight: weight,
+    letterSpacing: 0,
+    wordSpacing: 0,
+    leadingDistribution: TextLeadingDistribution.even,
+  );
+  // 中文统一使用系统无衬线字体与明确行高，避免拉丁字距和混合字体挤压正文。
+  return theme.copyWith(
+    textTheme: text.copyWith(
+      headlineSmall: mobileType(text.headlineSmall!, 24, 1.3, FontWeight.w700),
+      titleLarge: mobileType(text.titleLarge!, 20, 1.35, FontWeight.w700),
+      titleMedium: mobileType(text.titleMedium!, 16, 1.4, FontWeight.w600),
+      titleSmall: mobileType(text.titleSmall!, 14, 1.4, FontWeight.w600),
+      bodyLarge: mobileType(text.bodyLarge!, 16, 1.5, FontWeight.w400),
+      bodyMedium: mobileType(text.bodyMedium!, 14, 1.5, FontWeight.w400),
+      bodySmall: mobileType(text.bodySmall!, 13, 1.45, FontWeight.w400),
+      labelLarge: mobileType(text.labelLarge!, 14, 1.35, FontWeight.w600),
+      labelMedium: mobileType(text.labelMedium!, 12, 1.35, FontWeight.w500),
+      labelSmall: mobileType(text.labelSmall!, 11, 1.35, FontWeight.w500),
+    ),
+    appBarTheme: theme.appBarTheme.copyWith(
+      titleTextStyle: mobileType(text.titleLarge!, 20, 1.35, FontWeight.w600),
+    ),
+    listTileTheme: ListTileThemeData(
+      contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+      horizontalTitleGap: 12,
+      minVerticalPadding: 10,
+      titleTextStyle: mobileType(text.titleMedium!, 16, 1.4, FontWeight.w600),
+      subtitleTextStyle: mobileType(
+        text.bodySmall!,
+        13,
+        1.45,
+        FontWeight.w400,
+      ).copyWith(color: colors.onSurfaceVariant),
+      iconColor: colors.onSurfaceVariant,
     ),
   );
 }

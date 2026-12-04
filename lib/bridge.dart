@@ -17,6 +17,7 @@ class StudioBridge {
   final _pending = <int, Completer<Json>>{};
   int _sequence = 0;
   bool _closed = false;
+  bool _inputClosed = false;
 
   static Future<StudioBridge> open() async {
     final directory = File(Platform.resolvedExecutable).parent.path;
@@ -26,7 +27,7 @@ class StudioBridge {
   }
 
   Future<Json> send(String command, [Json parameters = const {}]) async {
-    if (_closed) throw const BridgeFailure('工作区连接已关闭，请重新打开应用。');
+    if (_closed || _inputClosed) throw const BridgeFailure('工作区连接已关闭，请重新打开应用。');
     final id = ++_sequence;
     final result = Completer<Json>();
     _pending[id] = result;
@@ -62,9 +63,28 @@ class StudioBridge {
     _pending.clear();
   }
 
+  Future<void> closeGracefully() async {
+    if (!_inputClosed) {
+      _inputClosed = true;
+      await _process.stdin.close();
+    }
+    final int result;
+    try {
+      result = await _process.exitCode.timeout(const Duration(seconds: 30));
+    } on TimeoutException {
+      throw const BridgeFailure('后台仍在关闭连接并恢复网络设置，请稍后重试退出。');
+    }
+    if (result != 0) {
+      throw const BridgeFailure('工作区未能确认网络设置已恢复。请重新打开应用检查恢复状态。');
+    }
+  }
+
   void dispose() {
     _disconnect();
-    unawaited(_process.stdin.close().catchError((Object _) {}));
+    if (!_inputClosed) {
+      _inputClosed = true;
+      unawaited(_process.stdin.close().catchError((Object _) {}));
+    }
   }
 }
 

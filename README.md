@@ -1,6 +1,6 @@
 # RoutingStudio
 
-**一款不接管系统网络的 Windows 图形化代理工作台。** 只让明确配置了本地代理地址的应用进入分流；其他应用继续使用原有网络。
+**Windows 图形化分流工作台。** 当前开发分支默认使用「系统分流 · TUN」接入流量，也保留手工配置本地代理的高级模式。
 
 [下载 Windows 版](https://github.com/jz-jz/routingstudio/releases/latest) · [快速开始](#快速开始) · [参与开发](CONTRIBUTING.md) · [MIT 许可](LICENSE)
 
@@ -9,45 +9,51 @@
 ## 能做什么
 
 - **发现并导入 Clash 配置**：识别当前用户的 Clash Verge Rev 配置，也支持手动选 YAML；先看摘要再确认，不修改原文件，不自动启动代理。
-- **自动发现 UniVPN 站点**：导入后可查看、复制网关和账号；本地配置没有用户名时可补填，重新打开仍保留。可以选择启动时自动导入。当前只管理站点和账号信息，没有实现 UniVPN 协议、网关认证或隧道。
-- **按规则选出口**：已接入本地代理的连接，从上到下匹配进程名、应用入口、域名后缀或 IP／端口。选择应用不会自动将它接入代理。
-- **本地入口与连接诊断**：使用独立的 Mihomo 实例和 `127.0.0.1` 代理入口，在「连接」查看实际出口和失败原因。不切换系统代理或系统 VPN。
-- **实时连接与运行日志**：查看实际应用、目标、出口、规则及上下行字节，保留短连接记录；启动、监听、导入、热更新和失败日志在内存中保留最新 200 条，可搜索和复制。监控范围仅为本工作台代理。
+- **UniVPN 站点与账号**：可以选择启动时自动导入，或在工作区查看、复制网关和补填用户名。可对已保存网关发起认证，网关认证与系统流量接入分别显示。
+- **按规则选出口**：系统分流启用后，经过 TUN 的连接按进程名、域名后缀或 IP／端口等条件匹配规则，不用逐个配置应用代理。选择应用用于建立进程规则；它不会启动 TUN，也不限制只有选中的应用才会进入 TUN。
+- **本地入口与连接诊断**：Windows 使用 RoutingStudio 自研分流核心，在 `127.0.0.1` 提供代理入口，可在「连接」查看实际出口和失败原因。
+- **实时连接与运行日志**：查看实际命中的应用、目标、出口、规则及上下行字节，保留短连接记录；启动、监听、导入、热更新和失败日志在内存中保留最新 200 条，可搜索和复制。只统计本工作台实际处理的流量。
 - **一体化窗口**：顶部导航同时提供拖动区域和窗口按钮，移除原生标题栏，保留边缘缩放、最大化和系统菜单，不增加窗口管理插件。
 - **Windows 托盘**：通知区域图标可用时，最小化或关闭窗口会收起工作台，已运行的独立代理继续运行。图标提示当前代理状态；双击图标、选择「打开工作台」或再次启动同一路径的程序，可唤回原窗口。要结束程序，使用托盘菜单「退出 RoutingStudio」，并按应用提示确认。
 - **运行中热更新**：编辑、排序和导入规则、导入配置或调整入口端口后，点击「保存并应用」。先校验新配置再加载，核心进程保持运行，新连接使用新规则，已有连接继续传输；校验失败时保留原配置。
 - **出口 IP 对照**：在「代理地址」检测所选入口与本机当前网络的出口。检测会访问 `https://api.ipify.org/`，该网站会看到请求的公网 IP。命中 `DIRECT` 时 IP 可能相同，检测入口不能证明浏览器已接入。
 
-本轮 GitHub Release 只发布 **Windows x64**，安装包不包含 Mihomo、订阅或用户配置。Android 源码保留作开发和维护；本轮不发布 APK，也不声明 Android 已验收。
+Windows 发布目标为 **x64**，安装包不包含订阅或用户配置。下文的 TUN 和 UniVPN 行为描述当前开发分支：**独立 TUN CI 尚未完成验收，本分支不发布，也没有验证所有应用。** 已发布版本以对应发行说明为准。Android 源码仍为历史实现，开发说明见下文。
 
 ## 快速开始
 
 1. 从 [Releases](https://github.com/jz-jz/routingstudio/releases/latest) 下载 `RoutingStudio-<版本>-Windows-x64.msi` 和对应的 `.sha256` 文件。运行 `Get-FileHash .\RoutingStudio-<版本>-Windows-x64.msi -Algorithm SHA256`，确认散列一致后再安装。当前安装包没有 Authenticode 签名；散列校验不等同于签名。
 
-   本地验收使用完整免安装文件夹，双击 `RoutingStudio.exe` 即可；移动时一起保留 DLL、`data`、`bridge`。需要检查 MSI 时只解包核对，不在个人电脑上试装或卸载。
-2. 在「配置」点击「预览本机配置」，或手动选择可信的 Clash YAML；确认后直接进入「规则」。点击「选择应用」搜索正在运行的程序，也可选择 exe 文件，再指定出口。新增或修改规则后点击「保存并启动」，自动保存到工作区，无需先选规则文件。Windows 自动寻找已安装的 Clash Verge 核心文件；找不到时可手动选择可信的 [Mihomo](https://github.com/MetaCubeX/mihomo/releases) 核心。
-
-Windows 需要在目标应用中填写「代理地址」中的本地 HTTP/SOCKS5 地址。接入默认入口的连接会按真实进程名匹配应用规则，也兼容原有应用专用入口。「检查这条规则」会打开筛选后的连接记录，显示访问目标、核心实际命中规则及出口。界面区分等待流量、已观察到匹配、规则拒绝和出口失败；停止后保留的记录会标为上次会话，不作为新规则已生效的证据。
+   本地验收使用完整免安装文件夹，双击 `RoutingStudio.exe` 即可；移动时一起保留 DLL、`data`、`bridge` 和 `licenses`。需要检查 MSI 时只解包核对，不在个人电脑上试装或卸载。
+2. 在「配置」点击「预览本机配置」，或手动选择可信的 Clash YAML；确认后直接进入「规则」。点击「选择应用」搜索正在运行的程序，也可选择 exe 文件，再指定出口。新增或修改规则后点击「保存并启动」，自动保存到工作区，无需先选规则文件。
 
 ![Windows 应用选择：搜索程序或从 exe 文件选择](docs/images/windows-application-picker.png)
 
-   ![RoutingStudio 配置页：左侧可导入 Clash 配置，右侧可选择 Mihomo 核心](docs/images/windows-configuration.png)
+3. 在「配置 → 分流与接入」选择流量接入方式，再启动。Windows 10 2004 或更高版本的 x64 系统可选择默认的「系统分流 · TUN」，需要以管理员身份运行。启动时创建 Wintun 网卡和本次接入所需的路由，双向自检通过后接管系统代理；停止时清理本次建立的网卡、路由和入站规则，恢复本应用接管的系统代理设置。以界面的系统接入状态和新连接的实际命中为准。
 
-3. 点击「启动代理」。在「代理地址」复制「默认入口」，填进目标应用的 HTTP 或 SOCKS5 代理设置，然后在目标应用里重新打开网站，通过 RoutingStudio 的「连接」查看实际出口。导入的原规则自动匹配，不需要一条条启用；停用或绕过这个入口的应用不会被接管。
+   也可选择「仅本地入口 · 高级」：此模式不创建 TUN，也不接管系统代理。启动后，从「代理地址」复制 HTTP 或 SOCKS5 入口填入目标应用；未使用这些入口的流量不进入本模式。默认入口可按识别出的进程名匹配，应用专用入口可直接使用对应应用规则。
 
-   要覆盖某条原规则时，在运行中新增或编辑规则并选择出口，点击「保存并应用」即可热更新。自建规则按列表顺序优先匹配。默认入口支持已接入流量的真实进程名，应用专用入口可直接指定应用规则；两者都需要应用主动接入。已有连接保持原出口，要检查新规则，应从目标应用建立新连接。更换核心程序时才需要先停止代理。
+   在「连接」查看访问目标、实际命中规则和出口，区分等待流量、规则拒绝及出口失败。要覆盖原规则，在运行中编辑自建规则并点击「保存并应用」；新连接使用新规则，已有连接保持原出口。
 
    Windows 导入后，可在「配置」查看当前订阅来源和 YAML 节点提供器，在「规则 → 查看 Clash 原规则」按顺序查看只读规则。自建规则仍单独编辑并优先生效。只有从 Clash Verge Rev 当前远程配置导入时才记录订阅来源名称；手选 YAML 不会关联订阅链接。RoutingStudio 不复制订阅 URL 或令牌，不同步其他订阅，也不自动刷新订阅。
+
+   「配置 → 策略组选项」显示每个手动选择策略组当前选中的出口。`DIRECT` 显示为「直连·使用本机出口」，可以保留或手动切换。运行中切换后点击「保存并应用」，无需停止代理。
 
    ![RoutingStudio 代理地址页：默认和独立应用入口均显示回环地址和复制按钮](docs/images/windows-proxy-addresses.png)
 
 以上截图来自演示工作区，端口、应用入口和配置文件名仅供示例。缺少 Microsoft Visual C++ x64 运行库时，请先从 Microsoft 安装。
 
+### Windows 接入边界
+
+- TUN 透明接入处理受支持的 IPv4／IPv6 TCP 和 UDP；IPv6 还取决于配置、物理出口和上游。进入 TUN 的 ICMP（包括 `ping`）、IP 分片和带不支持的 IPv6 扩展头的包不会转发。
+- 目前支持的 Windows 出口是 `DIRECT`、`REJECT`、HTTP、SOCKS5 和 UniVPN。HTTP／SOCKS5 上游仅转发 TCP；HTTP／SOCKS5 出口命中的普通 UDP 会被拒绝。虚拟 DNS 走物理出口，其他 53 端口流量先判断是否由 UniVPN 接管，未接管的 DNS 也走物理出口。不能把兼容 Clash YAML 理解为支持所有 Clash 节点协议。
+- UniVPN 出口需要 TUN 已就绪、网关已认证且规则命中；其数据通道只承载 IPv4。匹配 UniVPN 的 IPv6 流量不会经该网关转发。
+
 ### 导入 UniVPN 网关
 
-进入「配置 → UniVPN 站点与账号」，点击「导入站点账号」后自动打开已保存站点，也可随时点击「查看已保存站点」。列表显示网关、端口和用户名，可复制或补填用户名。用户名优先取 `[GLOBAL]` 下的非空 `UserName`，否则取 `ProfileUser`；两者都没有时明确显示未填写。手动补填保存在本工作区，后续检测未提供用户名时继续保留。站点信息不代表已验证的登录身份，当前版本不建立 UniVPN 隧道，不保存密码或证书，也不修改原 UniVPN 文件。
+进入「配置 → UniVPN 站点与账号」，点击「导入站点账号」后自动打开已保存站点，也可随时点击「查看已保存站点」。列表显示网关、端口和用户名，可复制或补填用户名。用户名优先取 `[GLOBAL]` 下的非空 `UserName`，否则取 `ProfileUser`；两者都没有时明确显示未填写。手动补填保存在本工作区，后续检测未提供用户名时继续保留。补填后可选择「连接网关」，密码和验证码仅用于本次认证，不修改原 UniVPN 文件。认证成功表示网关隧道已建立，系统流量是否接入以独立状态为准。
 
-「连接」提供实时连接、连接记录和运行日志三个视图。实时数据从独立核心的本机认证接口获取，连接结束后从实时视图移除；短连接和拒绝结果仍保留在记录中。运行日志保留诊断摘要，不写入原始订阅 URL、认证内容或本机文件路径，也不自动落盘。没有本工作台流量时，不能将外部 UniVPN 或 Clash 的连接显示成这里的连接。
+「连接」提供实时连接、连接记录和运行日志三个视图。连接结束后从实时视图移除；短连接和拒绝结果仍保留在记录中。运行日志保留诊断摘要，不写入原始订阅 URL、认证内容或本机文件路径，也不自动落盘。没有本工作台流量时，不能将外部 UniVPN 或 Clash 的连接显示成这里的连接。
 
 ![UniVPN 站点详情：显示网关、端口和可编辑的用户名](docs/images/windows-univpn-accounts.png)
 
@@ -71,13 +77,22 @@ flutter test --no-pub
 .\tool\Build-WindowsBundle.ps1
 ```
 
-本地免安装验收使用 `tool/Export-WindowsPortable.ps1`。传入 Flutter Release 的 `-FlutterBundle`、本轮自包含桥接的 `-BridgePublish`、同一次 `dotnet restore` 生成的 `project.assets.json`（`-RestoreAssets`），以及 `build` 下尚不存在的 `-OutputDirectory`。脚本核对桥接中实际使用的 .NET 版本和还原结果，复制对应许可，生成完整运行文件夹及逐文件 `SHA256SUMS`。
+Windows 打包所需的 Wintun 由 `tool/Stage-Wintun.ps1` 准备。缓存缺失时，脚本从 [Wintun 许可锁](licenses/Wintun-0.14.1.lock.json) 固定的官方 HTTPS URL 自动下载，不跟随重定向。ZIP 的 SHA-256 验证通过后才写入 `build/native-driver`，供本轮多次暂存复用；每次展开前仍会校验。暂存也核验 DLL 和许可原文的散列，并要求 DLL 的 Authenticode 签名状态为 `Valid`、签名者为 WireGuard LLC。ZIP 只留在本轮构建缓存，随 `build` 回收，不进入便携目录或 MSI。
+
+本地免安装验收使用 `tool/Export-WindowsPortable.ps1`。传入 Flutter Release 的 `-FlutterBundle`、本轮自包含桥接的 `-BridgePublish`、同一次 `dotnet restore` 生成的 `project.assets.json`（`-RestoreAssets`），以及 `build` 下尚不存在的 `-OutputDirectory`。脚本核对桥接中实际使用的 .NET 版本和还原结果，将对应许可、Wintun DLL 和官方预编译许可纳入运行文件夹及逐文件 `SHA256SUMS`。
 
 CI 用 `.\tool\Build-WindowsBundle.ps1 -BuildNativeTests` 构建托盘、窗口与程序启动测试，并用 `.\Build-Release.ps1` 生成 `build/release/windows` 下的 MSI 和 SHA-256。MSI 只含运行文件和许可；校验覆盖实际安装路径、桥接依赖、包内本机路径与常见凭据格式。只在 GitHub 托管的临时 runner 安装、测试、卸载。个人电脑可运行 `tool/Verify-WindowsRelease.ps1` 只读核对 MSI 数据库和散列，或用解包工具检查实际文件，无需运行 Windows 安装器。
 
-发布构建临时用 `package:` URI 标记 Flutter 生成的注册文件，避免把构建机用户名写进 AOT；构建退出后恢复原配置。若 MSBuild 报路径过长，对唯一源码目录使用临时盘符映射。复现联调时，把桥接程序、可信 Mihomo 核心和空测试目录路径传给 `dart run tool/bridge_smoke.dart`。测试快照来自隔离回环联调；运行中的工作区、测试日志和本地订阅不得进入版本库。
+发布构建临时用 `package:` URI 标记 Flutter 生成的注册文件，避免把构建机用户名写进 AOT；构建退出后恢复原配置。若 MSBuild 报路径过长，对唯一源码目录使用临时盘符映射。测试快照来自隔离回环联调；运行中的工作区、测试日志和本地订阅不得进入版本库。
 
 ### Android 开发检查
+
+Android 界面使用 Flutter 官方中文本地化与系统无衬线字体，中文正文取消拉丁字距，统一字号、字重与行高；长网关和端口分别显示。界面不会额外打包整套中文字体。排版回归覆盖 320–480dp、最高两倍系统字号及键盘展开后的表单滚动。以下为当前 Flutter 组件按 Roboto／Noto 中文字体离屏渲染的演示工作区，不代表真机或 VPN 流量验收；旧版 APK 不包含本轮界面修改。
+
+<p>
+  <img src="docs/images/android-home.png" alt="安卓首页：中文字体、连接状态与配置入口" width="270" />
+  <img src="docs/images/android-account.png" alt="安卓账号页：网关、端口和用户名分行显示" width="270" />
+</p>
 
 本轮不发布 Android APK。历史 APK、对应源码锁定资料和私有许可审查稿仅作维护输入，不随本轮发布，也不能用作当前版本验收证据。开发版已连接 Flutter 文件选择、按应用授权范围及原生 VPN 前台服务。选择 Clash YAML 后离线检查语法、支持的设置、分流规则是否存在及 DNS 是否开启，并预览可选代理出口数量；取消或检查失败不覆盖原配置，只有确认才保存。不显示节点认证信息，也不启动 VPN 或下载远程资源。规则和节点的完整检查仍在启动时进行。Android 同一用户下只能有一个活动的系统 VPN；不要在使用 UniVPN 或其他 VPN 的设备上启动此原型。手机端不会读取 UniVPN 凭据，也未接入 UniVPN 协议。用本地 Kotlin 编译器、JDK 17 或以上版本，以及 Android SDK 的 `android.jar` 运行会话检查：
 
@@ -132,7 +147,7 @@ Gradle 输出未签名包，不配置发布私钥，也不使用调试密钥代�
 
 为该版本的 Go 源码生成索引时，将上述 APK 清单传给 `tool/Export-AndroidGoSourceIndex.ps1`，指定 `-CoreInventoryPath`、尚不存在的 `-OutputPath` 和 `-Go`。脚本按 Go 源码锁核对所有匹配模块，输出精确版本、校验和、Go 代理取源地址及 EasyTier 重建入口；缓存备齐时可加 `-Offline`。索引不打包上传源码压缩包，也不能替代发布者提供对应源码和构建脚本。
 
-`$rebuiltEasyTierGo` 指向重建文件目录。以 `core.autocrlf=false` 克隆 [EasyTier 上游仓库](https://github.com/EasyTier/EasyTier)，检出 `android/engines/mihomo/easytier-release.json` 的 `sourceCommit`，并从 [crates.io](https://crates.io/crates/hickory-proto/0.25.2) 取得 `hickory-proto-0.25.2.crate`。在 Windows PowerShell 7 中从干净源码生成发布输入：
+`$rebuiltEasyTierGo` 指向重建文件目录。以 `core.autocrlf=false` 克隆 [EasyTier 上游仓库](https://github.com/EasyTier/EasyTier)，检出 `android/engines/mihomo/easytier-release.json` 的 `sourceCommit`，并从 [crates.io](https://crates.io/api/v1/crates/hickory-proto/0.25.2/download) 取得 `hickory-proto-0.25.2.crate`。在 Windows PowerShell 7 中从干净源码生成发布输入：
 
 ```powershell
 .\tool\Rebuild-AndroidEasyTier.ps1 -EasyTierSource $cleanEasyTierCheckout -OutputDirectory $rebuiltEasyTierGo `
@@ -170,7 +185,7 @@ rules:
 
 **Android 导入 UniVPN 账号：**在「UniVPN 账号 → 选择 INI 文件」选择你导出的站点文件。应用预览网关、端口和配置中记录的用户名，字段优先级与 Windows 相同。没有用户名时可手动补填；点击「保存到本机」才写入应用私有存储。此功能不使用 UniVPN SDK，不会导入或保存密码、令牌、证书，也不会读取另一个应用的私有数据、修改原文件或现有 VPN。
 
-**UniVPN 直连尚未实现。**账号导入不等于通过网关认证，也不会增加分流出口。免厂商 SDK 的直连需要先核实目标网关支持的协议和认证方式，再在获准的测试网关上验证流量能进入同一个系统 VPN 会话；不绕过证书验证或多因素认证。
+**Android 尚未实现 UniVPN 直连。**账号导入不等于通过网关认证，也不会增加分流出口。
 
 ## 卸载与维护
 
@@ -179,6 +194,8 @@ rules:
 
 ## 许可
 
-RoutingStudio 自有代码和文档按 [MIT](LICENSE) 许可发布。第三方组件各自保留原许可和声明，例如 [YamlDotNet](licenses/YamlDotNet-LICENSE.txt)。
+RoutingStudio 自有代码和文档按 [MIT](LICENSE) 许可发布。Windows 包在 `data/flutter_assets/NOTICES.Z` 中保留 Flutter 及其依赖的许可声明，并附带 .NET 运行时的 `licenses/.NET-LICENSE.TXT` 和 `licenses/.NET-THIRD-PARTY-NOTICES.TXT`。
 
-Windows 安装包不内置 Mihomo，用户另行安装的核心保留其原许可。包含 Mihomo 的 Android APK 不按纯 MIT 分发；正式包的对应源码入口和第三方声明随该版提供。发布要求见[贡献指南](CONTRIBUTING.md#发版)。
+Windows 包的 `bridge/native/wintun.dll` 是 WireGuard LLC 官方 Wintun 0.14.1 预编译 DLL，适用随包的 `licenses/Wintun-Prebuilt-LICENSE.txt`。根据第 3(d) 条，未经事先书面同意，仅可将未修改的 DLL 随只通过 `wintun.h` 许可 API 使用它的软件一并分发。Windows 版的协议认证与分流由 RoutingStudio 实现，Wintun 仅提供虚拟网卡。
+
+包含 Mihomo 的历史 Android APK 不按纯 MIT 分发；正式包的对应源码入口和第三方声明随该版提供。发布要求见[贡献指南](CONTRIBUTING.md#发版)。

@@ -1,7 +1,50 @@
 part of 'studio.dart';
 
 const _exitCheckDisclosure =
-    '点击检测会通过所选入口和本机当前网络分别访问 api.ipify.org，该网站会看到请求的公网 IP。';
+    '检测依次尝试 api.ipify.org、Cloudflare trace、Amazon checkip 的 HTTPS 服务；'
+    '实际使用的服务会看到对应请求的公网 IP，结果会注明来源。';
+
+class _LocalNetworkPanel extends StatelessWidget {
+  const _LocalNetworkPanel({required this.data, required this.onCheck});
+  final Json? data;
+  final VoidCallback? onCheck;
+
+  @override
+  Widget build(BuildContext context) {
+    final addresses = (data?['localAddresses'] as List? ?? const [])
+        .cast<Json>();
+    return _Panel(
+      padding: const EdgeInsets.all(16),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          const Text('本机网络', style: TextStyle(fontWeight: FontWeight.w700)),
+          const SizedBox(height: 8),
+          if (addresses.isEmpty)
+            Text(data?['issue'] as String? ?? '尚未取得活动网络接口地址，可点击重新检测。')
+          else
+            for (final address in addresses)
+              SelectableText('${address['name']}：${address['address']}'),
+          const SizedBox(height: 6),
+          const Text(
+            '以上是本机网络接口地址。公网出口通过下方检测单独查询，不要求先启动代理。',
+            style: TextStyle(color: gray, fontSize: 12),
+          ),
+          const SizedBox(height: 8),
+          Align(
+            alignment: Alignment.centerLeft,
+            child: OutlinedButton.icon(
+              key: const ValueKey('check-local-network'),
+              onPressed: onCheck,
+              icon: const Icon(Icons.network_check_rounded, size: 18),
+              label: const Text('检测本机网络与公网 IP'),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
 
 String _matchedRuleLabel(String? rule, {String missing = '旧记录未提供匹配信息'}) {
   if (rule == null || rule.isEmpty) return missing;
@@ -28,6 +71,9 @@ class _RoutingFeedback extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final running = data['running'] == true;
+    final capture = data['capture'] as Json?;
+    final systemMode = capture?['mode'] != 'manual';
+    final systemActive = capture?['active'] == true;
     final records = (data['records'] as List? ?? const []).cast<Json>();
     final verified = records
         .where(
@@ -39,7 +85,10 @@ class _RoutingFeedback extends StatelessWidget {
         .where((record) => record['problem'] == '规则拒绝连接')
         .length;
     final blocked = data['rulesRestoreIssue'] != null;
-    final title = blocked
+    final recoveryIssue = data['recoveryIssue'] as String?;
+    final title = recoveryIssue != null
+        ? '网络恢复待确认'
+        : blocked
         ? '先恢复已保存的规则'
         : !running
         ? data['profile'] == null
@@ -54,14 +103,22 @@ class _RoutingFeedback extends StatelessWidget {
               ? '已命中拒绝规则'
               : '已命中规则，出口连接失败'
         : '已观察到规则命中';
-    final description = blocked
-        ? '规则文件未能恢复，代理暂时不能启动。点击「重新打开规则」选择正确的规则文件。'
-        : !running
-        ? '选择应用或添加网站 → 启动代理 → 在应用中填入代理地址 → 访问后查看命中记录。'
-        : verified.isEmpty
-        ? '先把本地代理地址填入目标应用，再访问网站。默认浏览器不会自动接入。'
-        : '本次会话 ${verified.length} 条匹配 · ${forwarded.length} 条已转发 · $rejected 条规则拒绝。'
-              '走 DIRECT（直连）时，即使已转发也可能显示本机 IP。';
+    final description =
+        recoveryIssue ??
+        (blocked
+            ? '规则文件未能恢复，代理暂时不能启动。点击「重新打开规则」选择正确的规则文件。'
+            : !running
+            ? systemMode
+                  ? '选择应用或添加网站 → 启动系统分流 → 在目标应用访问 → 查看命中记录。'
+                  : '选择应用或添加网站 → 启动代理 → 在应用中填入代理地址 → 访问后查看命中记录。'
+            : verified.isEmpty
+            ? systemMode
+                  ? systemActive
+                        ? '请在目标应用重新发起连接，再查看实际应用、出口和命中规则。'
+                        : '系统流量接入尚未确认，请在「配置」查看状态，或在「连接」查看运行日志。'
+                  : '先把本地代理地址填入目标应用，再访问网站。默认浏览器不会自动接入。'
+            : '本次会话 ${verified.length} 条匹配 · ${forwarded.length} 条已转发 · $rejected 条规则拒绝。'
+                  '走 DIRECT（直连）时，即使已转发也可能显示本机 IP。');
     final addresses = (data['addresses'] as List? ?? const []).cast<Json>();
     final defaultAddress = addresses
         .where((address) => address['key'] == null)
@@ -97,7 +154,7 @@ class _RoutingFeedback extends StatelessWidget {
               spacing: 8,
               runSpacing: 4,
               children: [
-                if (activePort != null && activePort != 0)
+                if (!systemMode && activePort != null && activePort != 0)
                   OutlinedButton.icon(
                     onPressed: () => copy('127.0.0.1:$activePort'),
                     icon: const Icon(Icons.copy_rounded, size: 16),
@@ -140,11 +197,22 @@ class _ExitCheckResult extends StatelessWidget {
               style: const TextStyle(fontWeight: FontWeight.w700),
             ),
             const SizedBox(height: 6),
-            Text('所选入口的出口 IP：${proxyIp ?? '未取得'}'),
+            if (result['entry'] != '本机网络')
+              Text('所选入口的出口 IP：${proxyIp ?? '未取得'}'),
             Tooltip(
-              message: '不使用本地 HTTP 代理时检测到的 IP',
-              child: Text('本机当前网络 IP：${localIp ?? '未取得'}'),
+              message: '不使用本应用 HTTP 代理时查询到的公网出口；与局域网地址不同。',
+              child: Text('本机公网 IP：${localIp ?? '未取得'}'),
             ),
+            if (result['proxySource'] case final String source)
+              Text(
+                '入口检测来源：$source',
+                style: const TextStyle(color: gray, fontSize: 12),
+              ),
+            if (result['localSource'] case final String source)
+              Text(
+                '本机检测来源：$source',
+                style: const TextStyle(color: gray, fontSize: 12),
+              ),
             if (result['error'] case final String error) ...[
               const SizedBox(height: 6),
               _Notice(error, warning: true),

@@ -34,6 +34,19 @@ jobs:
       - uses: actions/setup-dotnet@2016bd2012dba4e32de620c46fe006a3ac9f0602
         with:
           dotnet-version: '10.0.x'
+      - name: Test native protocols and routing on loopback
+        shell: pwsh
+        run: .\tool\Test-NativeCore.ps1
+      - name: Verify real TUN traffic on the disposable runner
+        shell: pwsh
+        run: |
+          $stage = Join-Path (Get-Location) ('build/.tmp/capture-driver-' + [Guid]::NewGuid().ToString('N'))
+          try {
+            $driver = .\tool\Stage-Wintun.ps1 -OutputDirectory $stage
+            .\tool\Test-WindowsCapture.ps1 -AllowNetworkChanges -WintunDllPath $driver.Files['bridge/native/wintun.dll']
+          } finally {
+            .\tool\Recycle-BuildStage.ps1 -Path $stage
+          }
       - name: Install pinned Flutter
         shell: pwsh
         run: |

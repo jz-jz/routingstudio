@@ -1,0 +1,245 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Runtime.CompilerServices;
+using System.Net.Sockets;
+
+namespace RoutingStudio;
+
+// 只管理本次接管的资源；每个底层组件仍负责自身失败时的收尾。
+internal sealed class SystemCaptureSession : IAsyncDisposable
+{
+    private readonly ProxyEngine engine;
+    private readonly UniVpnCoordinator accounts;
+    private readonly Dictionary<string, UniVpnGateway> gateways;
+    private readonly UniVpnPacketOutlet outlets = new();
+    private readonly CancellationTokenSource lifetime = new();
+    private readonly object lifecycle = new();
+    private readonly ConditionalWeakTable<UniVpnSession, Task<Exception>> attachments = new();
+    private readonly ConcurrentQueue<RuntimeLog> outletLogs = new();
+    private NativeTunCapture capture;
+    private SystemProxyLease guardian;
+    private Task disposal;
+    private bool physicalActive;
+    private bool captureRecoveryUncertain;
+    private volatile bool active;
+
+    private SystemCaptureSession(ProxyEngine engine, UniVpnCoordinator accounts, UniVpnGateway[] gateways)
+    {
+        this.engine = engine;
+        this.accounts = accounts;
+        this.gateways = gateways.ToDictionary(Profile.UniVpnPolicy, StringComparer.Ordinal);
+    }
+
+    internal bool Active => active && !Completion.IsCompleted;
+    internal Task Completion => capture?.Completion ?? Task.CompletedTask;
+    internal NativeTunCaptureStats Stats => capture?.GetStats();
+    internal bool TryReadLog(out RuntimeLog log)
+    {
+        if (outletLogs.TryDequeue(out log)) return true;
+        if (capture != null) return capture.TryReadLog(out log);
+        log = null;
+        return false;
+    }
+
+    internal static async Task<SystemCaptureSession> StartAsync(ProxyEngine engine, UniVpnCoordinator accounts,
+        UniVpnGateway[] gateways, string recoveryDirectory, CancellationToken cancellation)
+    {
+        if (!NativeTunDevice.IsElevated)
+            throw new UnauthorizedAccessException("系统分流需要 Windows 管理员授权，请重新以管理员身份打开 RoutingStudio。");
+        var session = new SystemCaptureSession(engine, accounts, gateways);
+        try
+        {
+            cancellation.ThrowIfCancellationRequested();
+            NativeEgress.Activate(NativeEgress.ReadPhysicalInterface());
+            session.physicalActive = true;
+            var guardian = await Task.Run(() => SystemProxyLease.Prepare(recoveryDirectory,
+                id => StartWatchdog(recoveryDirectory, id), cancellation), cancellation).ConfigureAwait(false);
+            session.guardian = guardian;
+            string driver = Path.Combine(AppContext.BaseDirectory, "native", "wintun.dll");
+            NativeTunCapture capture;
+            try
+            {
+                capture = await NativeTunCapture.StartAsync(driver, engine, session.RouteRawAsync, cancellation, guardian)
+                    .ConfigureAwait(false);
+            }
+            catch (AggregateException)
+            {
+                // 捕获启动和底层清理均失败时，不撤销尚未确认已移除的 TUN 的出口保护。
+                session.captureRecoveryUncertain = true;
+                throw;
+            }
+            session.capture = capture;
+            var health = await capture.ProbeHealthAsync(cancellation).ConfigureAwait(false);
+            if (!health.Healthy) throw new IOException("系统流量接入未通过双向自检。");
+            bool CaptureAlive() => !capture.Completion.IsCompleted && !engine.HasExited;
+            await Task.Run(() => guardian.Apply(engine.Endpoints.DefaultPort, cancellation, CaptureAlive), cancellation)
+                .ConfigureAwait(false);
+            cancellation.ThrowIfCancellationRequested();
+            if (!CaptureAlive()) throw new IOException("系统流量接入在启动完成前已中断。");
+            return session;
+        }
+        catch (Exception failure)
+        {
+            try { await session.DisposeAsync().ConfigureAwait(false); }
+            catch (Exception cleanup)
+            {
+                throw new AggregateException("系统流量接入启动失败，且未能完整恢复。", failure, cleanup);
+            }
+            throw;
+        }
+    }
+
+    internal void Publish(CancellationToken cancellation)
+    {
+        lock (lifecycle)
+        {
+            cancellation.ThrowIfCancellationRequested();
+            if (disposal != null || Completion.IsCompleted || engine.HasExited)
+                throw new IOException("系统流量接入在发布前已结束。");
+            engine.UniVpnConnect = ConnectUniVpnAsync;
+            active = true;
+        }
+    }
+
+    private static Process StartWatchdog(string directory, Guid id)
+    {
+        var info = new ProcessStartInfo(Environment.ProcessPath!)
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardInput = false,
+            RedirectStandardOutput = false,
+            RedirectStandardError = false
+        };
+        info.ArgumentList.Add("--watch-system-proxy");
+        info.ArgumentList.Add(directory);
+        info.ArgumentList.Add(id.ToString("D"));
+        return Process.Start(info) ?? throw new IOException("无法启动系统代理恢复监护进程。");
+    }
+
+    private (UniVpnSession Session, NativeTunCapture Target) FindSession(NativeRouteDecision decision,
+        CancellationToken cancellation)
+    {
+        if (!gateways.TryGetValue(decision.Outlet, out UniVpnGateway gateway) ||
+            !accounts.TryGetAuthenticatedSession(gateway, out UniVpnSession session))
+            throw new InvalidDataException("所选 UniVPN 账号未连接，请在已保存账号中输入密码完成认证。");
+        lock (lifecycle)
+        {
+            cancellation.ThrowIfCancellationRequested();
+            if (!active || lifetime.IsCancellationRequested || capture is not { } target || target.Completion.IsCompleted)
+                throw new IOException("系统流量接入未就绪，不能绑定新的 UniVPN 出口。");
+            if (!attachments.TryGetValue(session, out var worker))
+            {
+                try
+                {
+                    worker = outlets.Attach(session, (packet, token) => new ValueTask(target.InjectAsync(packet, token)));
+                }
+                catch (IOException error) { worker = Task.FromResult<Exception>(error); }
+                attachments.Add(session, worker);
+                _ = ObserveOutletAsync(worker);
+            }
+            if (worker.IsCompleted)
+                throw new IOException("此 UniVPN 会话的出口已停止，请重新连接此账号。");
+            return (session, target);
+        }
+    }
+
+    private async Task ObserveOutletAsync(Task<Exception> worker)
+    {
+        Exception failure;
+        try { failure = await worker.ConfigureAwait(false); }
+        catch (Exception error) { failure = error; }
+        if (failure != null &&
+            !(lifetime.IsCancellationRequested && failure is OperationCanceledException or ObjectDisposedException))
+            outletLogs.Enqueue(new RuntimeLog(DateTime.Now.ToString("HH:mm:ss"), "warning", "UniVPN 出口",
+                "一个 UniVPN 会话的出口已停止，仅影响使用此会话的连接。"));
+    }
+
+    private Task<Stream> ConnectUniVpnAsync(NativeRouteDecision decision, ProxyRequest request, CancellationToken cancellation)
+    {
+        var (session, target) = FindSession(decision, cancellation);
+        return outlets.ConnectAsync(session, request.OriginalAddress?.ToString() ?? request.Host,
+            request.Port, target.Address4, cancellation);
+    }
+
+    private async Task<bool> RouteRawAsync(ReadOnlyMemory<byte> packet, ProxyRequest request, CancellationToken cancellation)
+    {
+        if (NativeIpPacket.Read(packet.Span, out NativeIpPacketInfo info) != NativeIpPacketStatus.Success)
+            return true;
+        // 强制出口的内部 socket 优先于普通应用规则；旧会话关闭后也不能改走其他出口。
+        if (outlets.TryGetForcedSession(info, out UniVpnSession session) ||
+            outlets.TryGetOriginalSession(info, out session))
+        {
+            if (session != null) await outlets.SendAsync(session, packet, cancellation).ConfigureAwait(false);
+            return true;
+        }
+        // 普通 TCP 先交给透明监听器恢复域名并匹配规则，再以强制 socket 接入 UniVPN。
+        // SYN 本身没有 TLS SNI，不能提前把它按 IP 匹配的默认出口发走。
+        if (info.Protocol == ProtocolType.Tcp) return false;
+        NativeRouteDecision decision = await engine.SelectPacketAsync(request, info.Protocol == ProtocolType.Udp, cancellation)
+            .ConfigureAwait(false);
+        if (!engine.IsUniVpn(decision)) return false;
+        if (info.IpVersion != 4)
+            throw new InvalidDataException("当前 UniVPN 协议仅支持 IPv4，已拒绝此 IPv6 流量。");
+        await outlets.SendAsync(FindSession(decision, cancellation).Session, packet, cancellation).ConfigureAwait(false);
+        return true;
+    }
+
+    public ValueTask DisposeAsync()
+    {
+        lock (lifecycle)
+        {
+            active = false;
+            return new ValueTask(disposal ??= Task.Run(DisposeCoreAsync));
+        }
+    }
+
+    private async Task DisposeCoreAsync()
+    {
+        var cleanup = new NetworkCleanup();
+        cleanup.Try(lifetime.Cancel);
+        cleanup.Try(() => engine.UniVpnConnect = null);
+        cleanup.Try(() => guardian?.Dispose());
+        await cleanup.TryAsync(() => outlets.DisposeAsync().AsTask()).ConfigureAwait(false);
+        bool tunStopped = capture == null ? !captureRecoveryUncertain :
+            await cleanup.TryAsync(() => capture.DisposeAsync().AsTask()).ConfigureAwait(false);
+        if (physicalActive && tunStopped) cleanup.Try(NativeEgress.Deactivate);
+        cleanup.Try(lifetime.Dispose);
+        cleanup.ThrowIfFailed("系统流量接入未能完整恢复。");
+    }
+}
+
+// 清理各阶段彼此独立；保留原始异常，直到安全的生命周期边界统一处理。
+internal sealed class NetworkCleanup
+{
+    private readonly List<Exception> failures = new();
+    internal bool Failed => failures.Count != 0;
+
+    internal void Add(Exception error)
+    {
+        if (!failures.Contains(error)) failures.Add(error);
+    }
+
+    internal void Try(Action action)
+    {
+        try { action(); }
+        catch (Exception error) { Add(error); }
+    }
+
+    internal async Task<bool> TryAsync(Func<Task> action)
+    {
+        try
+        {
+            await action().ConfigureAwait(false);
+            return true;
+        }
+        catch (Exception error) { Add(error); return false; }
+    }
+
+    internal AggregateException ToException(string message) => new(message, failures);
+
+    internal void ThrowIfFailed(string message)
+    {
+        if (Failed) throw ToException(message);
+    }
+}

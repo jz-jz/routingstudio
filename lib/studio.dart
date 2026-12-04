@@ -25,7 +25,7 @@ const accent = routingAccent;
 const accentWash = routingAccentWash;
 const caution = Color(0xff9e342a);
 const green = Color(0xff196746);
-const routeKinds = ['应用入口', '域名后缀', 'IP ＋ 端口'];
+const routeKinds = ['应用进程', '域名后缀', 'IP ＋ 端口'];
 const pages = ['规则', '代理地址', '连接', '配置'];
 const icons = [
   Icons.alt_route_rounded,
@@ -72,6 +72,9 @@ class _StudioState extends State<Studio> {
   final pageStorage = PageStorageBucket();
   Json get data => widget.snapshot;
   bool get running => data['running'] == true;
+  bool get policySelectionDirty => data['policySelectionDirty'] == true;
+  bool get pendingChanges =>
+      data['pendingChanges'] == true || policySelectionDirty;
   bool get checkingExit => data['checkingExit'] == true;
   bool get canChange =>
       !widget.working && data['busy'] != true && widget.platformNotice == null;
@@ -89,18 +92,17 @@ class _StudioState extends State<Studio> {
   String get runtimeStatus => switch (data) {
     _ when widget.platformNotice != null => '不可用',
     _ when data.isEmpty => '正在读取',
+    {'recoveryIssue': final String _} => '网络恢复待确认',
     {'busy': true, 'status': final String status} => status,
-    {'running': true} => '代理运行中',
+    {'running': true, 'capture': {'active': true}} => '系统分流中',
+    {'running': true} => '本地入口已运行',
     _ when rulesBlocked => '规则待恢复',
     {'canStart': true} => '代理已停止',
     _ => '待配置',
   };
-  String get setupHint => switch ((data['profile'], data['core'])) {
-    (null, null) => '先导入 Clash 配置，再选择 Mihomo 核心。',
-    (null, _) => '还需导入 Clash 配置。',
-    (_, null) => '还需选择 Mihomo 核心。',
-    _ => '配置和核心仅供此工作区使用，不会修改原配置或接管系统流量。',
-  };
+  String get setupHint => data['profile'] == null
+      ? '导入订阅或本地配置，确认节点和规则后再连接。'
+      : '使用 RoutingStudio 自研核心，原始配置保持不变。';
 
   @override
   Widget build(BuildContext context) => LayoutBuilder(
@@ -128,7 +130,7 @@ class _StudioState extends State<Studio> {
                     : null,
                 action: _runtimeAction(),
               ),
-              if (running && data['pendingChanges'] == true) _applyBar(padding),
+              if (running && pendingChanges) _applyBar(padding),
               if (checkingExit && widget.page == 1)
                 Padding(
                   padding: EdgeInsets.fromLTRB(padding, 8, padding, 0),
@@ -224,6 +226,14 @@ class _StudioState extends State<Studio> {
   );
 
   Widget _runtimeAction() {
+    if (data['recoveryIssue'] != null) {
+      return OutlinedButton.icon(
+        key: const ValueKey('runtime'),
+        onPressed: null,
+        icon: const Icon(Icons.restore_rounded),
+        label: const Text('网络恢复待确认'),
+      );
+    }
     final busy = data['busy'] == true;
     final canStart = data['canStart'] == true;
     final canCancel = data['canCancel'] == true;
@@ -626,9 +636,17 @@ class _StudioState extends State<Studio> {
             : '代理未运行。启动后才能在目标应用中使用这些本机地址。',
       ),
       const SizedBox(height: 13),
-      const _Notice(
-        '默认浏览器不会自动接入。检测只反映所选入口的出口，不能证明浏览器已接入。'
-        '自定义规则或 Clash 原规则选中 DIRECT（直连）时，出口 IP 也可能与本机相同。检测不会修改系统代理。\n'
+      _LocalNetworkPanel(
+        data: data['network'] as Json?,
+        onCheck: canChange && !checkingExit
+            ? () => _perform('checkNetwork')
+            : null,
+      ),
+      const SizedBox(height: 10),
+      _Notice(
+        '${(data['capture'] as Json?)?['mode'] == 'manual' ? '当前仅本地入口模式，目标应用需填写代理地址。' : '系统分流是否接入，请查看顶部状态和「配置」。'}'
+        '本页检测所选入口的出口；目标应用实际使用的规则和出口可在「连接」核对。'
+        '选中 DIRECT（直连）时，出口 IP 也可能与本机相同。检测不会修改网络设置。\n'
         '$_exitCheckDisclosure',
       ),
       const SizedBox(height: 10),
@@ -899,6 +917,7 @@ class _StudioState extends State<Studio> {
   Widget _configuration(bool narrow) {
     final ready = widget.platformNotice == null && data.isNotEmpty;
     final canImport = ready && canChange;
+    final policyGroups = rows('policyGroups');
     final detected = data['detectedClash'] as Json?;
     final preview = data['clashImportPreview'] as Json?;
     final clash = data['clash'] as Json?;
@@ -1020,18 +1039,44 @@ class _StudioState extends State<Studio> {
     );
     final coreCard = _setting(
       Icons.memory_outlined,
-      'Mihomo 核心',
-      data['core'] as String? ?? '尚未选择',
-      '负责匹配规则并实际转发。可自动找到已安装的 Clash Verge 核心，使用独立进程运行。'
-          '更换核心需要先停止代理。',
-      OutlinedButton(
-        onPressed: canImport && !running
-            ? () => _pick(
-                'core',
-                const XTypeGroup(label: 'Mihomo 程序', extensions: ['exe']),
-              )
-            : null,
-        child: const Text('选择核心'),
+      '分流与接入',
+      data['core'] as String? ?? '正在读取路由状态',
+      switch (data['capture']) {
+        {
+          'active': true,
+          'receivedPackets': final int received,
+          'returnedPackets': final int returned,
+        } =>
+          '系统分流中 · 网卡已接收 $received 包、返回 $returned 包（含启动自检）。具体应用与命中规则见连接记录。',
+        {'active': true} => '系统流量已进入本应用，按当前生效的规则选择出口。',
+        {'mode': 'tun'} => '启动后接入系统与应用流量，需要 Windows 管理员授权。停止时恢复本应用接管的网络设置。',
+        _ => '本地监听和系统接入是两个状态；当前尚未确认系统流量进入本应用。',
+      },
+      Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          DropdownButtonFormField<String>(
+            key: ValueKey(
+              'capture-mode-${(data['capture'] as Json?)?['mode']}',
+            ),
+            initialValue:
+                (data['capture'] as Json?)?['mode'] as String? ?? 'tun',
+            isExpanded: true,
+            decoration: const InputDecoration(labelText: '流量接入方式'),
+            items: const [
+              DropdownMenuItem(value: 'tun', child: Text('系统分流 · TUN')),
+              DropdownMenuItem(value: 'manual', child: Text('仅本地入口 · 高级')),
+            ],
+            onChanged: running || data['busy'] == true || widget.working
+                ? null
+                : (mode) => _perform('setCaptureMode', {'value': mode}),
+          ),
+          const SizedBox(height: 8),
+          TextButton(
+            onPressed: () => widget.onNavigate(2),
+            child: const Text('查看实际连接与命中'),
+          ),
+        ],
       ),
     );
     return Column(
@@ -1048,6 +1093,37 @@ class _StudioState extends State<Studio> {
           ),
         ),
         const SizedBox(height: 13),
+        if (policyGroups.isNotEmpty) ...[
+          _setting(
+            Icons.alt_route_rounded,
+            '策略组选项',
+            running
+                ? (pendingChanges ? '待应用选择' : '当前选中的出口')
+                : (policySelectionDirty ? '待保存选择' : '已选出口 · 启动后生效'),
+            running ? '切换后点击「保存并应用」，新连接使用更新后的选择，代理继续运行。' : '选择后可先保存，启动代理时生效。',
+            Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                for (final (index, group) in policyGroups.indexed) ...[
+                  if (index > 0) const SizedBox(height: 12),
+                  _policyGroup(group),
+                ],
+                if (!running && policySelectionDirty) ...[
+                  const SizedBox(height: 12),
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: FilledButton.tonal(
+                      key: const ValueKey('save-policy-selection'),
+                      onPressed: editable ? _saveRules : null,
+                      child: const Text('保存策略组选择'),
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+          const SizedBox(height: 12),
+        ],
         if (data['uniVpn'] case final Json uniVpn) ...[
           _UniVpnSettings(
             data: uniVpn,
@@ -1085,6 +1161,64 @@ class _StudioState extends State<Studio> {
             '需要完全退出时，使用右上角「窗口菜单 → 退出程序」或托盘右键菜单。',
           ),
         ],
+      ],
+    );
+  }
+
+  Widget _policyGroup(Json group) {
+    final name = group['name'] as String;
+    final options = (group['options'] as List).cast<String>();
+    final selectedPolicy = group['selected'] as String?;
+
+    Widget label(String text) => Tooltip(
+      message: text,
+      child: Text(text, maxLines: 1, overflow: TextOverflow.ellipsis),
+    );
+
+    String policyLabel(String policy) =>
+        policy == 'DIRECT' ? '直连·使用本机出口' : policy;
+
+    final hint = options.isEmpty
+        ? '请先校验配置以加载出口'
+        : selectedPolicy == null
+        ? '默认：首项（${policyLabel(options.first)}）'
+        : policyLabel(selectedPolicy);
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        label(name),
+        const SizedBox(height: 4),
+        Semantics(
+          label: '$name 的出口',
+          child: InputDecorator(
+            decoration: const InputDecoration(isDense: true),
+            child: DropdownButtonHideUnderline(
+              child: DropdownButton<String>(
+                key: ValueKey('policy-group-$name'),
+                isExpanded: true,
+                value: options.contains(selectedPolicy) ? selectedPolicy : null,
+                hint: label(hint),
+                items: [
+                  for (final policy in options)
+                    DropdownMenuItem(
+                      value: policy,
+                      child: label(policyLabel(policy)),
+                    ),
+                ],
+                onChanged: canChange && options.isNotEmpty
+                    ? (value) {
+                        if (value == null || value == selectedPolicy) return;
+                        _perform('setPolicySelection', {
+                          'group': name,
+                          'policy': value,
+                        });
+                      }
+                    : null,
+              ),
+            ),
+          ),
+        ),
       ],
     );
   }
@@ -1168,6 +1302,22 @@ class _StudioState extends State<Studio> {
       readGateways: () =>
           ((data['uniVpn'] as Json)['gateways'] as List).cast<Json>(),
       copy: _copyText,
+      systemCaptureActive:
+          data['capture'] is Json &&
+          (data['capture'] as Json)['active'] == true,
+      connect: canChange
+          ? (index, secret, domain, tlsName) =>
+                widget.command('connectUniVpn', {
+                  'index': index,
+                  'secret': secret,
+                  'domain': domain,
+                  'tlsName': tlsName,
+                })
+          : null,
+      disconnect: (index) =>
+          widget.command('disconnectUniVpn', {'index': index}),
+      submitOtp: (index, code) =>
+          widget.command('submitUniVpnOtp', {'index': index, 'code': code}),
       saveUsername: canChange
           ? (index, username) => widget.command('setUniVpnUsername', {
               'index': index,

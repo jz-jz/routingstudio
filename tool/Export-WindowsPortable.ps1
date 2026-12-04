@@ -85,31 +85,45 @@ if ($app.VersionInfo.ProductVersion -cne $plan.ProductVersion) {
 
 $pack = Get-RuntimePack $bridge $RestoreAssets
 $checkPayload = Join-Path $PSScriptRoot 'Assert-WindowsPayloadPrivacy.ps1'
-$files = [ordered]@{}
-foreach ($relative in (& $checkPayload -Layout)) {
-    $source = if ($relative -clike 'bridge/*') {
-        Join-Path $bridge $relative.Substring(7)
-    } elseif ($relative -clike 'licenses/.NET-*') {
-        Join-Path $pack $relative.Substring('licenses/.NET-'.Length)
-    } elseif ($relative -ceq 'LICENSE' -or $relative -clike 'licenses/*') {
-        Join-Path $repo $relative
-    } else {
-        Join-Path $bundle $relative
-    }
-    $files.Add($relative, (Get-RegularItem $source).FullName)
-}
-foreach ($file in Get-ChildItem -LiteralPath $bridge -File -Force -Filter '*.dll') {
-    $files.Add("bridge/$($file.Name)", (Get-RegularItem $file.FullName).FullName)
-}
-& $checkPayload -RelativePaths @($files.Keys)
-
-$null = New-Item -ItemType Directory -Path $output
+$recycleStage = Join-Path $PSScriptRoot 'Recycle-BuildStage.ps1'
+$tempRoot = [IO.Directory]::CreateDirectory((Join-Path $build '.tmp')).FullName
+$null = Get-RegularItem $tempRoot -Directory
+$wintunStage = Join-Path $tempRoot "wintun-$([guid]::NewGuid().ToString('N'))"
+$created = $false
 $completed = $false
 try {
-    foreach ($entry in $files.GetEnumerator()) {
-        $target = Join-Path $output $entry.Key
-        $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($target))
-        [IO.File]::Copy($entry.Value, $target)
+    $wintun = $null
+    try {
+        $wintun = & (Join-Path $PSScriptRoot 'Stage-Wintun.ps1') -OutputDirectory $wintunStage
+        $files = [ordered]@{}
+        foreach ($relative in (& $checkPayload -Layout)) {
+            $source = if ($wintun.Files.Contains($relative)) {
+                $wintun.Files[$relative]
+            } elseif ($relative -clike 'bridge/*') {
+                Join-Path $bridge $relative.Substring(7)
+            } elseif ($relative -clike 'licenses/.NET-*') {
+                Join-Path $pack $relative.Substring('licenses/.NET-'.Length)
+            } elseif ($relative -ceq 'LICENSE' -or $relative -clike 'licenses/*') {
+                Join-Path $repo $relative
+            } else {
+                Join-Path $bundle $relative
+            }
+            $files.Add($relative, (Get-RegularItem $source).FullName)
+        }
+        foreach ($file in Get-ChildItem -LiteralPath $bridge -File -Force -Filter '*.dll') {
+            $files.Add("bridge/$($file.Name)", (Get-RegularItem $file.FullName).FullName)
+        }
+        & $checkPayload -RelativePaths @($files.Keys)
+
+        $null = New-Item -ItemType Directory -Path $output
+        $created = $true
+        foreach ($entry in $files.GetEnumerator()) {
+            $target = Join-Path $output $entry.Key
+            $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($target))
+            [IO.File]::Copy($entry.Value, $target)
+        }
+    } finally {
+        if ($null -ne $wintun) { & $recycleStage -Path $wintun.OutputDirectory }
     }
     $runtimePaths = @(& $checkPayload -Directory $output -PassThru)
     if (!$InstallerPayload) {
@@ -118,7 +132,7 @@ RoutingStudio $($plan.ProductVersion) · Windows x64 · 免安装版
 
 请保留整个文件夹并双击 RoutingStudio.exe。DLL、data 和 bridge 是必需运行文件，不需要安装开发 SDK。
 Windows 需要 Microsoft Visual C++ x64 运行库；缺失时请从微软官方安装：https://aka.ms/vs/17/release/vc_redist.x64.exe
-桥接不内置 Mihomo，可选择可信的核心或复用已安装的 Clash Verge 核心。
+使用 RoutingStudio 自研分流和网关认证；随包的 Wintun 提供虚拟网卡，预编译许可见 licenses/Wintun-Prebuilt-LICENSE.txt。
 
 1. 在「配置」预览本机 Clash 配置或手动选文件，核对摘要后确认导入。
 2. 在「规则」选择应用、添加网站并指定出口，点击「保存并启动」。
@@ -128,7 +142,7 @@ Windows 需要 Microsoft Visual C++ x64 运行库；缺失时请从微软官方�
 
 「检测出口 IP」会通过所选入口和本机当前网络分别访问 https://api.ipify.org/，网站会看到相应公网 IP。
 命中 DIRECT 时，两边可能相同；网络失败会显示具体原因，不会伪造 IP。
-UniVPN 只导入网关、端口和用户名；缺失用户名可以补填。本版不建立 UniVPN 隧道，不保存其密码或证书。
+UniVPN 站点可补填用户名后发起网关认证，密码仅供本次认证。网关认证成功只表示隧道建立；系统流量是否接入请查看独立状态。
 
 最小化或关闭窗口时，若托盘可用，程序会在后台继续运行。单击或双击托盘图标、再次打开程序可恢复窗口。
 完全退出可使用右上角「窗口菜单 → 退出程序」，或托盘右键菜单「退出 RoutingStudio」。未保存的规则会请求确认。
@@ -149,5 +163,5 @@ SHA256SUMS 校验发布文件，不包含清单自身、运行后生成的工作
         RuntimePaths = $runtimePaths
     }
 } finally {
-    if (!$completed) { & (Join-Path $PSScriptRoot 'Recycle-BuildStage.ps1') -Path $output }
+    if ($created -and !$completed) { & $recycleStage -Path $output }
 }

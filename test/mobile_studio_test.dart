@@ -1,11 +1,59 @@
 import 'dart:async';
+import 'dart:io';
+import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:routing_studio/mobile_studio.dart';
 
 void main() {
+  const previewBoundary = ValueKey('android-preview');
+  final previewDirectory =
+      Platform.environment['ROUTINGSTUDIO_ANDROID_PREVIEWS'];
+  setUpAll(() async {
+    final fonts = Platform.environment['ROUTINGSTUDIO_ANDROID_FONTS'];
+    if (fonts == null) return;
+    for (final (family, name) in [
+      ('sans-serif', 'Roboto.ttf'),
+      ('Noto Sans CJK SC', 'NotoSansSC.ttf'),
+    ]) {
+      await (FontLoader(family)..addFont(
+            File('$fonts/$name').readAsBytes().then(ByteData.sublistView),
+          ))
+          .load();
+    }
+    final flutter = Platform.environment['FLUTTER_ROOT'];
+    if (flutter != null) {
+      await (FontLoader('MaterialIcons')..addFont(
+            File(
+              '$flutter/bin/cache/artifacts/material_fonts/MaterialIcons-Regular.otf',
+            ).readAsBytes().then(ByteData.sublistView),
+          ))
+          .load();
+    }
+  });
+
+  Future<void> preview(WidgetTester tester, String name) async {
+    if (previewDirectory == null) return;
+    await tester.runAsync(() async {
+      final boundary = tester.renderObject<RenderRepaintBoundary>(
+        find.byKey(previewBoundary),
+      );
+      final image = await boundary.toImage();
+      try {
+        final bytes = (await image.toByteData(format: ui.ImageByteFormat.png))!;
+        await Directory(previewDirectory).create(recursive: true);
+        await File(
+          '$previewDirectory/$name.png',
+        ).writeAsBytes(bytes.buffer.asUint8List());
+      } finally {
+        image.dispose();
+      }
+    });
+  }
+
   const channel = MethodChannel('routingstudio/android_vpn');
   final messenger =
       TestWidgetsFlutterBinding.ensureInitialized().defaultBinaryMessenger;
@@ -106,7 +154,8 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.text('选择 INI 文件'));
     await tester.pumpAndSettle();
-    expect(find.text('网关：vpn.example.com · 端口：443'), findsOneWidget);
+    expect(find.text('vpn.example.com'), findsOneWidget);
+    expect(find.text('端口：443'), findsOneWidget);
     expect(find.text('test-account'), findsOneWidget);
     expect(find.text('已预填用户名，请确认后保存。'), findsOneWidget);
     expect(savedUniVpn, isNull);
@@ -116,7 +165,7 @@ void main() {
     expect(savedUniVpn, uniVpnImport);
     expect(find.text('已保存在本机，未发起连接。'), findsOneWidget);
 
-    await tester.pageBack();
+    await tester.tap(find.byType(BackButton));
     await tester.pumpAndSettle();
     expect(find.text('VPN 已连接'), findsOneWidget);
     await tester.tap(find.text('UniVPN 账号'));
@@ -187,7 +236,7 @@ void main() {
     expect(find.text('Another license paragraph'), findsOneWidget);
     expect(find.text('Flutter 依赖许可'), findsOneWidget);
 
-    await tester.pageBack();
+    await tester.tap(find.byType(BackButton));
     await tester.pumpAndSettle();
     expect(find.text('VPN 已连接'), findsOneWidget);
     expect(calls, ['snapshot', 'readBundledNotices']);
@@ -401,7 +450,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.textContaining('规则未保存'), findsOneWidget);
     expect(find.text('https://example.com'), findsOneWidget);
-    await tester.pageBack();
+    await tester.tap(find.byType(BackButton));
     await tester.pumpAndSettle();
     expect(savedRules, hasLength(1));
     expect(find.text('规则已保存，下次连接时生效。'), findsNothing);
@@ -439,4 +488,75 @@ void main() {
     await reportState(tester, 'permission_revoked');
     expect(find.text('Android 已撤销 VPN 授权，连接已停止。'), findsOneWidget);
   });
+
+  for (final (width, height, scale) in [
+    (320.0, 640.0, 1.0),
+    (320.0, 640.0, 1.6),
+    (393.0, 851.0, 1.0),
+    (480.0, 900.0, 2.0),
+  ]) {
+    testWidgets('安卓 $width px / $scale 倍字号的首页账号与规则排版', (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = Size(width, height);
+      tester.platformDispatcher.textScaleFactorTestValue = scale;
+      addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+      savedUniVpn = {
+        'host': 'remote-access.department.enterprise.example.com',
+        'port': 8443,
+        'username': 'office.user@example.com',
+      };
+      await tester.pumpWidget(
+        const RepaintBoundary(
+          key: previewBoundary,
+          child: MobileRoutingStudio(),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final homeContext = tester.element(find.text('配置与分流'));
+      expect(Localizations.localeOf(homeContext), const Locale('zh', 'CN'));
+      expect(Theme.of(homeContext).textTheme.bodyMedium!.letterSpacing, 0);
+      expect(tester.takeException(), isNull);
+      if (width == 393 || scale == 1.6) {
+        await preview(tester, '${width.toInt()}-$scale-home');
+      }
+
+      await tester.ensureVisible(find.text('UniVPN 账号'));
+      await tester.tap(find.text('UniVPN 账号'));
+      await tester.pumpAndSettle();
+      expect(
+        find.text('remote-access.department.enterprise.example.com'),
+        findsOneWidget,
+      );
+      expect(find.text('端口：8443'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      if (width == 393 || scale == 1.6) {
+        await preview(tester, '${width.toInt()}-$scale-account');
+      }
+
+      await tester.tap(find.byType(BackButton));
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.text('添加分流规则'));
+      await tester.tap(find.text('添加分流规则'));
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.byType(TextField),
+        'office.department.example.com',
+      );
+      tester.view.viewInsets = const FakeViewPadding(bottom: 220);
+      addTearDown(tester.view.resetViewInsets);
+      await tester.pumpAndSettle();
+      await tester.scrollUntilVisible(
+        find.text('保存规则'),
+        160,
+        scrollable: find.byType(Scrollable).first,
+      );
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      if (width == 393 || scale == 1.6) {
+        await preview(tester, '${width.toInt()}-$scale-rule-keyboard');
+      }
+    });
+  }
 }

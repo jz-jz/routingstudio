@@ -1,0 +1,108 @@
+using System.Runtime.InteropServices;
+using System.Security.AccessControl;
+using System.Security.Cryptography;
+using System.Security.Principal;
+using System.Text.Json;
+
+namespace RoutingStudio;
+
+// 与实现单独编译；只测试内存转换，不调用 WinINet、DPAPI、进程或文件接口。
+internal sealed partial class SystemProxyLease
+{
+    static void Main()
+    {
+        const uint UnrelatedFlag = 0x100;
+        var before = new Settings(Direct | AutoConfig | AutoDetect | UnrelatedFlag,
+            "http=old.example.invalid:80;https=old.example.invalid:81",
+            "<local>;old.example.invalid", "https://old.example.invalid/proxy.pac");
+        var applied = ForLease(before, 23456);
+        Check(applied.Server == "http=127.0.0.1:23456;https=127.0.0.1:23456" &&
+            applied.Flags == (ManualFlags | UnrelatedFlag) && applied.Bypass == "" &&
+            applied.Pac == before.Pac, "lease options");
+        Check(SameSettings(PlanRestore(before, applied, applied), before), "normal restore");
+        Check(SameSettings(PlanRestore(before, applied, before), before), "recovery is idempotent");
+
+        var userServer = applied with { Server = "user.example.invalid:8080" };
+        Check(ReferenceEquals(PlanRestore(before, applied, userServer), userServer), "new server owns related settings");
+        var userBypass = applied with { Bypass = "user.example.invalid" };
+        var restored = PlanRestore(before, applied, userBypass);
+        Check(restored.Bypass == userBypass.Bypass && restored.Server == before.Server &&
+            restored.Flags == (Direct | UnrelatedFlag), "new bypass is retained without replaying old PAC flags");
+
+        var userPac = applied with { Pac = "https://user.example.invalid/new.pac" };
+        restored = PlanRestore(before, applied, userPac);
+        Check(restored.Pac == userPac.Pac && restored.Bypass == before.Bypass &&
+            restored.Server == before.Server && restored.Flags == (Direct | UnrelatedFlag), "new PAC is not rewritten or auto-enabled");
+        var userFlags = userPac with { Flags = Direct | AutoConfig | UnrelatedFlag };
+        restored = PlanRestore(before, applied, userFlags);
+        Check(restored.Flags == userFlags.Flags && restored.Pac == userFlags.Pac &&
+            restored.Server == before.Server, "independent flag changes retained");
+
+        var initiallyUnset = new Settings(Direct, null, null, null);
+        var local = ForLease(initiallyUnset, 1);
+        Check(SameSettings(PlanRestore(initiallyUnset, local, local with { Bypass = null, Pac = "" }), initiallyUnset),
+            "WinINet empty and absent strings");
+        var partialApply = before with { Server = applied.Server };
+        Check(SameSettings(PlanRestore(before, applied, partialApply), before), "crash after writing lease server");
+        var partialRestore = applied with { Flags = before.Flags, Bypass = before.Bypass };
+        Check(SameSettings(PlanRestore(before, applied, partialRestore), before), "crash before restoring original server");
+
+        var pending = new Journal(RecoveryVersion, Guid.NewGuid(), 1122, 42, 23456, null);
+        Check(ConvertJournal(pending) is { Before: null } pendingRead && pendingRead.Id == pending.Id,
+            "pending journal cannot restore");
+        var armed = pending with { Before = before };
+        var decoded = ConvertJournal(armed);
+        Check(decoded.Id == armed.Id && decoded.OwnerPid == armed.OwnerPid && decoded.OwnerStart == armed.OwnerStart &&
+            decoded.Port == armed.Port && SameSettings(decoded.Before, before), "armed journal conversion");
+        Check(!decoded.Before.ToString().Contains(".invalid", StringComparison.Ordinal) &&
+            !decoded.ToString().Contains(".invalid", StringComparison.Ordinal), "no diagnostic interpolation of settings");
+        RejectJournal(pending with { Version = RecoveryVersion + 1 });
+        RejectJournal(pending with { Id = Guid.Empty });
+        RejectJournal(pending with { OwnerStart = 0 });
+        RejectJournal(pending with { Port = 0 });
+        try { DecodeJournal("{"u8); throw new InvalidOperationException("malformed journal was accepted"); }
+        catch (InvalidDataException) { }
+
+        int pointer = IntPtr.Size;
+        Check(Marshal.SizeOf<OptionList>() == (pointer == 8 ? 32 : 20) &&
+            Marshal.OffsetOf<OptionList>(nameof(OptionList.Options)).ToInt32() == (pointer == 8 ? 24 : 16) &&
+            Marshal.SizeOf<Option>() == (pointer == 8 ? 16 : 12) &&
+            Marshal.OffsetOf<Option>(nameof(Option.Value)).ToInt32() == pointer &&
+            Marshal.SizeOf<DataBlob>() == 2 * pointer, "Windows native layout");
+        if (OperatingSystem.IsWindows())
+        {
+            var user = new SecurityIdentifier("S-1-5-21-1-2-3-1001");
+            var other = new SecurityIdentifier("S-1-5-21-1-2-3-1002");
+            var descriptor = new DirectorySecurity();
+            SetUserOnlyAcl(descriptor, user, InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit);
+            CheckUserOnlyAcl(descriptor, user);
+            descriptor.AddAccessRule(new FileSystemAccessRule(other, FileSystemRights.Read, AccessControlType.Allow));
+            try
+            {
+                CheckUserOnlyAcl(descriptor, user);
+                throw new InvalidOperationException("shared recovery ACL was accepted");
+            }
+            catch (UnauthorizedAccessException) { }
+        }
+        Console.WriteLine("PASS: proxy ownership, partial recovery, journal conversion/redaction and native layouts (no system access)");
+    }
+
+    static Journal ConvertJournal(Journal data)
+    {
+        byte[] bytes = JsonSerializer.SerializeToUtf8Bytes(data);
+        try { return DecodeJournal(bytes); }
+        finally { CryptographicOperations.ZeroMemory(bytes); }
+    }
+
+    static void RejectJournal(Journal data)
+    {
+        try { ConvertJournal(data); }
+        catch (InvalidDataException) { return; }
+        throw new InvalidOperationException("invalid journal was accepted");
+    }
+
+    static void Check(bool condition, string label)
+    {
+        if (!condition) throw new InvalidOperationException("Unexpected result: " + label);
+    }
+}

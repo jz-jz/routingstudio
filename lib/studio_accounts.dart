@@ -1,6 +1,6 @@
 part of 'studio.dart';
 
-const _uniVpnSavedStatus = '已导入·未连接（当前版本不支持UniVPN连接）';
+const _uniVpnSavedStatus = '网关未连接';
 
 class _UniVpnSettings extends StatelessWidget {
   const _UniVpnSettings({
@@ -45,9 +45,9 @@ class _UniVpnSettings extends StatelessWidget {
                       ),
                     ),
                     Text('已保存 $saved 个站点'),
-                    Text(
-                      saved > 0 ? _uniVpnSavedStatus : '当前版本不支持 UniVPN 连接。',
-                      style: const TextStyle(color: gray),
+                    const Text(
+                      '导入站点后可认证网关。网关连接与系统流量接入分别显示。',
+                      style: TextStyle(color: gray),
                     ),
                   ],
                 ),
@@ -105,12 +105,26 @@ class _UniVpnSettings extends StatelessWidget {
 
 class _SavedUniVpnSites extends StatefulWidget {
   const _SavedUniVpnSites({
-    required this.readGateways,
     required this.copy,
     required this.saveUsername,
+    this.readGateways,
+    this.connect,
+    this.disconnect,
+    this.submitOtp,
+    this.systemCaptureActive = false,
   });
 
-  final List<Json> Function() readGateways;
+  final List<Json> Function()? readGateways;
+  final Future<String?> Function(
+    int index,
+    String secret,
+    String domain,
+    String tlsName,
+  )?
+  connect;
+  final Future<String?> Function(int index)? disconnect;
+  final Future<String?> Function(int index, String code)? submitOtp;
+  final bool systemCaptureActive;
   final Future<void> Function(String, String) copy;
   final Future<String?> Function(int, String)? saveUsername;
 
@@ -119,6 +133,252 @@ class _SavedUniVpnSites extends StatefulWidget {
 }
 
 class _SavedUniVpnSitesState extends State<_SavedUniVpnSites> {
+  late List<Json> _gateways;
+  VoidCallback? _stopRefreshing;
+  int _snapshotVersion = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    _gateways = widget.readGateways?.call() ?? const [];
+    if (widget.readGateways != null) {
+      // 只读取主界面已取得的快照，不发起额外请求。
+      final updates = Stream<void>.periodic(const Duration(seconds: 1)).listen(
+        (_) => setState(() {
+          _gateways = widget.readGateways!.call();
+          _snapshotVersion++;
+        }),
+      );
+      _stopRefreshing = () => updates.cancel();
+    }
+  }
+
+  @override
+  void dispose() {
+    _stopRefreshing?.call();
+    super.dispose();
+  }
+
+  Future<void> _edit(int index, Json gateway) async {
+    final save = widget.saveUsername!;
+    final username = await showDialog<String>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => _UniVpnUsernameEditor(
+        username: gateway['username'] as String?,
+        submit: (value) => save(index, value),
+      ),
+    );
+    if (!mounted || username == null || index >= _gateways.length) return;
+    final latest = _gateways[index];
+    if (latest['host'] != gateway['host'] ||
+        latest['port'] != gateway['port']) {
+      return;
+    }
+    setState(() {
+      _gateways = [..._gateways]
+        ..[index] = {...latest, 'username': username.isEmpty ? null : username};
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      scrollable: true,
+      insetPadding: const EdgeInsets.symmetric(horizontal: 18, vertical: 18),
+      titlePadding: const EdgeInsets.fromLTRB(16, 16, 16, 8),
+      contentPadding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+      title: Text('已保存的 UniVPN 站点（${_gateways.length}）'),
+      content: SizedBox(
+        width: 500,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            _Notice(
+              widget.systemCaptureActive
+                  ? '系统流量接入：已启用，按当前分流规则选择出口。'
+                  : '系统流量接入：未启用。认证成功只表示网关隧道已建立。',
+            ),
+            const SizedBox(height: 6),
+            const Text('只保存网关、端口和用户名。连接前请补填用户名，密码仅用于本次认证。'),
+            for (final (index, gateway) in _gateways.indexed) ...[
+              const Divider(),
+              _SavedUniVpnGateway(
+                key: ValueKey((
+                  index,
+                  gateway['host'],
+                  gateway['port'],
+                  gateway['username'],
+                )),
+                index: index,
+                gateway: gateway,
+                snapshotVersion: _snapshotVersion,
+                copy: widget.copy,
+                edit: widget.saveUsername == null
+                    ? null
+                    : () => _edit(index, gateway),
+                connect: widget.connect,
+                disconnect: widget.disconnect,
+                submitOtp: widget.submitOtp,
+              ),
+            ],
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('关闭'),
+        ),
+      ],
+    );
+  }
+}
+
+class _SavedUniVpnGateway extends StatefulWidget {
+  const _SavedUniVpnGateway({
+    super.key,
+    required this.index,
+    required this.gateway,
+    required this.snapshotVersion,
+    required this.copy,
+    this.edit,
+    this.connect,
+    this.disconnect,
+    this.submitOtp,
+  });
+
+  final int index;
+  final Json gateway;
+  final int snapshotVersion;
+  final Future<void> Function(String, String) copy;
+  final VoidCallback? edit;
+  final Future<String?> Function(int, String, String, String)? connect;
+  final Future<String?> Function(int)? disconnect;
+  final Future<String?> Function(int, String)? submitOtp;
+
+  @override
+  State<_SavedUniVpnGateway> createState() => _SavedUniVpnGatewayState();
+}
+
+class _SavedUniVpnGatewayState extends State<_SavedUniVpnGateway> {
+  final _secret = TextEditingController();
+  final _domain = TextEditingController();
+  final _tlsName = TextEditingController();
+  final _otp = TextEditingController();
+  bool _showCredentials = false;
+  String? _pendingStatus;
+  bool _awaitingSnapshot = false;
+  String? _error;
+
+  Json? get _connection => widget.gateway['connection'] as Json?;
+  String? get _status => _connection?['status'] as String?;
+  bool get _authenticated => _connection?['authenticated'] == true;
+  bool get _needsOtp => _connection?['needsOtp'] == true;
+  bool get _canStart =>
+      !_authenticated &&
+      !_needsOtp &&
+      switch (_status) {
+        null || 'disconnected' || 'failed' => true,
+        _ => false,
+      };
+
+  @override
+  void didUpdateWidget(covariant _SavedUniVpnGateway oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final previous = oldWidget.gateway['connection'] as Json?;
+    if (previous?['status'] != _status) _error = null;
+    if (_awaitingSnapshot &&
+        widget.snapshotVersion != oldWidget.snapshotVersion) {
+      _pendingStatus = null;
+      _awaitingSnapshot = false;
+    }
+    if (!_needsOtp && _otp.text.isNotEmpty) _otp.clear();
+    if (!_canStart && _showCredentials) {
+      _secret.clear();
+      _showCredentials = false;
+    }
+  }
+
+  @override
+  void dispose() {
+    _secret.clear();
+    _otp.clear();
+    _secret.dispose();
+    _otp.dispose();
+    _domain.dispose();
+    _tlsName.dispose();
+    super.dispose();
+  }
+
+  void _openCredentials() {
+    final host = widget.gateway['host'] as String;
+    _domain.text = host;
+    _tlsName.text = host;
+    setState(() {
+      _showCredentials = true;
+      _error = null;
+    });
+  }
+
+  void _cancelCredentials() {
+    _secret.clear();
+    setState(() {
+      _showCredentials = false;
+      _error = null;
+    });
+  }
+
+  void _connect() {
+    if (_pendingStatus != null || !_canStart || !_showCredentials) return;
+    final domain = _domain.text.trim();
+    final tlsName = _tlsName.text.trim();
+    if (_secret.text.isEmpty || domain.isEmpty || tlsName.isEmpty) {
+      setState(
+        () => _error = _secret.text.isEmpty
+            ? '请输入 UniVPN 密码。'
+            : '请填写 UniVPN 认证域和 TLS 服务名。',
+      );
+      return;
+    }
+    final secret = _secret.text;
+    _secret.clear();
+    _showCredentials = false;
+    _run(
+      'connecting',
+      () => widget.connect!(widget.index, secret, domain, tlsName),
+    );
+  }
+
+  void _submitOtp() {
+    if (_pendingStatus != null || !_needsOtp) return;
+    final code = _otp.text.trim();
+    if (code.isEmpty) {
+      setState(() => _error = '请输入 UniVPN 验证码。');
+      return;
+    }
+    _otp.clear();
+    _run('connecting', () => widget.submitOtp!(widget.index, code));
+  }
+
+  Future<void> _run(
+    String pendingStatus,
+    Future<String?> Function() submit,
+  ) async {
+    setState(() {
+      _pendingStatus = pendingStatus;
+      _error = null;
+    });
+    final error = await submit();
+    if (!mounted) return;
+    setState(() {
+      _error = error;
+      // 命令已受理时，等下一次快照再恢复操作，避免旧状态重复提交。
+      _awaitingSnapshot = error == null;
+      if (error != null) _pendingStatus = null;
+    });
+  }
+
   Widget _field(String label, String? value) => Row(
     children: [
       Expanded(child: SelectableText('$label：${value ?? '未填写'}')),
@@ -131,57 +391,139 @@ class _SavedUniVpnSitesState extends State<_SavedUniVpnSites> {
     ],
   );
 
-  Future<void> _edit(int index, String? username) async {
-    final save = widget.saveUsername!;
-    final saved = await showDialog<bool>(
-      context: context,
-      barrierDismissible: false,
-      builder: (_) => _UniVpnUsernameEditor(
-        username: username,
-        submit: (value) => save(index, value),
-      ),
-    );
-    if (saved != true || !mounted) return;
-    // 从保存后的桥接快照刷新详情，避免沿用编辑前的值。
-    await WidgetsBinding.instance.endOfFrame;
-    if (mounted) setState(() {});
-  }
+  Widget _privateField({
+    required Key key,
+    required String label,
+    required TextEditingController controller,
+    required VoidCallback submit,
+    bool autofocus = false,
+  }) => TextField(
+    key: key,
+    controller: controller,
+    autofocus: autofocus,
+    obscureText: true,
+    autocorrect: false,
+    enableSuggestions: false,
+    enableIMEPersonalizedLearning: false,
+    autofillHints: null,
+    keyboardType: TextInputType.visiblePassword,
+    textInputAction: TextInputAction.done,
+    onSubmitted: (_) => submit(),
+    decoration: InputDecoration(labelText: label),
+  );
 
   @override
   Widget build(BuildContext context) {
-    final gateways = widget.readGateways();
-    return AlertDialog(
-      scrollable: true,
-      insetPadding: const EdgeInsets.symmetric(horizontal: 18, vertical: 18),
-      title: Text('已保存的 UniVPN 站点（${gateways.length}）'),
-      content: SizedBox(
-        width: 500,
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            const Text(_uniVpnSavedStatus),
-            const SizedBox(height: 6),
-            const Text('只保存网关、端口和用户名，不导入密码或证书。UniVPN 配置里没有用户名时，可以在这里补填。'),
-            for (final (index, gateway) in gateways.indexed) ...[
-              const Divider(),
-              _field('网关', gateway['host'] as String),
-              _field('端口', '${gateway['port']}'),
-              _field('用户名', gateway['username'] as String?),
-              TextButton(
-                key: ValueKey('edit-univpn-$index'),
-                onPressed: widget.saveUsername == null
-                    ? null
-                    : () => _edit(index, gateway['username'] as String?),
-                child: Text(gateway['username'] == null ? '补充用户名' : '编辑用户名'),
+    final host = widget.gateway['host'] as String;
+    final username = widget.gateway['username'] as String?;
+    final hasUsername = username?.trim().isNotEmpty ?? false;
+    final pending = _pendingStatus != null;
+    final address = _connection?['virtualAddress'] as String?;
+    final status = switch (_pendingStatus ?? _status) {
+      null || 'disconnected' => _uniVpnSavedStatus,
+      'connecting' => '正在认证网关…',
+      'waitingOtp' => '网关需要验证码',
+      'disconnecting' => '正在断开网关…',
+      'authenticated' when _authenticated => '已认证 · 网关隧道已建立',
+      'failed' => '网关连接失败',
+      _ => '正在等待网关状态…',
+    };
+    final error =
+        _error ??
+        (!pending && !_showCredentials
+            ? (_connection?['error'] as String?)
+            : null);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        _field('网关', host),
+        _field('端口', '${widget.gateway['port']}'),
+        _field('用户名', hasUsername ? username : null),
+        if (widget.gateway['policy'] case final String policy)
+          _field('规则出口', policy),
+        Semantics(liveRegion: true, child: Text(status)),
+        if (_authenticated && !pending && address != null)
+          Text('隧道虚拟地址：$address'),
+        if (_showCredentials) ...[
+          const SizedBox(height: 8),
+          _privateField(
+            key: ValueKey('univpn-secret-${widget.index}'),
+            label: '本次密码',
+            controller: _secret,
+            submit: _connect,
+            autofocus: true,
+          ),
+          ExpansionTile(
+            tilePadding: EdgeInsets.zero,
+            expandedCrossAxisAlignment: CrossAxisAlignment.stretch,
+            title: const Text('高级设置'),
+            children: [
+              const Text('默认使用网关地址。TLS 服务名须与网关证书匹配。'),
+              const SizedBox(height: 8),
+              TextField(
+                controller: _domain,
+                decoration: const InputDecoration(labelText: '认证域'),
+              ),
+              const SizedBox(height: 8),
+              TextField(
+                controller: _tlsName,
+                decoration: const InputDecoration(labelText: 'TLS 服务名'),
               ),
             ],
+          ),
+        ],
+        if (_needsOtp && !pending && widget.submitOtp != null) ...[
+          const SizedBox(height: 8),
+          _privateField(
+            key: ValueKey('univpn-otp-${widget.index}'),
+            label: '验证码',
+            controller: _otp,
+            submit: _submitOtp,
+          ),
+        ],
+        if (error != null) ...[
+          const SizedBox(height: 8),
+          _Notice(error, warning: true),
+        ],
+        const SizedBox(height: 4),
+        Wrap(
+          spacing: 6,
+          runSpacing: 4,
+          children: [
+            if (_showCredentials) ...[
+              TextButton(
+                onPressed: _cancelCredentials,
+                child: const Text('取消'),
+              ),
+              FilledButton(onPressed: _connect, child: const Text('开始认证')),
+            ] else ...[
+              TextButton(
+                key: ValueKey('edit-univpn-${widget.index}'),
+                onPressed: _canStart && !pending ? widget.edit : null,
+                child: Text(hasUsername ? '编辑用户名' : '补充用户名'),
+              ),
+              if (_canStart && !pending && widget.connect != null)
+                FilledButton(
+                  onPressed: hasUsername ? _openCredentials : null,
+                  child: const Text('连接网关'),
+                ),
+              if (_needsOtp && !pending && widget.submitOtp != null)
+                FilledButton(onPressed: _submitOtp, child: const Text('提交验证码')),
+              if (!_canStart && widget.disconnect != null)
+                OutlinedButton(
+                  onPressed: pending || _status == 'disconnecting'
+                      ? null
+                      : () {
+                          _otp.clear();
+                          _run(
+                            'disconnecting',
+                            () => widget.disconnect!(widget.index),
+                          );
+                        },
+                  child: const Text('断开网关'),
+                ),
+            ],
           ],
-        ),
-      ),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.pop(context),
-          child: const Text('关闭'),
         ),
       ],
     );
@@ -209,11 +551,12 @@ class _UniVpnUsernameEditorState extends State<_UniVpnUsernameEditor> {
   }
 
   Future<void> _save() async {
+    final value = username.text.trim();
     setState(() => saving = true);
-    final failure = await widget.submit(username.text.trim());
+    final failure = await widget.submit(value);
     if (!mounted) return;
     if (failure == null) {
-      Navigator.pop(context, true);
+      Navigator.pop(context, value);
     } else {
       setState(() {
         saving = false;

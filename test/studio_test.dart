@@ -535,7 +535,7 @@ void main() {
     await tester.tap(find.byKey(const ValueKey('connection-tab-live')));
     await tester.pumpAndSettle();
     expect(find.text('暂时无法读取代理核心的连接'), findsOneWidget);
-    expect(find.textContaining('分别访问 api.ipify.org'), findsOneWidget);
+    expect(find.textContaining('Cloudflare trace'), findsOneWidget);
     expect(actions, isEmpty);
     final check = find.text('检测入口连接');
     await tester.ensureVisible(check);
@@ -609,7 +609,7 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('running Clash import waits for apply; core stays locked', (
+  testWidgets('running Clash import waits for apply without an external core', (
     tester,
   ) async {
     final state = sample('running')
@@ -635,19 +635,150 @@ void main() {
           .onPressed,
       isNotNull,
     );
-    expect(
-      tester
-          .widget<OutlinedButton>(find.widgetWithText(OutlinedButton, '选择核心'))
-          .onPressed,
-      isNull,
-    );
-    expect(find.textContaining('更换核心需要先停止代理'), findsOneWidget);
+    expect(find.text('选择核心'), findsNothing);
+    expect(find.text('分流与接入'), findsOneWidget);
+    expect(find.textContaining('尚未确认系统流量进入本应用'), findsOneWidget);
     await tester.ensureVisible(find.text('确认导入'));
     await tester.tap(find.text('确认导入'));
     await tester.pumpAndSettle();
     expect(actions, ['confirmClashImport']);
     expect(find.text('分流规则'), findsOneWidget);
     expect(find.text('保存并应用'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('policy groups keep DIRECT and apply changes while running', (
+    tester,
+  ) async {
+    const groupName = '一个用于检查窄屏截断和完整提示的超长策略组名称';
+    const outlet = '一个用于检查窄屏菜单宽度的非常长的备用代理出口名称';
+    final group = <String, dynamic>{
+      'name': groupName,
+      'options': ['DIRECT', outlet],
+      'selected': 'DIRECT',
+    };
+    final state = sample('running')
+      ..['policyGroups'] = <Json>[
+        group,
+        {
+          'name': '办公策略',
+          'options': ['DIRECT', '办公出口'],
+          'selected': '办公出口',
+        },
+      ];
+    final actions = <Json>[];
+    await show(
+      tester,
+      state,
+      page: 3,
+      size: const Size(320, 568),
+      command: (name, [args = const {}]) async {
+        actions.add({'command': name, ...args});
+        if (name == 'setPolicySelection') {
+          group['selected'] = args['policy'];
+          state['policySelectionDirty'] = true;
+        } else if (name == 'apply') {
+          state['policySelectionDirty'] = false;
+          if (actions.length == 2) {
+            state['pendingChanges'] = true;
+            return '新配置校验失败，原代理继续运行。';
+          }
+          state['pendingChanges'] = false;
+        }
+        return null;
+      },
+    );
+    final choice = find.byKey(const ValueKey('policy-group-$groupName'));
+    String? selected() => tester.widget<DropdownButton<String>>(choice).value;
+    expect(selected(), 'DIRECT');
+    expect(find.text('直连·使用本机出口'), findsWidgets);
+    expect(find.byTooltip(groupName), findsOneWidget);
+    expect(find.byKey(const ValueKey('policy-group-办公策略')), findsOneWidget);
+    expect(actions, isEmpty);
+
+    await tester.ensureVisible(choice);
+    await tester.tap(choice);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text(outlet).last);
+    await tester.pumpAndSettle();
+    expect(selected(), outlet);
+    expect(find.byTooltip(outlet), findsWidgets);
+    final apply = find.byKey(const ValueKey('apply-changes'));
+    expect(apply, findsOneWidget);
+    expect(find.text('待应用选择'), findsOneWidget);
+    await tester.tap(apply);
+    await tester.pumpAndSettle();
+    expect(find.text('待应用选择'), findsOneWidget);
+    expect(apply, findsOneWidget);
+    await tester.tap(apply);
+    await tester.pumpAndSettle();
+    expect(actions, [
+      {'command': 'setPolicySelection', 'group': groupName, 'policy': outlet},
+      {'command': 'apply'},
+      {'command': 'apply'},
+    ]);
+    expect(find.text('停止代理'), findsOneWidget);
+    expect(apply, findsNothing);
+    expect(find.text('待应用选择'), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('policy groups show defaults and save stopped selections', (
+    tester,
+  ) async {
+    final defaultGroup = <String, dynamic>{
+      'name': '办公策略',
+      'options': ['办公出口', 'DIRECT'],
+      'selected': null,
+    };
+    final state = sample('ready')
+      ..['policyGroups'] = <Json>[
+        defaultGroup,
+        {'name': '订阅策略', 'options': <String>[], 'selected': null},
+      ];
+    final actions = <Json>[];
+    await show(
+      tester,
+      state,
+      page: 3,
+      command: (name, [args = const {}]) async {
+        actions.add({'command': name, ...args});
+        if (name == 'setPolicySelection') {
+          defaultGroup['selected'] = args['policy'];
+          state['policySelectionDirty'] = true;
+        } else if (name == 'saveRules') {
+          state['policySelectionDirty'] = false;
+        }
+        return null;
+      },
+    );
+
+    final choice = find.byKey(const ValueKey('policy-group-办公策略'));
+    final empty = find.byKey(const ValueKey('policy-group-订阅策略'));
+    final save = find.byKey(const ValueKey('save-policy-selection'));
+    expect(tester.widget<DropdownButton<String>>(choice).value, isNull);
+    expect(find.text('默认：首项（办公出口）'), findsOneWidget);
+    expect(find.text('请先校验配置以加载出口'), findsOneWidget);
+    expect(tester.widget<DropdownButton<String>>(empty).onChanged, isNull);
+    expect(actions, isEmpty);
+    expect(save, findsNothing);
+
+    await tester.ensureVisible(choice);
+    await tester.tap(choice);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('直连·使用本机出口').last);
+    await tester.pumpAndSettle();
+    expect(find.text('待保存选择'), findsOneWidget);
+    expect(find.byKey(const ValueKey('apply-changes')), findsNothing);
+    await tester.ensureVisible(save);
+    await tester.tap(save);
+    await tester.pumpAndSettle();
+    expect(actions, [
+      {'command': 'setPolicySelection', 'group': '办公策略', 'policy': 'DIRECT'},
+      {'command': 'saveRules'},
+    ]);
+    expect(find.text('待保存选择'), findsNothing);
+    expect(save, findsNothing);
     expect(tester.takeException(), isNull);
   });
 
@@ -739,8 +870,8 @@ void main() {
       );
 
       await showAddresses();
-      expect(find.textContaining('默认浏览器不会自动接入'), findsOneWidget);
-      expect(find.textContaining('不能证明浏览器已接入'), findsOneWidget);
+      expect(find.textContaining('目标应用需填写代理地址'), findsOneWidget);
+      expect(find.textContaining('实际使用的规则和出口可在「连接」核对'), findsOneWidget);
       expect(find.textContaining('DIRECT（直连）'), findsOneWidget);
       final defaultCheck = find.byKey(const ValueKey('check-exit-default'));
       final appCheck = find.byKey(const ValueKey('check-exit-mstsc.exe'));
@@ -774,7 +905,7 @@ void main() {
       expect(find.text('正在检测出口 IP…'), findsNothing);
       expect(find.text('最近检测 · mstsc.exe'), findsOneWidget);
       expect(find.text('所选入口的出口 IP：2001:db8::1'), findsOneWidget);
-      expect(find.text('本机当前网络 IP：2001:db8::1'), findsOneWidget);
+      expect(find.text('本机公网 IP：2001:db8::1'), findsOneWidget);
       expect(find.text('入口 IP 与本机 IP 相同。'), findsOneWidget);
       expect(find.text('检测时间：12:00:00'), findsOneWidget);
 
@@ -783,12 +914,65 @@ void main() {
         ..['error'] = '代理入口：检测超时或已取消';
       await showAddresses();
       expect(find.text('所选入口的出口 IP：未取得'), findsOneWidget);
-      expect(find.text('本机当前网络 IP：2001:db8::1'), findsOneWidget);
+      expect(find.text('本机公网 IP：2001:db8::1'), findsOneWidget);
       expect(find.text('代理入口：检测超时或已取消'), findsOneWidget);
       expect(find.text('入口 IP 与本机 IP 相同。'), findsNothing);
       expect(tester.takeException(), isNull);
     },
   );
+
+  testWidgets('local network can be checked before a proxy is configured', (
+    tester,
+  ) async {
+    final state = sample('empty')
+      ..['network'] = {
+        'localAddresses': [
+          {'name': '测试接口', 'address': '192.0.2.10'},
+        ],
+        'issue': null,
+      };
+    final actions = <String>[];
+    Future<void> render() => show(
+      tester,
+      state,
+      page: 1,
+      size: const Size(320, 640),
+      command: (name, [args = const {}]) async {
+        actions.add(name);
+        return null;
+      },
+    );
+    await render();
+    expect(find.text('测试接口：192.0.2.10'), findsOneWidget);
+    expect(actions, isEmpty);
+    final check = find.byKey(const ValueKey('check-local-network'));
+    await tester.ensureVisible(check);
+    await tester.tap(check);
+    await tester.pumpAndSettle();
+    expect(actions, ['checkNetwork']);
+    state['checkingExit'] = true;
+    await render();
+    expect(tester.widget<OutlinedButton>(check).onPressed, isNull);
+    state
+      ..['checkingExit'] = false
+      ..['exitCheck'] = {
+        'entry': '本机网络',
+        'proxyIp': null,
+        'localIp': '203.0.113.10',
+        'proxySource': null,
+        'localSource': 'https://www.cloudflare.com/cdn-cgi/trace',
+        'error': null,
+        'checkedAt': '12:00:00',
+      };
+    await render();
+    expect(find.text('本机公网 IP：203.0.113.10'), findsOneWidget);
+    expect(
+      find.textContaining('本机检测来源：https://www.cloudflare.com/'),
+      findsOneWidget,
+    );
+    expect(find.textContaining('所选入口的出口 IP：'), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
 
   testWidgets(
     'phone-width navigation and desktop empty state do not overflow',
@@ -831,7 +1015,7 @@ void main() {
     final status = tester.renderObject<RenderParagraph>(find.text('代理已停止'));
     expect(status.didExceedMaxLines, isFalse);
     expect(
-      tester.getSize(find.textContaining('不会修改原配置或接管系统流量')).width,
+      tester.getSize(find.textContaining('原始配置保持不变')).width,
       greaterThan(250),
     );
     await preview(tester, '09-large-text-configuration');
@@ -1021,10 +1205,7 @@ void main() {
       expect(find.text('已保存的 UniVPN 站点（1）'), findsOneWidget);
       final savedSites = find.byType(AlertDialog);
       expect(
-        find.descendant(
-          of: savedSites,
-          matching: find.text('已导入·未连接（当前版本不支持UniVPN连接）'),
-        ),
+        find.descendant(of: savedSites, matching: find.text('网关未连接')),
         findsOneWidget,
       );
       expect(
@@ -1067,7 +1248,7 @@ void main() {
       await tester.ensureVisible(view);
       expect(
         tester.getTopLeft(view).dy,
-        lessThan(tester.getTopLeft(find.text('Mihomo 核心')).dy),
+        lessThan(tester.getTopLeft(find.text('分流与接入')).dy),
       );
       await tester.tap(view);
       await tester.pumpAndSettle();
@@ -1093,4 +1274,32 @@ void main() {
       expect(tester.takeException(), isNull);
     },
   );
+
+  testWidgets('系统分流引导与恢复失败状态分别展示', (tester) async {
+    final state = sample('ready')
+      ..['capture'] = {'mode': 'tun', 'active': false};
+    await show(tester, state);
+    expect(find.textContaining('启动系统分流 → 在目标应用访问'), findsOneWidget);
+    expect(find.textContaining('在应用中填入代理地址'), findsNothing);
+
+    state
+      ..['running'] = true
+      ..['capture'] = {'mode': 'tun', 'active': true}
+      ..['records'] = [];
+    await show(tester, state);
+    expect(find.text('系统分流中'), findsOneWidget);
+    expect(find.textContaining('请在目标应用重新发起连接'), findsOneWidget);
+    expect(find.text('复制默认代理地址'), findsNothing);
+    await preview(tester, '10-system-routing-feedback');
+
+    state
+      ..['running'] = false
+      ..['recoveryIssue'] = '网络恢复未确认，请重新打开应用检查。'
+      ..['canStart'] = false;
+    await show(tester, state);
+    expect(find.text('网络恢复待确认'), findsWidgets);
+    expect(find.textContaining('网络恢复未确认'), findsWidgets);
+    expect(tester.takeException(), isNull);
+    await preview(tester, '11-recovery-status');
+  });
 }

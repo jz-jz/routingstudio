@@ -26,6 +26,15 @@ namespace RoutingStudio
             };
             if (data == null || data.Applications == null)
                 throw new InvalidDataException("工作区设置文件格式有误。");
+            if (data.PolicySelections == null || data.PolicySelections.Values.Any(selection =>
+                selection?.Imported == null || selection.Saved == null))
+                throw new InvalidDataException("工作区策略组选择格式有误。");
+            foreach (var choices in data.PolicySelections.Values)
+                foreach (var entry in choices.Imported.Concat(choices.Saved))
+                {
+                    NativeRoutingPlan.ValidatePolicyName(entry.Key);
+                    NativeRoutingPlan.ValidatePolicyName(entry.Value);
+                }
 
             var ports = new HashSet<int>();
             if (data.DefaultPort != 0 && (!ValidPort(data.DefaultPort) || !ports.Add(data.DefaultPort)))
@@ -39,15 +48,57 @@ namespace RoutingStudio
                 applications.Add(entry.Key, entry.Value);
             }
             data.Applications = applications;
+            if (data.CaptureMode is not ("tun" or "manual"))
+                throw new InvalidDataException("工作区流量接入模式无效。");
         }
 
         internal string ProfilePath { get { return data.ProfilePath; } set { data.ProfilePath = value; } }
         internal string ProfileFingerprint { get => data.ProfileFingerprint; set => data.ProfileFingerprint = value; }
         internal string ClashSubscriptionName { get => data.ClashSubscriptionName; set => data.ClashSubscriptionName = value; }
-        internal string CorePath { get { return data.CorePath; } set { data.CorePath = value; } }
         internal string RulesPath { get { return data.RulesPath; } set { data.RulesPath = value; } }
         internal string DefaultRulesPath => Path.Combine(Path.GetDirectoryName(path), "rules.json");
         internal bool UniVpnAutoImport => data.UniVpnAutoImport;
+        internal string CaptureMode => data.CaptureMode;
+
+        internal Dictionary<string, string> PolicyChoices(string fingerprint)
+        {
+            var choices = new Dictionary<string, string>(StringComparer.Ordinal);
+            if (fingerprint == null || !data.PolicySelections.TryGetValue(fingerprint, out var selection))
+                return choices;
+            foreach (var pair in selection.Imported.Concat(selection.Saved))
+                choices[NativeRoutingPlan.ValidatePolicyName(pair.Key)] = NativeRoutingPlan.ValidatePolicyName(pair.Value);
+            return choices;
+        }
+
+        internal void ImportPolicyChoices(string fingerprint, IReadOnlyDictionary<string, string> imported)
+        {
+            if (fingerprint == null || imported == null) return;
+            var existing = data.PolicySelections.GetValueOrDefault(fingerprint) ?? new();
+            data.PolicySelections[fingerprint] = new()
+            {
+                Imported = new(imported, StringComparer.Ordinal),
+                Saved = existing.Saved
+            };
+        }
+
+        internal void SavePolicyChoices(string fingerprint, IReadOnlyDictionary<string, string> changes)
+        {
+            SettingsData updated = data.Copy();
+            var existing = updated.PolicySelections.GetValueOrDefault(fingerprint) ?? new();
+            var saved = new Dictionary<string, string>(existing.Saved, StringComparer.Ordinal);
+            foreach (var pair in changes) saved[pair.Key] = pair.Value;
+            updated.PolicySelections[fingerprint] = new() { Imported = existing.Imported, Saved = saved };
+            Save(updated);
+        }
+
+        internal void SetCaptureMode(string mode)
+        {
+            if (mode is not ("tun" or "manual"))
+                throw new InvalidDataException("请选择系统分流或仅本地入口。");
+            SettingsData updated = data.Copy();
+            updated.CaptureMode = mode;
+            Save(updated);
+        }
         internal UniVpnGateway[] UniVpnGateways => data.UniVpnGateways ?? Array.Empty<UniVpnGateway>();
 
         internal void SaveUniVpn(UniVpnGateway[] gateways, bool autoImport, bool preserveMissingUsername = true)
@@ -192,22 +243,30 @@ namespace RoutingStudio
         private static bool ValidPort(int port) { return port >= 1024 && port <= 65535; }
     }
 
+    internal sealed class SavedPolicyChoices
+    {
+        public Dictionary<string, string> Imported { get; set; } = new(StringComparer.Ordinal);
+        public Dictionary<string, string> Saved { get; set; } = new(StringComparer.Ordinal);
+    }
+
     internal sealed class SettingsData
     {
         public string ProfilePath { get; set; }
         public string ProfileFingerprint { get; set; }
-        public string CorePath { get; set; }
         public string RulesPath { get; set; }
         public int DefaultPort { get; set; }
         public Dictionary<string, int> Applications { get; set; }
         public bool UniVpnAutoImport { get; set; }
         public string ClashSubscriptionName { get; set; }
         public UniVpnGateway[] UniVpnGateways { get; set; }
+        public Dictionary<string, SavedPolicyChoices> PolicySelections { get; set; } = new(StringComparer.Ordinal);
+        public string CaptureMode { get; set; } = "tun";
 
         internal SettingsData Copy()
         {
             var copy = (SettingsData)MemberwiseClone();
             copy.Applications = new Dictionary<string, int>(Applications, StringComparer.OrdinalIgnoreCase);
+            copy.PolicySelections = new Dictionary<string, SavedPolicyChoices>(PolicySelections, StringComparer.Ordinal);
             return copy;
         }
     }

@@ -1,0 +1,880 @@
+using System.Diagnostics;
+using System.Globalization;
+using System.Net;
+using System.Runtime.ExceptionServices;
+using System.Runtime.InteropServices;
+using System.Runtime.InteropServices.ComTypes;
+using System.Runtime.Versioning;
+using System.Security.AccessControl;
+using System.Security.Cryptography;
+using System.Security.Principal;
+using System.Text.Json;
+using Microsoft.Win32;
+using Microsoft.Win32.SafeHandles;
+
+namespace RoutingStudio;
+
+internal sealed partial class SystemProxyLease : IDisposable
+{
+    const string RecoveryFile = "system-proxy-lease.bin";
+    const string FirewallRulePrefix = "RoutingStudio.TUN.";
+    const int RecoveryVersion = 1;
+    const int MaxRecoveryBytes = 256 * 1024;
+    const uint Direct = 1, Manual = 2, AutoConfig = 4, AutoDetect = 8;
+    const uint ManualFlags = Direct | Manual, AutoFlags = AutoConfig | AutoDetect;
+    const uint FlagsOption = 1, ServerOption = 2, BypassOption = 3, PacOption = 4, FlagsUiOption = 10;
+    const uint PerConnectionOption = 75, SettingsChangedOption = 39, RefreshOption = 37;
+    const uint ProcessQueryLimitedAndSynchronize = 0x00101000;
+    const uint DpapiNoUi = 1, ReplaceWriteThrough = 9;
+    const int InvalidParameter = 87, InvalidInternetOption = 12009;
+    static readonly TimeSpan WatchdogStartTimeout = TimeSpan.FromSeconds(8);
+    static readonly TimeSpan MutexTimeout = TimeSpan.FromSeconds(15);
+    static readonly TimeSpan FirewallCrashRecheckDelay = TimeSpan.FromSeconds(1);
+
+    readonly string journalPath;
+    readonly string mutexName;
+    readonly Guid id;
+    readonly Process watchdog;
+    EventWaitHandle stop;
+
+    internal sealed record FirewallRuleFingerprint(string Name, string ApplicationName, string LocalAddresses,
+        string RemoteAddresses, string LocalPorts, int Protocol, int Direction, int Action, int Profiles, bool Enabled)
+    {
+        public override string ToString() => nameof(FirewallRuleFingerprint);
+    }
+
+    sealed record Settings(uint Flags, string Server, string Bypass, string Pac)
+    {
+        public override string ToString() => nameof(Settings);
+    }
+
+    sealed record Journal(int Version, Guid Id, int OwnerPid, long OwnerStart, int Port, Settings Before,
+        FirewallRuleFingerprint[] FirewallRules = null)
+    {
+        // Before 为 null 时只守护已登记的资源，还未授权写入 WinINet。
+        public override string ToString() => nameof(Journal);
+    }
+
+    SystemProxyLease(string journalPath, string mutexName, Guid id, EventWaitHandle stop, Process watchdog)
+    {
+        this.journalPath = journalPath;
+        this.mutexName = mutexName;
+        this.id = id;
+        this.stop = stop;
+        this.watchdog = watchdog;
+    }
+
+    internal static SystemProxyLease Acquire(int loopbackPort, string recoveryDirectory, Func<Guid, Process> startWatchdog,
+        CancellationToken cancellation = default, Func<bool> captureAlive = null)
+    {
+        if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException("系统代理租约仅支持 Windows。");
+        if (loopbackPort is < 1 or > ushort.MaxValue) throw new ArgumentOutOfRangeException(nameof(loopbackPort));
+        ArgumentNullException.ThrowIfNull(startWatchdog);
+        CheckCommit(cancellation, captureAlive);
+        RecoverPrevious(recoveryDirectory, cancellation);
+        var lease = Prepare(recoveryDirectory, startWatchdog, cancellation);
+        try
+        {
+            lease.Apply(loopbackPort, cancellation, captureAlive);
+            return lease;
+        }
+        catch (Exception failure)
+        {
+            try { lease.Dispose(); }
+            catch (Exception cleanup)
+            {
+                throw new AggregateException("系统代理租约申请和恢复均失败。", failure, cleanup);
+            }
+            throw;
+        }
+    }
+
+    // 只发布加密的待登记记录，等同用户的独立监护进程就绪；不读写 WinINet。
+    internal static SystemProxyLease Prepare(string recoveryDirectory, Func<Guid, Process> startWatchdog,
+        CancellationToken cancellation = default)
+    {
+        if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException("网络资源守护仅支持 Windows。");
+        ArgumentNullException.ThrowIfNull(startWatchdog);
+        cancellation.ThrowIfCancellationRequested();
+        string path = JournalPath(recoveryDirectory);
+        string mutex = UserMutexName();
+        return UnderMutex(mutex, () =>
+        {
+            EnsureRecoveryDirectory(path, create: true);
+            if (ReadJournal(path) != null)
+                throw new InvalidOperationException("当前工作区仍有网络资源守护记录，请先确认上次资源已恢复。");
+            int pid = Environment.ProcessId;
+            using var process = OpenProcess(ProcessQueryLimitedAndSynchronize, false, (uint)pid);
+            if (process.IsInvalid) throw LastError("打开系统代理租约所属进程");
+            var pending = new Journal(RecoveryVersion, Guid.NewGuid(), pid, ReadStartTime(process), 0, null, []);
+            using var ready = CreateSignal(pending.Id, "ready");
+            var stop = CreateSignal(pending.Id, "stop");
+            Process watchdog = null;
+            bool prepared = false;
+            try
+            {
+                WriteJournal(path, pending);
+                watchdog = startWatchdog(pending.Id) ??
+                    throw new InvalidOperationException("没有获取到网络资源监护进程。");
+                int signal = WaitHandle.WaitAny([ready, cancellation.WaitHandle], WatchdogStartTimeout);
+                cancellation.ThrowIfCancellationRequested();
+                if (signal != 0 || watchdog.HasExited)
+                    throw new IOException("网络资源监护进程未就绪。");
+                var lease = new SystemProxyLease(path, mutex, pending.Id, stop, watchdog);
+                prepared = true;
+                return lease;
+            }
+            catch (Exception failure)
+            {
+                try { if (ReadJournal(path)?.Id == pending.Id) WriteJournal(path, null); }
+                catch (Exception cleanup)
+                {
+                    throw new AggregateException("网络资源守护启动失败，且未能清除待登记记录。", failure, cleanup);
+                }
+                throw;
+            }
+            finally
+            {
+                if (!prepared)
+                {
+                    try { stop.Set(); }
+                    finally
+                    {
+                        stop.Dispose();
+                        watchdog?.Dispose();
+                    }
+                }
+            }
+        }, cancellation);
+    }
+
+    // 必须在 Rules.Add 前成功返回，确保提交后立即退出也能恢复。
+    internal void RecordFirewall(FirewallRuleFingerprint rule)
+    {
+        if (!ValidFirewallRule(rule)) throw new ArgumentException("无效的本次 TUN 防火墙规则指纹。", nameof(rule));
+        UnderMutex(mutexName, () =>
+        {
+            var journal = ReadOwnedJournal();
+            var rules = journal.FirewallRules ?? [];
+            var existing = rules.SingleOrDefault(item => SameFirewallName(item.Name, rule.Name));
+            if (existing == rule) return true;
+            if (existing != null) throw new InvalidOperationException("同名防火墙规则已登记不同的指纹。");
+            WriteJournal(journalPath, journal with { FirewallRules = [.. rules, rule] });
+            return true;
+        });
+    }
+
+    // 透明接入健康、回环监听可用之后才接管 WinINet。
+    internal void Apply(int loopbackPort, CancellationToken cancellation = default, Func<bool> captureAlive = null)
+    {
+        if (loopbackPort is < 1 or > ushort.MaxValue) throw new ArgumentOutOfRangeException(nameof(loopbackPort));
+        CheckCommit(cancellation, captureAlive);
+        UnderMutex(mutexName, () =>
+        {
+            var journal = ReadOwnedJournal();
+            if (journal.Before != null) throw new InvalidOperationException("系统代理接管已提交。");
+            EnsurePerUserSettings();
+            var before = ReadSettings();
+            var applied = ForLease(before, loopbackPort);
+            CheckCommit(cancellation, captureAlive);
+            WriteJournal(journalPath, journal with { Port = loopbackPort, Before = before });
+            Settings current;
+            try
+            {
+                current = ReadSettings();
+                if (!SameSettings(current, before))
+                    throw new IOException("系统代理设置在申请租约期间发生了变化。");
+                CheckCommit(cancellation, captureAlive);
+                EnsureWatchdog();
+            }
+            catch (Exception failure)
+            {
+                // 尚未调用 WinINet 写入：退回仅守护防火墙的记录。
+                try { WriteJournal(journalPath, journal); }
+                catch (Exception cleanup)
+                {
+                    throw new AggregateException("未提交系统代理，且未能退回待登记记录。", failure, cleanup);
+                }
+                throw;
+            }
+
+            if (WriteSettings(current, applied)) NotifySettingsChanged();
+            if (!SameSettings(ReadSettings(), applied))
+                throw new IOException("Windows 未确认系统代理租约设置。");
+            CheckCommit(cancellation, captureAlive);
+            EnsureWatchdog();
+            return true;
+        }, cancellation);
+    }
+
+    Journal ReadOwnedJournal()
+    {
+        EnsureWatchdog();
+        var journal = ReadJournal(journalPath);
+        if (journal?.Id != id) throw new IOException("网络资源守护记录已变化。");
+        return journal;
+    }
+
+    void EnsureWatchdog()
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref stop) == null, this);
+        if (watchdog.HasExited) throw new IOException("网络资源监护进程已退出。");
+    }
+
+    static void CheckCommit(CancellationToken cancellation, Func<bool> captureAlive)
+    {
+        cancellation.ThrowIfCancellationRequested();
+        if (captureAlive?.Invoke() == false)
+            throw new IOException("系统流量接入已中断，不能提交代理租约。");
+    }
+
+    internal static void RecoverPrevious(string recoveryDirectory) => RecoverPrevious(recoveryDirectory, default);
+
+    static void RecoverPrevious(string recoveryDirectory, CancellationToken cancellation)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        string path = JournalPath(recoveryDirectory);
+        UnderMutex(UserMutexName(), () =>
+        {
+            if (EnsureRecoveryDirectory(path, create: false)) RecoverPreviousRecord(path);
+            return true;
+        }, cancellation);
+    }
+
+    static void RecoverPreviousRecord(string path)
+    {
+        var previous = ReadJournal(path);
+        if (previous == null) return;
+        using var owner = OpenOwner(previous);
+        if (owner != null && !owner.WaitOne(0))
+            throw new InvalidOperationException("当前 Windows 用户已有活动的系统代理租约。");
+        try { Recover(path, previous, ownerExited: true); }
+        catch (Exception error)
+        {
+            throw new AggregateException("上一次系统代理租约未能恢复。", error);
+        }
+    }
+
+    public void Dispose()
+    {
+        var signal = Interlocked.Exchange(ref stop, null);
+        if (signal == null) return;
+        using (signal)
+        {
+            Exception recovery = null;
+            try
+            {
+                if (!UnderMutex(mutexName, () => RecoverIfCurrent(journalPath, id)))
+                    throw new IOException("代理租约恢复记录已变化，无法确认恢复结果。");
+            }
+            catch (Exception error) { recovery = error; }
+            try { signal.Set(); }
+            catch (Exception error) when (recovery != null)
+            {
+                throw new AggregateException("系统代理恢复与监护通知均失败。", recovery, error);
+            }
+            finally { watchdog.Dispose(); }
+            if (recovery != null) ExceptionDispatchInfo.Capture(recovery).Throw();
+        }
+    }
+
+    // 子命令只接收目录和随机 ID。退出码 1 表示恢复失败，保留加密记录供下次处理。
+    internal static int RunWatchdog(string recoveryDirectory, Guid leaseId)
+    {
+        if (!OperatingSystem.IsWindows() || leaseId == Guid.Empty) return 1;
+        try
+        {
+            string path = JournalPath(recoveryDirectory);
+            string mutex = UserMutexName();
+            if (!EnsureRecoveryDirectory(path, create: false)) return 0;
+            var journal = ReadJournal(path);
+            if (journal?.Id != leaseId) return 0;
+            using var owner = OpenOwner(journal);
+            bool ownerExited = owner == null || owner.WaitOne(0);
+            if (!ownerExited && EventWaitHandle.TryOpenExisting(SignalName(leaseId, "stop"), out var stop))
+            {
+                // 打开父进程的真实句柄并核验创建时间，避免 PID 重用导致等错对象。
+                using (stop)
+                {
+                    if (EventWaitHandle.TryOpenExisting(SignalName(leaseId, "ready"), out var ready))
+                        using (ready) ready.Set();
+                    ownerExited = WaitHandle.WaitAny([owner, stop]) == 0;
+                }
+            }
+            UnderMutex(mutex, () => RecoverIfCurrent(path, leaseId, ownerExited));
+            return 0;
+        }
+        catch (Exception)
+        {
+            // 子命令边界只返回状态码，不能把系统代理、PAC 或异常内容写到 IPC/控制台。
+            return 1;
+        }
+    }
+
+    static bool RecoverIfCurrent(string path, Guid id, bool ownerExited = false)
+    {
+        var current = ReadJournal(path);
+        if (current?.Id != id) return false;
+        Recover(path, current, ownerExited);
+        return true;
+    }
+
+    static void Recover(string path, Journal journal, bool ownerExited)
+    {
+        var cleanup = new NetworkCleanup();
+        if (journal.Before != null) cleanup.Try(() => RecoverProxy(journal));
+        if (journal.FirewallRules is { Length: > 0 } firewall)
+        {
+            foreach (var rule in firewall.Reverse()) cleanup.Try(() => RecoverFirewallRule(rule));
+            if (ownerExited)
+            {
+                // 父进程可能在防火墙服务提交最后一次 Rules.Add 时退出。
+                // 崩溃恢复在清空记录之前再检查最后一条；正常停止没有这次等待。
+                Thread.Sleep(FirewallCrashRecheckDelay);
+                cleanup.Try(() => RecoverFirewallRule(firewall[^1]));
+            }
+        }
+        cleanup.ThrowIfFailed("网络资源未能完整恢复。");
+        WriteJournal(path, null);
+    }
+
+    static void RecoverProxy(Journal journal)
+    {
+        EnsurePerUserSettings();
+        var current = ReadSettings();
+        var restored = PlanRestore(journal.Before, ForLease(journal.Before, journal.Port), current);
+        bool wrote = WriteSettings(current, restored, recovering: true);
+        NotifySettingsChanged();
+        if (wrote && !RestoredOwnedFields(current, restored, ReadSettings()))
+            throw new IOException("Windows 未确认本次系统代理字段已恢复。");
+    }
+
+    static bool ValidFirewallRule(FirewallRuleFingerprint rule) => rule?.Name != null &&
+        rule.Name.StartsWith(FirewallRulePrefix, StringComparison.Ordinal) &&
+        Guid.TryParseExact(rule.Name[FirewallRulePrefix.Length..], "N", out Guid nameId) && nameId != Guid.Empty &&
+        !string.IsNullOrEmpty(rule.ApplicationName) && Path.IsPathFullyQualified(rule.ApplicationName) &&
+        IPAddress.TryParse(rule.LocalAddresses, out var local) &&
+        IPAddress.TryParse(rule.RemoteAddresses, out var remote) && local.AddressFamily == remote.AddressFamily &&
+        ushort.TryParse(rule.LocalPorts, NumberStyles.None, CultureInfo.InvariantCulture, out ushort port) && port > 0 &&
+        rule.Protocol is 6 or 17 && rule.Direction == 1 && rule.Action == 1 &&
+        rule.Profiles is > 0 && (rule.Profiles == int.MaxValue || (rule.Profiles & ~7) == 0) && rule.Enabled;
+
+    static bool SameFirewallName(string left, string right) => string.Equals(left, right, StringComparison.OrdinalIgnoreCase);
+
+    static bool MatchesFirewallRule(FirewallRuleFingerprint expected, FirewallRuleFingerprint actual) =>
+        SameFirewallName(expected.Name, actual.Name) &&
+        string.Equals(expected.ApplicationName, actual.ApplicationName, StringComparison.OrdinalIgnoreCase) &&
+        SameFirewallAddress(expected.LocalAddresses, actual.LocalAddresses) &&
+        SameFirewallAddress(expected.RemoteAddresses, actual.RemoteAddresses) &&
+        string.Equals(expected.LocalPorts, actual.LocalPorts, StringComparison.Ordinal) &&
+        expected.Protocol == actual.Protocol && expected.Direction == actual.Direction &&
+        expected.Action == actual.Action && expected.Enabled == actual.Enabled &&
+        (expected.Profiles == actual.Profiles || (expected.Profiles is 7 or int.MaxValue && actual.Profiles is 7 or int.MaxValue));
+
+    static bool SameFirewallAddress(string expected, string actual)
+    {
+        if (string.IsNullOrWhiteSpace(actual)) return false;
+        var parts = actual.Trim().Split('/');
+        if (parts.Length > 2 || !IPAddress.TryParse(parts[0], out var observed) ||
+            !IPAddress.TryParse(expected, out var recorded) || !observed.Equals(recorded))
+            return false;
+        // COM 可能把单地址读回为 /32、全一掩码或 /128；不把地址段当作同一规则。
+        return parts.Length == 1 || (observed.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork
+            ? parts[1] is "32" or "255.255.255.255" : parts[1] == "128");
+    }
+
+    static void RecoverFirewallRule(FirewallRuleFingerprint expected)
+    {
+        if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException("防火墙恢复仅支持 Windows。");
+        dynamic policy = Activator.CreateInstance(Type.GetTypeFromProgID("HNetCfg.FwPolicy2", throwOnError: true));
+        FirewallRules rules = null;
+        try
+        {
+            rules = (FirewallRules)(object)policy.Rules;
+            if (!HasOwnedFirewallRule(rules, expected)) return;
+            try { rules.Remove(expected.Name); }
+            catch (COMException error) when ((uint)error.HResult is 0x80070002 or 0x80070490) { }
+            if (HasOwnedFirewallRule(rules, expected))
+                throw new IOException("Windows 未确认本次 TUN 防火墙规则已移除。");
+        }
+        finally
+        {
+            if (rules != null) Marshal.FinalReleaseComObject(rules);
+            Marshal.FinalReleaseComObject((object)policy);
+        }
+    }
+
+    [SupportedOSPlatform("windows")]
+    static bool HasOwnedFirewallRule(FirewallRules rules, FirewallRuleFingerprint expected)
+    {
+        var iterator = (IEnumVARIANT)rules.NewEnum;
+        var values = new object[1];
+        bool found = false;
+        bool owned = false;
+        try
+        {
+            while (true)
+            {
+                int status = iterator.Next(1, values, IntPtr.Zero);
+                if (status == 1) return owned;
+                if (status != 0) throw SystemError("枚举防火墙规则", status);
+                object item = values[0];
+                try
+                {
+                    dynamic rule = item;
+                    string name = rule.Name;
+                    if (!SameFirewallName(name, expected.Name)) continue;
+                    // Remove 只接受名称；如果出现重名，不能确认它只会移除本次规则。
+                    if (found) return false;
+                    found = true;
+                    int protocol = rule.Protocol;
+                    if (protocol != expected.Protocol || (bool)rule.EdgeTraversal) continue;
+                    string remotePorts = rule.RemotePorts;
+                    if (!string.IsNullOrEmpty(remotePorts) && remotePorts != "*") continue;
+                    owned = MatchesFirewallRule(expected, new FirewallRuleFingerprint(name, (string)rule.ApplicationName,
+                        (string)rule.LocalAddresses, (string)rule.RemoteAddresses, (string)rule.LocalPorts,
+                        protocol, (int)rule.Direction, (int)rule.Action, (int)rule.Profiles, (bool)rule.Enabled));
+                }
+                finally { Marshal.FinalReleaseComObject(item); }
+            }
+        }
+        finally { Marshal.FinalReleaseComObject(iterator); }
+    }
+
+    // 使用 Windows SDK netfw.h 的 INetFwRules 方法顺序，直接取得其 IEnumVARIANT。
+    [ComImport, Guid("9C4C6277-5027-441E-AFAE-CA1F542DA009")]
+    [InterfaceType(ComInterfaceType.InterfaceIsDual)]
+    private interface FirewallRules
+    {
+        int Count { get; }
+        void Add([MarshalAs(UnmanagedType.Interface)] object rule);
+        void Remove([MarshalAs(UnmanagedType.BStr)] string name);
+        [return: MarshalAs(UnmanagedType.Interface)]
+        object Item([MarshalAs(UnmanagedType.BStr)] string name);
+        object NewEnum { [return: MarshalAs(UnmanagedType.IUnknown)] get; }
+    }
+
+    static Settings ForLease(Settings before, int port)
+    {
+        string endpoint = "127.0.0.1:" + port.ToString(CultureInfo.InvariantCulture);
+        return before with { Flags = (before.Flags & ~AutoFlags) | ManualFlags,
+            Server = $"http={endpoint};https={endpoint}", Bypass = "" };
+    }
+
+    static Settings PlanRestore(Settings before, Settings applied, Settings current)
+    {
+        // 新代理地址出现后，旧租约不再改任何字段。标志和绕过列表都依附于当前代理。
+        if (!SameText(current.Server, applied.Server)) return current;
+        bool bypassOwned = SameText(current.Bypass, applied.Bypass);
+        uint flags = current.Flags;
+        if (current.Flags == applied.Flags)
+        {
+            flags = (flags & ~ManualFlags) | (before.Flags & ManualFlags);
+            // 新 PAC 或绕过配置出现时，不重新启用历史自动代理。
+            if (bypassOwned && SameText(current.Pac, applied.Pac))
+                flags = (flags & ~AutoFlags) | (before.Flags & AutoFlags);
+        }
+        return current with { Flags = flags, Server = before.Server, Bypass = bypassOwned ? before.Bypass : current.Bypass };
+    }
+
+    static bool RestoredOwnedFields(Settings prior, Settings planned, Settings observed) =>
+        ((prior.Flags ^ planned.Flags) & (planned.Flags ^ observed.Flags)) == 0 &&
+        (SameText(prior.Server, planned.Server) || SameText(planned.Server, observed.Server)) &&
+        (SameText(prior.Bypass, planned.Bypass) || SameText(planned.Bypass, observed.Bypass));
+
+    static bool SameSettings(Settings left, Settings right) =>
+        left.Flags == right.Flags && SameText(left.Server, right.Server) &&
+        SameText(left.Bypass, right.Bypass) && SameText(left.Pac, right.Pac);
+
+    // WinINet 读取缺失字符串时可返回 null 或空字符串，两者的有效设置相同。
+    static bool SameText(string left, string right) =>
+        string.Equals(left ?? "", right ?? "", StringComparison.Ordinal);
+
+    static string JournalPath(string directory)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(directory);
+        if (!Path.IsPathFullyQualified(directory)) throw new ArgumentException("恢复目录必须是绝对路径。", nameof(directory));
+        string fullPath = Path.GetFullPath(directory);
+        if (fullPath.StartsWith(@"\\", StringComparison.Ordinal))
+            throw new ArgumentException("恢复目录必须位于本地 workspace。", nameof(directory));
+        return Path.Combine(fullPath, RecoveryFile);
+    }
+
+    [SupportedOSPlatform("windows")]
+    static string UserMutexName()
+        => @"Global\RoutingStudio.SystemProxyLease." + UserSid().Value;
+
+    [SupportedOSPlatform("windows")]
+    static SecurityIdentifier UserSid()
+    {
+        using var identity = WindowsIdentity.GetCurrent();
+        return identity.User;
+    }
+
+    static bool EnsureRecoveryDirectory(string path, bool create)
+    {
+        if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException("系统代理租约仅支持 Windows。");
+        var folder = new DirectoryInfo(Path.GetDirectoryName(path));
+        var user = UserSid();
+        if (!folder.Exists)
+        {
+            if (!create) return false;
+            if (folder.Parent?.Exists != true)
+                throw new DirectoryNotFoundException("代理恢复目录的 workspace 父目录不存在。");
+            var security = new DirectorySecurity();
+            SetUserOnlyAcl(security, user, InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit);
+            folder.Create(security);
+        }
+        if ((folder.Attributes & FileAttributes.ReparsePoint) != 0)
+            throw new IOException("代理恢复目录不能使用目录链接。");
+        CheckUserOnlyAcl(folder.GetAccessControl(AccessControlSections.Owner | AccessControlSections.Access), user);
+        return true;
+    }
+
+    [SupportedOSPlatform("windows")]
+    static void SetUserOnlyAcl(FileSystemSecurity security, SecurityIdentifier user, InheritanceFlags inherit)
+    {
+        security.SetOwner(user);
+        security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+        security.AddAccessRule(new FileSystemAccessRule(user, FileSystemRights.FullControl,
+            inherit, PropagationFlags.None, AccessControlType.Allow));
+    }
+
+    [SupportedOSPlatform("windows")]
+    static void CheckUserOnlyAcl(FileSystemSecurity security, SecurityIdentifier user)
+    {
+        var rules = security.GetAccessRules(includeExplicit: true, includeInherited: true, typeof(SecurityIdentifier));
+        if (!security.AreAccessRulesProtected || !user.Equals(security.GetOwner(typeof(SecurityIdentifier))) ||
+            rules.Count != 1 || rules[0] is not FileSystemAccessRule rule ||
+            !user.Equals(rule.IdentityReference) || rule.AccessControlType != AccessControlType.Allow ||
+            rule.FileSystemRights != FileSystemRights.FullControl)
+            throw new UnauthorizedAccessException("代理恢复目录或文件的 ACL 不是当前 Windows 用户专用。");
+    }
+
+    static T UnderMutex<T>(string mutexName, Func<T> action, CancellationToken cancellation = default)
+    {
+        using var mutex = new Mutex(false, mutexName);
+        try
+        {
+            int signal = cancellation.CanBeCanceled
+                ? WaitHandle.WaitAny([mutex, cancellation.WaitHandle], MutexTimeout)
+                : mutex.WaitOne(MutexTimeout) ? 0 : WaitHandle.WaitTimeout;
+            if (signal == 1) cancellation.ThrowIfCancellationRequested();
+            if (signal == WaitHandle.WaitTimeout) throw new TimeoutException("等待系统代理租约锁超时。");
+        }
+        catch (AbandonedMutexException)
+        {
+            // 上一进程在临界区退出；系统已将互斥锁交给当前线程。
+        }
+        try
+        {
+            cancellation.ThrowIfCancellationRequested();
+            return action();
+        }
+        finally { mutex.ReleaseMutex(); }
+    }
+
+    static string SignalName(Guid id, string kind) => $@"Local\RoutingStudio.SystemProxyLease.{id:N}.{kind}";
+
+    static EventWaitHandle CreateSignal(Guid id, string kind)
+    {
+        var result = new EventWaitHandle(false, EventResetMode.ManualReset, SignalName(id, kind), out bool created);
+        if (created) return result;
+        result.Dispose();
+        throw new IOException("系统代理监护信号已被占用。");
+    }
+
+    sealed class ProcessWaitHandle : WaitHandle
+    {
+        internal ProcessWaitHandle(SafeWaitHandle handle) { SafeWaitHandle = handle; }
+    }
+
+    static ProcessWaitHandle OpenOwner(Journal journal)
+    {
+        var process = OpenProcess(ProcessQueryLimitedAndSynchronize, false, (uint)journal.OwnerPid);
+        if (process.IsInvalid)
+        {
+            int error = Marshal.GetLastWin32Error();
+            process.Dispose();
+            if (error == InvalidParameter) return null;
+            throw SystemError("检查系统代理租约所属进程", error);
+        }
+        bool transferred = false;
+        try
+        {
+            if (ReadStartTime(process) != journal.OwnerStart) return null;
+            var wait = new ProcessWaitHandle(process);
+            transferred = true;
+            return wait;
+        }
+        finally { if (!transferred) process.Dispose(); }
+    }
+
+    static long ReadStartTime(SafeWaitHandle process)
+    {
+        if (!GetProcessTimes(process, out long started, out _, out _, out _))
+            throw LastError("读取系统代理租约所属进程的创建时间");
+        return started;
+    }
+
+    static void EnsurePerUserSettings()
+    {
+        if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException("系统代理租约仅支持 Windows。");
+        using var policy = Registry.LocalMachine.OpenSubKey(
+            @"SOFTWARE\Policies\Microsoft\Windows\CurrentVersion\Internet Settings", writable: false);
+        if (policy?.GetValue("ProxySettingsPerUser") is 0)
+            throw new InvalidOperationException("组策略要求使用计算机范围的代理设置，不能申请当前用户租约。");
+    }
+
+    static Settings ReadSettings()
+    {
+        var values = new Option[] { new(FlagsUiOption), new(ServerOption), new(BypassOption), new(PacOption) };
+        int error = QueryOptions(values, out uint failedOption);
+        if (failedOption == 0 && error is InvalidParameter or InvalidInternetOption)
+        {
+            FreeStrings(values);
+            values = [new(FlagsOption), new(ServerOption), new(BypassOption), new(PacOption)];
+            error = QueryOptions(values, out _);
+        }
+        try
+        {
+            if (error != 0) throw SystemError("读取当前用户 WinINet 代理设置", error);
+            return new(values[0].Value.Number, Marshal.PtrToStringUni(values[1].Value.Text),
+                Marshal.PtrToStringUni(values[2].Value.Text), Marshal.PtrToStringUni(values[3].Value.Text));
+        }
+        finally { FreeStrings(values); }
+    }
+
+    static int QueryOptions(Option[] values, out uint failedOption)
+    {
+        var pin = GCHandle.Alloc(values, GCHandleType.Pinned);
+        try
+        {
+            var list = new OptionList(values.Length, pin.AddrOfPinnedObject());
+            uint size = list.Size;
+            bool ok = InternetQueryOptionW(IntPtr.Zero, PerConnectionOption, ref list, ref size);
+            int error = ok ? 0 : Marshal.GetLastWin32Error();
+            failedOption = list.OptionError;
+            return error;
+        }
+        finally { pin.Free(); }
+    }
+
+    static void FreeStrings(Option[] values)
+    {
+        for (int i = 1; i < values.Length; i++)
+            if (values[i].Value.Text != IntPtr.Zero) GlobalFree(values[i].Value.Text);
+    }
+
+    static bool WriteSettings(Settings current, Settings next, bool recovering = false)
+    {
+        var values = new List<Option>(3);
+        try
+        {
+            // 应用时先写自有服务器以识别归属；恢复时最后释放它。
+            if (current.Flags != next.Flags && recovering) values.Add(new(FlagsOption, next.Flags));
+            if (!recovering && !SameText(current.Server, next.Server)) values.Add(new(ServerOption, next.Server));
+            if (!SameText(current.Bypass, next.Bypass)) values.Add(new(BypassOption, next.Bypass));
+            if (recovering && !SameText(current.Server, next.Server)) values.Add(new(ServerOption, next.Server));
+            if (current.Flags != next.Flags && !recovering) values.Add(new(FlagsOption, next.Flags));
+            if (values.Count == 0) return false;
+            var options = values.ToArray();
+            var pin = GCHandle.Alloc(options, GCHandleType.Pinned);
+            try
+            {
+                var list = new OptionList(options.Length, pin.AddrOfPinnedObject());
+                if (!InternetSetOptionsW(IntPtr.Zero, PerConnectionOption, ref list, list.Size))
+                    throw LastError("写入当前用户 WinINet 代理设置");
+                return true;
+            }
+            finally { pin.Free(); }
+        }
+        finally
+        {
+            foreach (var item in values)
+                if (item.Id != FlagsOption && item.Value.Text != IntPtr.Zero)
+                    Marshal.ZeroFreeGlobalAllocUnicode(item.Value.Text);
+        }
+    }
+
+    static void NotifySettingsChanged()
+    {
+        if (!InternetSetOptionW(IntPtr.Zero, SettingsChangedOption, IntPtr.Zero, 0))
+            throw LastError("通知 WinINet 代理设置变更");
+        if (!InternetSetOptionW(IntPtr.Zero, RefreshOption, IntPtr.Zero, 0))
+            throw LastError("刷新 WinINet 代理设置");
+    }
+
+    static Journal ReadJournal(string path)
+    {
+        if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException("系统代理租约仅支持 Windows。");
+        FileStream stream;
+        try
+        {
+            RefuseFileLink(path);
+            stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+        }
+        catch (FileNotFoundException) { return null; }
+        catch (DirectoryNotFoundException) { return null; }
+        using (stream)
+        {
+            CheckUserOnlyAcl(stream.GetAccessControl(), UserSid());
+            if (stream.Length == 0) return null;
+            if (stream.Length > MaxRecoveryBytes) throw InvalidJournal();
+            var encrypted = new byte[(int)stream.Length];
+            stream.ReadExactly(encrypted);
+            var plain = TransformDpapi(encrypted, protect: false);
+            try { return DecodeJournal(plain); }
+            finally { CryptographicOperations.ZeroMemory(plain); }
+        }
+    }
+
+    static Journal DecodeJournal(ReadOnlySpan<byte> plain)
+    {
+        Journal data;
+        try { data = JsonSerializer.Deserialize<Journal>(plain); }
+        catch (JsonException) { throw InvalidJournal(); }
+        if (data == null || data.Version != RecoveryVersion || data.Id == Guid.Empty ||
+            data.OwnerPid <= 0 || data.OwnerStart <= 0 || data.Port is < 0 or > ushort.MaxValue ||
+            (data.Port == 0 && (data.Before != null || data.FirewallRules == null)) ||
+            (data.FirewallRules is { } firewall && (firewall.Any(rule => !ValidFirewallRule(rule)) ||
+                firewall.Select(rule => rule.Name).Distinct(StringComparer.OrdinalIgnoreCase).Count() != firewall.Length)))
+            throw InvalidJournal();
+        return data;
+    }
+
+    static void WriteJournal(string path, Journal data)
+    {
+        if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException("系统代理租约仅支持 Windows。");
+        byte[] encrypted = [];
+        if (data != null)
+        {
+            var plain = JsonSerializer.SerializeToUtf8Bytes(data);
+            try { encrypted = TransformDpapi(plain, protect: true); }
+            finally { CryptographicOperations.ZeroMemory(plain); }
+        }
+        string stage = path + ".next";
+        var user = UserSid();
+        var security = new FileSecurity();
+        SetUserOnlyAcl(security, user, InheritanceFlags.None);
+        // 同一目录内发布，确保监护进程只见完整记录；落盘内容只有加密数据或空标记。
+        try { RefuseFileLink(stage); }
+        catch (FileNotFoundException) { }
+        using (var stream = new FileInfo(stage).Create(FileMode.OpenOrCreate, FileSystemRights.FullControl,
+            FileShare.None, bufferSize: 4096, FileOptions.WriteThrough, security))
+        {
+            CheckUserOnlyAcl(stream.GetAccessControl(), user);
+            stream.SetLength(0);
+            stream.Write(encrypted);
+            stream.Flush(flushToDisk: true);
+        }
+        if (!MoveFileExW(stage, path, ReplaceWriteThrough)) throw LastError("发布系统代理恢复记录");
+    }
+
+    static void RefuseFileLink(string path)
+    {
+        if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
+            throw new IOException("代理恢复记录不能使用文件链接。");
+    }
+
+    static byte[] TransformDpapi(byte[] bytes, bool protect)
+    {
+        if (bytes.Length is 0 or > MaxRecoveryBytes) throw InvalidJournal();
+        var pin = GCHandle.Alloc(bytes, GCHandleType.Pinned);
+        DataBlob output = default;
+        try
+        {
+            var input = new DataBlob { Size = bytes.Length, Data = pin.AddrOfPinnedObject() };
+            // 未设置 LOCAL_MACHINE，DPAPI 使用当前 Windows 用户；禁止弹出 UI。
+            bool ok = protect
+                ? CryptProtectData(ref input, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, DpapiNoUi, out output)
+                : CryptUnprotectData(ref input, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, DpapiNoUi, out output);
+            if (!ok) throw LastError("处理 DPAPI 系统代理恢复记录");
+            if (output.Size is <= 0 or > MaxRecoveryBytes) throw InvalidJournal();
+            var result = new byte[output.Size];
+            Marshal.Copy(output.Data, result, 0, result.Length);
+            return result;
+        }
+        finally
+        {
+            pin.Free();
+            if (output.Data != IntPtr.Zero)
+            {
+                if (!protect && output.Size is > 0 and <= MaxRecoveryBytes)
+                    Marshal.Copy(new byte[output.Size], 0, output.Data, output.Size);
+                LocalFree(output.Data);
+            }
+        }
+    }
+
+    static InvalidDataException InvalidJournal() => new("系统代理恢复记录无效。");
+    static IOException LastError(string operation) => SystemError(operation, Marshal.GetLastWin32Error());
+    static IOException SystemError(string operation, int error) => new($"{operation}失败（Windows 错误 {error}）。");
+
+    [StructLayout(LayoutKind.Explicit)]
+    struct OptionValue
+    {
+        [FieldOffset(0)] internal uint Number;
+        [FieldOffset(0)] internal IntPtr Text;
+        [FieldOffset(0)] internal System.Runtime.InteropServices.ComTypes.FILETIME Time;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct Option
+    {
+        internal uint Id;
+        internal OptionValue Value;
+        internal Option(uint id) { Id = id; Value = default; }
+        internal Option(uint id, uint value) : this(id) { Value.Number = value; }
+        internal Option(uint id, string value) : this(id) { Value.Text = Marshal.StringToHGlobalUni(value ?? ""); }
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct OptionList
+    {
+        internal uint Size;
+        internal IntPtr Connection;
+        internal uint OptionCount, OptionError;
+        internal IntPtr Options;
+
+        internal OptionList(int count, IntPtr options)
+        {
+            Size = (uint)Marshal.SizeOf<OptionList>();
+            // NULL 是当前用户 WinINet 的默认 LAN 配置，不改具名 RAS/VPN 连接。
+            Connection = IntPtr.Zero;
+            OptionCount = (uint)count;
+            OptionError = 0;
+            Options = options;
+        }
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct DataBlob
+    {
+        internal int Size;
+        internal IntPtr Data;
+    }
+
+    [DllImport("wininet.dll", ExactSpelling = true, SetLastError = true)]
+    static extern bool InternetQueryOptionW(IntPtr internet, uint option, ref OptionList settings, ref uint size);
+    [DllImport("wininet.dll", EntryPoint = "InternetSetOptionW", ExactSpelling = true, SetLastError = true)]
+    static extern bool InternetSetOptionsW(IntPtr internet, uint option, ref OptionList settings, uint size);
+    [DllImport("wininet.dll", ExactSpelling = true, SetLastError = true)]
+    static extern bool InternetSetOptionW(IntPtr internet, uint option, IntPtr value, uint size);
+    [DllImport("kernel32.dll", ExactSpelling = true)]
+    static extern IntPtr GlobalFree(IntPtr memory);
+    [DllImport("kernel32.dll", ExactSpelling = true)]
+    static extern IntPtr LocalFree(IntPtr memory);
+    [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
+    static extern SafeWaitHandle OpenProcess(uint access, bool inherit, uint pid);
+    [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
+    static extern bool GetProcessTimes(SafeWaitHandle process, out long created, out long exited, out long kernel, out long user);
+    [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern bool MoveFileExW(string source, string destination, uint flags);
+    [DllImport("crypt32.dll", ExactSpelling = true, SetLastError = true)]
+    static extern bool CryptProtectData(ref DataBlob input, IntPtr description, IntPtr entropy,
+        IntPtr reserved, IntPtr prompt, uint flags, out DataBlob output);
+    [DllImport("crypt32.dll", ExactSpelling = true, SetLastError = true)]
+    static extern bool CryptUnprotectData(ref DataBlob input, IntPtr description, IntPtr entropy,
+        IntPtr reserved, IntPtr prompt, uint flags, out DataBlob output);
+}

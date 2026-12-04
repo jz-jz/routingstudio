@@ -54,7 +54,23 @@ class _RoutingStudioState extends State<RoutingStudio> {
       await _poll();
       if (mounted && issue == null) {
         timer = Timer.periodic(const Duration(milliseconds: 450), (_) {
-          if (state['running'] == true || state['busy'] == true) {
+          final accounts = state['uniVpn'] as Json?;
+          final activeAccount = ((accounts?['gateways'] as List?) ?? const [])
+              .cast<Json>()
+              .any(
+                (gateway) =>
+                    switch ((gateway['connection'] as Json?)?['status']) {
+                      'connecting' ||
+                      'waitingOtp' ||
+                      'authenticated' ||
+                      'disconnecting' => true,
+                      _ => false,
+                    },
+              );
+          if (state['running'] == true ||
+              state['busy'] == true ||
+              state['checkingExit'] == true ||
+              activeAccount) {
             unawaited(_poll());
           }
         });
@@ -118,11 +134,11 @@ class _RoutingStudioState extends State<RoutingStudio> {
 
   Future<AppExitResponse> _confirmExit() async {
     if (closing || requesting) return AppExitResponse.cancel;
-    if (state['dirty'] != true) return AppExitResponse.exit;
     final context = navigator.currentContext;
     if (context == null) return AppExitResponse.cancel;
     closing = true;
     try {
+      if (state['dirty'] != true) return await _finishExit();
       final choice = await showDialog<bool>(
         context: context,
         builder: (context) => AlertDialog(
@@ -145,9 +161,11 @@ class _RoutingStudioState extends State<RoutingStudio> {
         ),
       );
       if (choice == null) return AppExitResponse.cancel;
-      if (!choice) return AppExitResponse.exit;
+      if (!choice) return await _finishExit();
       final error = await _command('saveRules');
-      if (error == null && state['dirty'] != true) return AppExitResponse.exit;
+      if (error == null && state['dirty'] != true) {
+        return await _finishExit();
+      }
       if (context.mounted) {
         await showDialog<void>(
           context: context,
@@ -166,6 +184,36 @@ class _RoutingStudioState extends State<RoutingStudio> {
       return AppExitResponse.cancel;
     } finally {
       closing = false;
+    }
+  }
+
+  Future<AppExitResponse> _finishExit() async {
+    timer?.cancel();
+    try {
+      await bridge?.closeGracefully();
+      return AppExitResponse.exit;
+    } on BridgeFailure catch (error) {
+      final context = navigator.currentContext;
+      if (context == null || !context.mounted) return AppExitResponse.cancel;
+      setState(() => issue = error.message);
+      final leave = await showDialog<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: const Text('网络恢复尚未确认'),
+          content: Text(error.message),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('返回查看'),
+            ),
+            TextButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: const Text('退出，稍后重新检查'),
+            ),
+          ],
+        ),
+      );
+      return leave == true ? AppExitResponse.exit : AppExitResponse.cancel;
     }
   }
 

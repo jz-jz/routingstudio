@@ -8,6 +8,9 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+$wintunLock = Join-Path $PSScriptRoot '../licenses/Wintun-0.14.1.lock.json'
+$wintun = Get-Content -LiteralPath $wintunLock -Raw -Encoding UTF8 | ConvertFrom-Json
+$bridgeDllPattern = '\Abridge/[A-Za-z0-9][A-Za-z0-9._-]*\.dll\z'
 $fixed = @(
     'RoutingStudio.exe', 'flutter_windows.dll', 'file_selector_windows_plugin.dll',
     'data/app.so', 'data/icudtl.dat',
@@ -16,11 +19,11 @@ $fixed = @(
     'data/flutter_assets/fonts/MaterialIcons-Regular.otf',
     'data/flutter_assets/shaders/ink_sparkle.frag', 'data/flutter_assets/shaders/stretch_effect.frag',
     'bridge/RoutingBridge.exe', 'bridge/RoutingBridge.deps.json', 'bridge/RoutingBridge.runtimeconfig.json',
-    'bridge/createdump.exe',
-    'LICENSE', 'licenses/YamlDotNet-LICENSE.txt', 'licenses/.NET-LICENSE.TXT', 'licenses/.NET-THIRD-PARTY-NOTICES.TXT'
+    'bridge/createdump.exe', $wintun.dll.path,
+    'LICENSE', 'licenses/.NET-LICENSE.TXT', 'licenses/.NET-THIRD-PARTY-NOTICES.TXT', $wintun.license.path
 )
 $requiredDlls = @(
-    'bridge/RoutingBridge.dll', 'bridge/YamlDotNet.dll', 'bridge/coreclr.dll',
+    'bridge/RoutingBridge.dll', 'bridge/coreclr.dll',
     'bridge/hostfxr.dll', 'bridge/hostpolicy.dll'
 )
 if ($Layout) { return $fixed }
@@ -29,8 +32,8 @@ function Assert-RuntimePaths([string[]] $Paths) {
     $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     foreach ($relative in $Paths) {
         if (!$seen.Add($relative) -or ($relative -cnotin $fixed -and (
-            $relative -cnotmatch '\Abridge/[A-Za-z0-9][A-Za-z0-9._-]*\.dll\z' -or
-            $relative -match 'mihomo|clash|univpn'
+            $relative -cnotmatch $bridgeDllPattern -or
+            $relative -match 'mihomo|clash|univpn|wintun'
         ))) {
             throw 'Windows payload contains a duplicate path or a file outside the runtime layout.'
         }
@@ -86,8 +89,19 @@ function Assert-PrivateBytes([byte[]] $Bytes, [string] $Relative) {
 
 for ($i = 0; $i -lt $files.Count; $i++) {
     $bytes = [IO.File]::ReadAllBytes($files[$i].FullName)
-    Assert-PrivateBytes $bytes $paths[$i]
-    if ($paths[$i] -ceq 'data/flutter_assets/NOTICES.Z') {
+    $relative = $paths[$i]
+    $lockedFile = if ($relative -ceq $wintun.dll.path) {
+        $wintun.dll
+    } elseif ($relative -ceq $wintun.license.path) {
+        $wintun.license
+    }
+    if ($lockedFile -and [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)) -ine $lockedFile.sha256) {
+        throw "Windows payload contains a Wintun file that differs from the source lock: $relative"
+    }
+    # 官方 DLL 保留上游的 PDB 构建路径；只有该路径上通过锁定哈希的原件可跳过隐私扫描。
+    if ($relative -ceq $wintun.dll.path) { continue }
+    Assert-PrivateBytes $bytes $relative
+    if ($relative -ceq 'data/flutter_assets/NOTICES.Z') {
         $compressed = [IO.MemoryStream]::new($bytes)
         try {
             $gzip = [IO.Compression.GZipStream]::new($compressed, [IO.Compression.CompressionMode]::Decompress, $true)
@@ -122,7 +136,7 @@ $declared = @(foreach ($library in $deps.targets[$runtimeTarget].Values) {
         if ($entry) { 'bridge/' + [IO.Path]::GetFileName($entry) }
     }
 })
-$runtimeDependencies = @($paths | Where-Object { $_ -clike 'bridge/*.dll' -or $_ -ceq 'bridge/createdump.exe' })
+$runtimeDependencies = @($paths | Where-Object { $_ -cmatch $bridgeDllPattern -or $_ -ceq 'bridge/createdump.exe' })
 if (!$declared.Count -or (Compare-Object -ReferenceObject $declared -DifferenceObject $runtimeDependencies -CaseSensitive)) {
     throw 'The bridge runtime files do not match the self-contained dependency manifest.'
 }

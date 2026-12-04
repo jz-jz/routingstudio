@@ -1,527 +1,650 @@
-using System;
-using System.Collections.Generic;
 using System.Collections.Concurrent;
-using System.Diagnostics;
-using System.IO;
-using System.Linq;
 using System.Net;
-using System.Net.Http;
-using System.Net.Http.Headers;
 using System.Net.Sockets;
-using System.Runtime.InteropServices;
-using System.Text;
-using System.Text.Json;
-using System.Text.RegularExpressions;
-using System.Threading;
-using System.Threading.Tasks;
-using Microsoft.Win32.SafeHandles;
+using System.Security.Authentication;
 
-namespace RoutingStudio
+namespace RoutingStudio;
+
+internal sealed class ConnectionRecord
 {
-    internal sealed class ConnectionRecord
-    {
-        internal readonly DateTime Time = DateTime.Now;
-        internal readonly string Target;
-        internal readonly string Outlet;
-        internal readonly string Problem;
-        internal readonly string MatchedRule;
+    internal readonly DateTime Time = DateTime.Now;
+    internal readonly string Target;
+    internal readonly string Outlet;
+    internal readonly string Problem;
+    internal readonly string MatchedRule;
+    internal readonly string Network;
 
-        internal ConnectionRecord(string target, string outlet, string problem, string matchedRule)
-        {
-            Target = target;
-            Outlet = outlet;
-            Problem = problem;
-            MatchedRule = matchedRule;
-        }
+    internal ConnectionRecord(string target, string outlet, string problem, string matchedRule, string network)
+    {
+        Target = target; Outlet = outlet; Problem = problem; MatchedRule = matchedRule; Network = network;
+    }
+}
+
+internal sealed class ProxyEngine : IDisposable
+{
+    private sealed class Runtime(NativeRoutingPlan plan, ProxyEndpoints endpoints)
+    {
+        internal readonly NativeRoutingPlan Plan = plan;
+        internal readonly ProxyEndpoints Endpoints = endpoints;
+        internal readonly Dictionary<int, string> Applications = endpoints.Applications
+            .ToDictionary(entry => entry.Value, entry => entry.Key);
     }
 
-    internal sealed class ProxyEngine : IDisposable
+    private sealed class Ingress(int port)
     {
-        private static readonly Regex Connection = new Regex(
-            @"\[(?:TCP|UDP)\] .*? --> (?<target>[^\s""]+) (?:(?:match (?<rule>.*?)|doesn't match any rule) )?using (?<policy>[^""\r\n]+)",
-            RegexOptions.Compiled | RegexOptions.CultureInvariant);
-        private static readonly Regex FailedConnection = new Regex(
-            @"\[(?:TCP|UDP)\] dial (?<policy>.+?)(?: \(match (?<rule>.*)\))? \S+ --> (?<target>[^\s""]+) error: (?<detail>.+)",
-            RegexOptions.Compiled | RegexOptions.CultureInvariant);
-        private readonly object gate = new object();
-        private readonly Process process;
-        private readonly SafeFileHandle lifetime;
-        private readonly TcpListener probe;
-        private readonly HttpClient controller;
-        private readonly int controllerPort;
-        private readonly string controllerSecret = Guid.NewGuid().ToString("N") + Guid.NewGuid().ToString("N");
-        private string activeConfiguration;
-        private readonly TaskCompletionSource<bool> ready = new TaskCompletionSource<bool>();
-        private readonly TaskCompletionSource<int> ended = new TaskCompletionSource<int>();
-        private readonly HashSet<string> pending;
-        private readonly ConcurrentQueue<ConnectionRecord> events = new ConcurrentQueue<ConnectionRecord>();
-        private readonly ConcurrentQueue<RuntimeLog> logs = new ConcurrentQueue<RuntimeLog>();
-        private int eventCount;
-        private int logCount;
-        private bool disposed;
-        private volatile string failure;
-        internal ProxyEndpoints Endpoints { get; private set; }
-        internal bool EndpointsKnown { get; private set; } = true;
-        internal int ProcessId { get { return process.Id; } }
-        internal bool HasExited { get { return ended.Task.IsCompleted || process.HasExited; } }
-        internal string Failure { get { return failure; } }
+        internal readonly int Port = port;
+        internal NativeProxyListener Listener;
+        internal Runtime Draining;
+    }
 
-        internal static int[] AvailablePorts(int count, ISet<int> excluded)
-        {
-            var listeners = new List<TcpListener>();
-            var datagrams = new List<UdpClient>();
-            try
-            {
-                for (int attempt = 0; attempt < count + 64 && listeners.Count < count; attempt++)
-                {
-                    var datagram = OpenDatagram(0);
-                    datagrams.Add(datagram);
-                    int port = ((IPEndPoint)datagram.Client.LocalEndPoint).Port;
-                    if (excluded.Contains(port))
-                        continue;
-                    var listener = new TcpListener(IPAddress.Loopback, port) { ExclusiveAddressUse = true };
-                    try
-                    {
-                        listener.Start();
-                        listeners.Add(listener);
-                    }
-                    catch (SocketException error)
-                    {
-                        listener.Stop();
-                        if (error.SocketErrorCode != SocketError.AddressAlreadyInUse && error.SocketErrorCode != SocketError.AccessDenied)
-                            throw;
-                    }
-                }
-                if (listeners.Count != count)
-                    throw new SocketException((int)SocketError.AddressAlreadyInUse);
-                return listeners.Select(listener => ((IPEndPoint)listener.LocalEndpoint).Port).ToArray();
-            }
-            finally
-            {
-                foreach (TcpListener listener in listeners)
-                    listener.Stop();
-                foreach (UdpClient datagram in datagrams)
-                    datagram.Close();
-            }
-        }
+    private sealed record ListenerIssue(string Message, Exception Cause);
 
-        private static UdpClient OpenDatagram(int port)
-        {
-            var udp = new UdpClient(AddressFamily.InterNetwork) { ExclusiveAddressUse = true };
-            try
-            {
-                udp.Client.Bind(new IPEndPoint(IPAddress.Loopback, port));
-                return udp;
-            }
-            catch (SocketException)
-            {
-                udp.Dispose();
-                throw;
-            }
-        }
+    private sealed class RouteInfo(Guid id, string network = "tcp")
+    {
+        internal readonly Guid Id = id;
+        internal readonly string Network = network;
+        internal NativeRouteDecision Decision;
+        internal bool Connected;
+        internal readonly string StartedAt = DateTime.Now.ToString("HH:mm:ss");
+    }
 
-        internal static void CheckPort(int port)
-        {
-            var tcp = new TcpListener(IPAddress.Loopback, port) { ExclusiveAddressUse = true };
-            try
-            {
-                using (OpenDatagram(port))
-                    tcp.Start();
-            }
-            catch (SocketException error)
-            {
-                if (error.SocketErrorCode != SocketError.AddressAlreadyInUse && error.SocketErrorCode != SocketError.AccessDenied)
-                    throw;
-                throw new InvalidDataException("本机端口 " + port + " 已占用或被系统保留。请在「代理地址」中修改该端口。");
-            }
-            finally { tcp.Stop(); }
-        }
-
-        internal ProxyEngine(string executable, ProxyEndpoints endpoints, bool validate)
-        {
-            if (!File.Exists(executable))
-                throw new FileNotFoundException("找不到本机 Mihomo，请先选择已有的核心程序。");
-
-            Endpoints = endpoints;
-            controllerPort = AvailablePorts(1, new HashSet<int>(endpoints.Applications.Values)
-                { endpoints.DefaultPort, endpoints.ProbePort })[0];
-            controller = new HttpClient(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false })
-            {
-                BaseAddress = new Uri("http://127.0.0.1:" + controllerPort + "/"),
-                Timeout = TimeSpan.FromSeconds(15),
-                MaxResponseContentBufferSize = 2 * 1024 * 1024
-            };
-            controller.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", controllerSecret);
-            pending = new HashSet<string>(endpoints.Applications.Values.Select(port =>
-                "Mixed(http+socks)[" + ProxyEndpoints.ListenerName(port) + "] proxy listening at: 127.0.0.1:" + port));
-            pending.Add("Mixed(http+socks) proxy listening at: 127.0.0.1:" + endpoints.DefaultPort);
-            if (!validate)
-                probe = new TcpListener(IPAddress.Loopback, endpoints.ProbePort);
-            string directory = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "data", "core");
-            Directory.CreateDirectory(directory);
-            process = new Process
-            {
-                StartInfo = new ProcessStartInfo
-                {
-                    FileName = executable,
-                    Arguments = (validate ? "-t " : "") + "-d \"" + directory + "\" -f -",
-                    WorkingDirectory = directory,
-                    UseShellExecute = false,
-                    CreateNoWindow = true,
-                    RedirectStandardInput = true,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true,
-                    StandardOutputEncoding = Encoding.UTF8,
-                    StandardErrorEncoding = Encoding.UTF8
-                },
-                EnableRaisingEvents = true
-            };
-            string[] localOverrides = process.StartInfo.EnvironmentVariables.Keys.Cast<string>().Where(key =>
-                key.StartsWith("CLASH_", StringComparison.OrdinalIgnoreCase) ||
-                key.StartsWith("MIHOMO_", StringComparison.OrdinalIgnoreCase) ||
-                key.Equals("SAFE_PATHS", StringComparison.OrdinalIgnoreCase) ||
-                key.Equals("SKIP_SAFE_PATH_CHECK", StringComparison.OrdinalIgnoreCase)).ToArray();
-            foreach (string key in localOverrides)
-                process.StartInfo.EnvironmentVariables.Remove(key);
-            lifetime = CreateJobObject(IntPtr.Zero, null);
-            uint limitsLength = 144;
-            if (IntPtr.Size == 4)
-                limitsLength = 112;
-            IntPtr limits = Marshal.AllocHGlobal((int)limitsLength);
-            try
-            {
-                Marshal.Copy(new byte[limitsLength], 0, limits, (int)limitsLength);
-                Marshal.WriteInt32(limits, 16, 0x2000);
-                if (lifetime.IsInvalid || !SetInformationJobObject(lifetime, 9, limits, limitsLength))
-                    throw new IOException("无法为独立代理创建进程隔离。");
-                process.OutputDataReceived += ReadOutput;
-                process.ErrorDataReceived += ReadOutput;
-                process.Exited += ProcessExited;
-                if (probe != null)
-                    probe.Start(1);
-                process.Start();
-                if (!AssignProcessToJobObject(lifetime, process.Handle))
-                {
-                    process.Kill();
-                    throw new IOException("无法将 Mihomo 加入独立进程隔离。");
-                }
-                process.BeginOutputReadLine();
-                process.BeginErrorReadLine();
-            }
-            catch
-            {
-                Dispose();
-                throw;
-            }
-            finally { Marshal.FreeHGlobal(limits); }
-        }
-
-        internal async Task<bool> SubmitAsync(string configuration, bool validate, CancellationToken cancellation)
-        {
-            using (var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellation))
-            using (deadline.Token.Register(delegate { lifetime.Dispose(); }))
-            {
-                deadline.CancelAfter(validate ? 15000 : 30000);
-                try
-                {
-                    await WriteConfiguration(ControlledConfiguration(configuration)).ConfigureAwait(false);
-                    if (validate)
-                        return await ended.Task.ConfigureAwait(false) == 0;
-                    if (!await ready.Task.ConfigureAwait(false))
-                        return false;
-                    bool connected = await ConfirmTunnel(deadline.Token).ConfigureAwait(false);
-                    if (connected)
-                        activeConfiguration = configuration;
-                    return connected;
-                }
-                catch (IOException)
-                {
-                    if (!deadline.IsCancellationRequested)
-                        throw;
-                    return false;
-                }
-                finally
-                {
-                    cancellation.ThrowIfCancellationRequested();
-                    if (deadline.IsCancellationRequested)
-                        failure = validate ? "校验超过 15 秒。请检查配置引用的规则集和网络。" :
-                            "启动超过 30 秒。请检查规则集是否可访问，或校验核心版本。";
-                }
-            }
-        }
-
-        private string ControlledConfiguration(string configuration) =>
-            "external-controller: 127.0.0.1:" + controllerPort + "\nsecret: " + controllerSecret + "\n" + configuration;
-
-        private async Task PutConfiguration(string configuration, CancellationToken cancellation)
-        {
-            using var content = new StringContent(JsonSerializer.Serialize(new { payload = ControlledConfiguration(configuration) }),
-                Encoding.UTF8, "application/json");
-            using var reply = await controller.PutAsync("configs?force=true", content, cancellation).ConfigureAwait(false);
-            if (!reply.IsSuccessStatusCode)
-                throw new InvalidDataException("核心未接受热更新，当前代理继续使用原配置。请检查配置和规则。");
-        }
-
-        internal async Task ReloadAsync(string configuration, ProxyEndpoints endpoints, CancellationToken cancellation,
-            CancellationToken shutdown)
-        {
-            try
-            {
-                await PutConfiguration(configuration, cancellation).ConfigureAwait(false);
-            }
-            catch (Exception error) when (error is HttpRequestException or OperationCanceledException)
-            {
-                // 请求中断时结果可能已经应用；退出时会关闭核心，无需回滚。
-                shutdown.ThrowIfCancellationRequested();
-                try { await PutConfiguration(activeConfiguration, shutdown).ConfigureAwait(false); }
-                catch (Exception restoreError) when (restoreError is HttpRequestException or OperationCanceledException or InvalidDataException)
-                {
-                    shutdown.ThrowIfCancellationRequested();
-                    EndpointsKnown = false;
-                    throw new InvalidDataException("热更新结果未能确认，请停止代理后重新启动。", restoreError);
-                }
-                throw new InvalidDataException("热更新未完成，已恢复原运行配置。可以修正后重新应用。", error);
-            }
-            Endpoints = endpoints;
-            activeConfiguration = configuration;
-        }
-
-        internal async Task<ActiveConnection[]> ReadConnectionsAsync(CancellationToken cancellation)
-        {
-            using var reply = await controller.GetAsync("connections", cancellation).ConfigureAwait(false);
-            reply.EnsureSuccessStatusCode();
-            using var data = JsonDocument.Parse(await reply.Content.ReadAsStringAsync(cancellation).ConfigureAwait(false));
-            var connections = data.RootElement.GetProperty("connections");
-            if (connections.ValueKind == JsonValueKind.Null)
-                return [];
-            return connections.EnumerateArray().Take(200).Select(item =>
-            {
-                var metadata = item.GetProperty("metadata");
-                string host = metadata.GetProperty("host").GetString();
-                if (string.IsNullOrEmpty(host))
-                    host = metadata.GetProperty("destinationIP").GetString() ?? "尚未解析";
-                string target = (host.Contains(':') ? "[" + host + "]" : host) + ":" +
-                    metadata.GetProperty("destinationPort").GetString();
-                string rule = item.GetProperty("rule").GetString();
-                string payload = item.GetProperty("rulePayload").GetString();
-                return new ActiveConnection(item.GetProperty("id").GetString(),
-                    metadata.TryGetProperty("process", out var application) ? application.GetString() : null,
-                    metadata.GetProperty("network").GetString(), target,
-                    string.Join(" → ", item.GetProperty("chains").EnumerateArray().Select(chain => chain.GetString()).Reverse()),
-                    string.IsNullOrEmpty(payload) ? rule : rule + "(" + payload + ")",
-                    item.GetProperty("upload").GetInt64(), item.GetProperty("download").GetInt64(),
-                    item.GetProperty("start").GetDateTimeOffset().ToLocalTime().ToString("HH:mm:ss"));
-            }).Where(item => item.target != "127.0.0.1:" + Endpoints.ProbePort).ToArray();
-        }
-
-        private void AddLog(string level, string message)
-        {
-            logs.Enqueue(new RuntimeLog(DateTime.Now.ToString("HH:mm:ss"), level, "代理核心", message));
-            if (Interlocked.Increment(ref logCount) > 256 && logs.TryDequeue(out _))
-                Interlocked.Decrement(ref logCount);
-        }
-
-        internal bool TryReadLog(out RuntimeLog entry)
-        {
-            if (!logs.TryDequeue(out entry))
-                return false;
-            Interlocked.Decrement(ref logCount);
-            return true;
-        }
-
-        private async Task WriteConfiguration(string configuration)
-        {
-            byte[] data = Encoding.UTF8.GetBytes(configuration);
-            Stream input = process.StandardInput.BaseStream;
-            try { await input.WriteAsync(data, 0, data.Length).ConfigureAwait(false); }
-            finally
-            {
-                Array.Clear(data, 0, data.Length);
-                input.Dispose();
-            }
-        }
-
-        private async Task<bool> ConfirmTunnel(CancellationToken cancellation)
-        {
-            string target = "127.0.0.1:" + Endpoints.ProbePort;
-            byte[] connect = Encoding.ASCII.GetBytes("CONNECT " + target + " HTTP/1.1\r\nHost: " + target + "\r\n\r\n");
-            Task<TcpClient> accepted = probe.AcceptTcpClientAsync();
-            while (!cancellation.IsCancellationRequested && !HasExited)
-            {
-                using (var client = new TcpClient())
-                {
-                    try
-                    {
-                        await client.ConnectAsync(IPAddress.Loopback, Endpoints.DefaultPort).ConfigureAwait(false);
-                        await client.GetStream().WriteAsync(connect, 0, connect.Length).ConfigureAwait(false);
-                    }
-                    catch (SocketException) { return false; }
-                    catch (IOException) { return false; }
-                    if (await Task.WhenAny(accepted, ended.Task, Task.Delay(150, cancellation)).ConfigureAwait(false) != accepted)
-                        continue;
-                    using (TcpClient confirmation = await accepted.ConfigureAwait(false))
-                        return true;
-                }
-            }
-            return false;
-        }
-
-        private void ProcessExited(object sender, EventArgs args)
-        {
-            lock (gate)
-            {
-                if (disposed)
-                    return;
-                ended.TrySetResult(process.ExitCode);
-                ready.TrySetResult(false);
-            }
-        }
-
-        private void ReadOutput(object sender, DataReceivedEventArgs args)
-        {
-            if (args.Data == null)
-                return;
-            int listener = args.Data.IndexOf("Mixed(http+socks)", StringComparison.Ordinal);
-            if (listener >= 0)
-            {
-                string message = args.Data.Substring(listener).TrimEnd('"');
-                lock (gate)
-                {
-                    if (!disposed && pending.Remove(message) && pending.Count == 0)
-                        ready.TrySetResult(true);
-                }
-            }
-            if (args.Data.IndexOf("address already in use", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                args.Data.IndexOf("Only one usage of each socket address", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                args.Data.IndexOf("a way forbidden by its access permissions", StringComparison.OrdinalIgnoreCase) >= 0)
-            {
-                failure = "代理监听端口已被占用或保留。请在「代理地址」核对并更改端口。";
-                ready.TrySetResult(false);
-            }
-            else if (args.Data.IndexOf("Parse config error", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                args.Data.IndexOf("configuration test failed", StringComparison.OrdinalIgnoreCase) >= 0)
-                failure = "Mihomo 拒绝了配置，请检查原配置、规则及出口名称。";
-            if (args.Data.IndexOf(" --> ", StringComparison.Ordinal) >= 0)
-            {
-                ConnectionRecord entry = ParseConnection(args.Data, Endpoints.ProbePort);
-                if (entry != null)
-                {
-                    AddLog(entry.Problem == null ? "info" : "warning", entry.Target + " → " + entry.Outlet + " · " +
-                        (entry.Problem ?? "连接已交给出口") + " · " + entry.MatchedRule);
-                    events.Enqueue(entry);
-                    if (Interlocked.Increment(ref eventCount) > 256)
-                    {
-                        ConnectionRecord discarded;
-                        if (events.TryDequeue(out discarded))
-                            Interlocked.Decrement(ref eventCount);
-                    }
-                }
-            }
-            else if (listener >= 0)
-            {
-                var address = Regex.Match(args.Data, @"127\.0\.0\.1:\d{1,5}");
-                if (address.Success)
-                    AddLog("info", "本地入口已监听 " + address.Value);
-            }
-            else if (args.Data.Contains("RESTful API listening"))
-                AddLog("info", "本机核心管理接口已就绪。");
-            else if (args.Data.Contains("Initial configuration complete"))
-                AddLog("info", "代理配置加载完成。");
-            else if (args.Data.Contains("Start initial configuration"))
-                AddLog("info", "开始加载代理配置。");
-            else if (Regex.IsMatch(args.Data, @"level=(?:warning|warn|error|fatal)|""level""\s*:\s*""(?:warning|warn|error|fatal)"""))
-            {
-                // 核心原文可能含订阅 URL、认证或本机路径，只保留已分类的诊断摘要。
-                string lower = args.Data.ToLowerInvariant();
-                string message = failure ?? (lower.Contains("provider") || lower.Contains("download") || lower.Contains("geosite") || lower.Contains("geoip")
-                    ? "节点或规则资源加载异常，请检查源配置和网络。" : lower.Contains("cache")
-                    ? "核心缓存读取异常，请查看工作区和资源目录。" : DescribeFailure(args.Data));
-                AddLog("warning", message);
-            }
-        }
-
-        internal bool TryReadConnection(out ConnectionRecord entry)
-        {
-            if (!events.TryDequeue(out entry))
-                return false;
-            Interlocked.Decrement(ref eventCount);
-            return true;
-        }
-
-        internal static ConnectionRecord ParseConnection(string line, int probePort)
-        {
-            Match match = FailedConnection.Match(line);
-            bool failed = match.Success;
-            string problem = match.Success ? (match.Groups["policy"].Value == "REJECT" ?
-                "规则拒绝连接" : DescribeFailure(match.Groups["detail"].Value)) : null;
-            if (!match.Success)
-                match = Connection.Match(line);
-            string destination = match.Groups["target"].Value;
-            if (!match.Success || destination == "127.0.0.1:" + probePort)
-                return null;
-            string matchedRule = match.Groups["rule"].Value;
-            int separator = matchedRule.IndexOf('/');
-            if (failed && separator >= 0)
-                matchedRule = matchedRule.Substring(0, separator) + "(" + matchedRule.Substring(separator + 1) + ")";
-            string policy = match.Groups["policy"].Value;
-            if (policy == "REJECT" || policy == "REJECT-DROP" ||
-                policy.EndsWith("[REJECT]", StringComparison.Ordinal) || policy.EndsWith("[REJECT-DROP]", StringComparison.Ordinal))
-                problem = "规则拒绝连接";
-            return new ConnectionRecord(destination, policy, problem, matchedRule);
-        }
-
-        private static string DescribeFailure(string detail)
-        {
-            string text = detail.ToLowerInvariant();
-            if (text.Contains("timeout") || text.Contains("deadline exceeded") || text.Contains("timed out"))
-                return "连接超时";
-            if (text.Contains("dns") || text.Contains("no such host") || text.Contains("resolve"))
-                return "域名解析失败";
-            if (text.Contains("tls") || text.Contains("certificate") || text.Contains("x509"))
-                return "TLS 或证书校验失败";
-            if (text.Contains("authentication") || text.Contains("need auth") ||
-                text.Contains("unauthorized") || text.Contains("407"))
-                return "出口认证失败";
-            if (text.Contains("refused") || text.Contains("actively refused"))
-                return "目标拒绝连接";
-            if (text.Contains("unreachable"))
-                return "目标网络不可达";
-            return "出口连接失败";
-        }
-
-#if NET10_0_OR_GREATER
-        internal Task StopProcessAsync()
-        {
-            lifetime.Dispose();
-            return process.WaitForExitAsync();
-        }
-#endif
+    private sealed class TransparentFlow(ProxyEngine owner, Runtime current, CancellationTokenSource linked) : IDisposable
+    {
+        private readonly TaskCompletionSource done = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal Runtime Current => current;
+        internal CancellationToken Token => linked.Token;
+        internal Task Completion => done.Task;
 
         public void Dispose()
         {
-            lock (gate)
+            linked.Dispose();
+            lock (owner.lifecycle)
             {
-                if (disposed)
-                    return;
-                disposed = true;
+                owner.transparent.Remove(done.Task);
+                done.SetResult();
             }
-            lifetime.Dispose();
-            controller.Dispose();
-            activeConfiguration = null;
-            process.Dispose();
-            if (probe != null)
-                probe.Stop();
-            ended.TrySetResult(-1);
-            ready.TrySetResult(false);
         }
+    }
 
-        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-        private static extern SafeFileHandle CreateJobObject(IntPtr attributes, string name);
+    private readonly object lifecycle = new();
+    private readonly Dictionary<int, Ingress> listeners = new();
+    private readonly ConcurrentDictionary<ProxyRequest, RouteInfo> routes = new(ReferenceEqualityComparer.Instance);
+    private readonly ConcurrentDictionary<Guid, ActiveConnection> active = new();
+    private readonly ConcurrentQueue<ConnectionRecord> events = new();
+    private readonly ConcurrentQueue<RuntimeLog> logs = new();
+    private readonly HashSet<Ingress> retired = new();
+    private readonly HashSet<Task> transparent = new();
+    private readonly CancellationTokenSource transparentStop = new();
+    private readonly ProxyEndpoints initialEndpoints;
+    private Runtime runtime;
+    private bool disposed, stopped;
+    private ListenerIssue listenerIssue;
+    private Task stopping;
+    private Func<NativeRouteDecision, ProxyRequest, CancellationToken, Task<Stream>> uniVpnConnect;
+    private int eventCount, logCount;
 
-        [DllImport("kernel32.dll", SetLastError = true)]
-        private static extern bool SetInformationJobObject(SafeFileHandle job, int informationClass, IntPtr information, uint length);
+    internal ProxyEndpoints Endpoints => Volatile.Read(ref runtime)?.Endpoints ?? initialEndpoints;
+    internal bool EndpointsKnown => true;
+    internal int ProcessId => Environment.ProcessId;
+    internal bool HasExited => Volatile.Read(ref disposed) || Volatile.Read(ref stopped) || Failure != null;
+    internal string Failure => Volatile.Read(ref listenerIssue)?.Message;
+    internal Exception ListenerFault => Volatile.Read(ref listenerIssue)?.Cause;
 
-        [DllImport("kernel32.dll", SetLastError = true)]
-        private static extern bool AssignProcessToJobObject(SafeFileHandle job, IntPtr process);
+    internal Func<NativeRouteDecision, ProxyRequest, CancellationToken, Task<Stream>> UniVpnConnect
+    {
+        get => Volatile.Read(ref uniVpnConnect);
+        set => Volatile.Write(ref uniVpnConnect, value);
+    }
+
+    internal ProxyEngine(ProxyEndpoints endpoints,
+        Func<NativeRouteDecision, ProxyRequest, CancellationToken, Task<Stream>> uniVpnConnect = null)
+    {
+        initialEndpoints = CopyEndpoints(endpoints);
+        this.uniVpnConnect = uniVpnConnect;
+    }
+
+    internal static int[] AvailablePorts(int count, ISet<int> excluded)
+    {
+        var reservations = new List<TcpListener>();
+        try
+        {
+            for (int attempt = 0; reservations.Count < count && attempt < count + 64; attempt++)
+            {
+                var listener = new TcpListener(IPAddress.Loopback, 0) { ExclusiveAddressUse = true };
+                listener.Start();
+                int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+                if (excluded.Contains(port)) listener.Stop();
+                else reservations.Add(listener);
+            }
+            if (reservations.Count != count) throw new SocketException((int)SocketError.AddressAlreadyInUse);
+            return reservations.Select(item => ((IPEndPoint)item.LocalEndpoint).Port).ToArray();
+        }
+        finally
+        {
+            foreach (var listener in reservations) listener.Stop();
+        }
+    }
+
+    internal static void CheckPort(int port)
+    {
+        var listener = new TcpListener(IPAddress.Loopback, port) { ExclusiveAddressUse = true };
+        try { listener.Start(); }
+        catch (SocketException error) when (error.SocketErrorCode is SocketError.AddressAlreadyInUse or SocketError.AccessDenied)
+        {
+            throw new InvalidDataException("本机端口已占用或被系统保留，请修改入口端口。", error);
+        }
+        finally { listener.Stop(); }
+    }
+
+    internal async Task<bool> SubmitAsync(string configuration, bool validate, CancellationToken cancellation)
+    {
+        cancellation.ThrowIfCancellationRequested();
+        NativeRoutingPlan candidate = NativeRoutingPlan.Parse(configuration);
+        candidate.ValidateEndpoints(initialEndpoints);
+        if (validate) return true;
+        await ApplyAsync(new Runtime(candidate, initialEndpoints), start: true, cancellation, default).ConfigureAwait(false);
+        AddLog("info", "自研 HTTP/SOCKS5 入口已监听；本地监听状态不代表系统流量已接入。");
+        return true;
+    }
+
+    internal async Task ReloadAsync(string configuration, ProxyEndpoints endpoints, CancellationToken cancellation,
+        CancellationToken shutdown)
+    {
+        shutdown.ThrowIfCancellationRequested();
+        cancellation.ThrowIfCancellationRequested();
+        NativeRoutingPlan candidate = NativeRoutingPlan.Parse(configuration);
+        ProxyEndpoints snapshot = CopyEndpoints(endpoints);
+        candidate.ValidateEndpoints(snapshot);
+        await ApplyAsync(new Runtime(candidate, snapshot), start: false, cancellation, shutdown)
+            .ConfigureAwait(false);
+        AddLog("info", "路由计划已热更新，已有连接保持原出口，新连接使用新规则。");
+    }
+
+    private async Task ApplyAsync(Runtime candidate, bool start, CancellationToken cancellation, CancellationToken shutdown)
+    {
+        var opened = new List<Ingress>();
+        var activation = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var desired = candidate.Applications.Keys.Append(candidate.Endpoints.DefaultPort).ToHashSet();
+        try
+        {
+            lock (lifecycle)
+            {
+                ObjectDisposedException.ThrowIf(disposed || stopping != null, this);
+                if (Failure != null || start != (runtime == null))
+                    throw new InvalidOperationException("当前路由引擎状态不能应用入口。");
+                try
+                {
+                    foreach (int port in desired.Where(port => !listeners.ContainsKey(port)))
+                    {
+                        cancellation.ThrowIfCancellationRequested();
+                        shutdown.ThrowIfCancellationRequested();
+                        var ingress = new Ingress(port);
+                        ingress.Listener = new NativeProxyListener(port, async (request, token) =>
+                        {
+                            // 新入口即使先收到握手，也要等所有端口和计划一起提交后才能出站。
+                            await activation.Task.WaitAsync(token).ConfigureAwait(false);
+                            return await Connect(ingress, request, token).ConfigureAwait(false);
+                        }, entry => Observe(port, entry));
+                        opened.Add(ingress);
+                        ingress.Listener.Start();
+                    }
+                    cancellation.ThrowIfCancellationRequested();
+                    shutdown.ThrowIfCancellationRequested();
+                }
+                catch
+                {
+                    foreach (var ingress in opened) ingress.Listener.StopAccepting();
+                    throw;
+                }
+
+                foreach (int port in listeners.Keys.Where(port => !desired.Contains(port)).ToArray())
+                {
+                    var ingress = listeners[port];
+                    ingress.Draining = runtime;
+                    ingress.Listener.StopAccepting();
+                    listeners.Remove(port);
+                    retired.Add(ingress);
+                    _ = RetireAfterDrainAsync(ingress);
+                }
+                foreach (var ingress in opened) listeners.Add(ingress.Port, ingress);
+                Volatile.Write(ref runtime, candidate);
+                activation.SetResult();
+            }
+        }
+        catch
+        {
+            await Task.WhenAll(opened.Select(DisposeIngressAsync)).ConfigureAwait(false);
+            throw;
+        }
+        foreach (var ingress in opened) _ = WatchIngressAsync(ingress);
+    }
+
+    private async Task WatchIngressAsync(Ingress ingress)
+    {
+        try { await ingress.Listener.Completion.ConfigureAwait(false); }
+        catch (Exception error) { MarkIngressFailure(ingress.Port, "入口内部错误", error); }
+    }
+
+    private async Task RetireAfterDrainAsync(Ingress ingress)
+    {
+        try { await WatchIngressAsync(ingress).ConfigureAwait(false); }
+        finally
+        {
+            try { await DisposeIngressAsync(ingress).ConfigureAwait(false); }
+            finally { lock (lifecycle) retired.Remove(ingress); }
+        }
+    }
+
+    private async Task DisposeIngressAsync(Ingress ingress)
+    {
+        try { await ingress.Listener.DisposeAsync().ConfigureAwait(false); }
+        // Completion 已保留原始异常。此处恢复的是引擎停机：让其他入口也能完成清理，并向工作台报告故障。
+        catch (Exception error) when (ingress.Listener.Completion.IsFaulted)
+        {
+            MarkIngressFailure(ingress.Port, "入口内部错误", error);
+        }
+    }
+
+    private void MarkIngressFailure(int port, string problem, Exception error = null)
+    {
+        string message = $"本地入口 {port} 停止：{problem}";
+        if (Interlocked.CompareExchange(ref listenerIssue, new ListenerIssue(message, error), null) == null)
+            AddLog("error", message);
+    }
+
+    private static ProxyEndpoints CopyEndpoints(ProxyEndpoints endpoints)
+    {
+        if (endpoints.DefaultPort is < 1 or > 65535 ||
+            endpoints.Applications.Values.Any(port => port is < 1 or > 65535 || port == endpoints.DefaultPort) ||
+            endpoints.Applications.Values.Distinct().Count() != endpoints.Applications.Count)
+            throw new InvalidDataException("本地入口端口无效或重复。");
+        return new(endpoints.DefaultPort, endpoints.ProbePort,
+            new Dictionary<string, int>(endpoints.Applications, StringComparer.OrdinalIgnoreCase));
+    }
+
+    private async Task<Stream> Connect(Ingress ingress, ProxyRequest request, CancellationToken cancellation)
+    {
+        Runtime current;
+        // 已退役入口保留其最后生效的快照；其余入口只在这里为每条连接取一次当前计划。
+        lock (lifecycle) current = ingress.Draining ?? runtime;
+        return await ConnectTcpAsync(current, request, routes[request], cancellation).ConfigureAwait(false);
+    }
+
+    private static Task<NativeRouteDecision> SelectAsync(Runtime current, ProxyRequest request, bool udp,
+        CancellationToken cancellation)
+    {
+        current.Applications.TryGetValue(request.EntryPort, out string mappedApplication);
+        return current.Plan.SelectAsync(request, cancellation, mappedApplication, udp);
+    }
+
+    internal bool IsUniVpn(NativeRouteDecision decision) => NativeRoutingPlan.IsUniVpn(decision);
+
+    internal Task<NativeRouteDecision> SelectPacketAsync(ProxyRequest request, bool udp, CancellationToken cancellation) =>
+        TrackTransparentAsync(async (current, token) =>
+        {
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+            deadline.CancelAfter(TimeSpan.FromSeconds(30));
+            var decision = await SelectAsync(current, request, udp, deadline.Token).ConfigureAwait(false);
+            return decision with { PacketSelection = new(current.Plan, request, udp) };
+        }, cancellation);
+
+    // 下游流由调用方持有；本方法结束时调用方应关闭它。非 NetworkStream 的双工流需支持写半关闭。
+    internal Task RelayTcpAsync(Stream downstream, ProxyRequest request, CancellationToken cancellation,
+        NativeRouteDecision selected = null) => TrackTransparentAsync(async (current, token) =>
+    {
+        var plan = PlanForPacket(current, request, selected, udp: false);
+        var info = new RouteInfo(Guid.NewGuid()) { Decision = selected };
+        try
+        {
+            Stream upstream;
+            using (var deadline = CancellationTokenSource.CreateLinkedTokenSource(token))
+            {
+                deadline.CancelAfter(TimeSpan.FromSeconds(30));
+                upstream = await ConnectTcpAsync(current, request, info, deadline.Token, plan).ConfigureAwait(false);
+            }
+            await using (upstream.ConfigureAwait(false))
+            {
+                var counter = new object();
+                long uploaded = 0, downloaded = 0;
+                try
+                {
+                    await NativeProxyListener.RelayStreamAsync(downstream, upstream, (count, upload) =>
+                    {
+                        lock (counter)
+                        {
+                            if (upload) uploaded += count;
+                            else downloaded += count;
+                            PublishActive(request, info, uploaded, downloaded);
+                        }
+                    }, token).ConfigureAwait(false);
+                }
+                catch (Exception error) when (IsFlowFailure(error))
+                {
+                    AddLog("warning", "透明 TCP 已结束：" + Describe(error));
+                    throw;
+                }
+            }
+            return true;
+        }
+        finally { active.TryRemove(info.Id, out _); }
+    }, cancellation);
+
+    // 只收选定目标的首个 UDP 回包。回包可能为空；拒绝、超时和取消以异常区分。
+    internal Task<byte[]> RelayUdpAsync(ProxyRequest request, ReadOnlyMemory<byte> datagram, CancellationToken cancellation,
+        NativeRouteDecision selected = null) => TrackTransparentAsync(async (current, token) =>
+    {
+        var plan = PlanForPacket(current, request, selected, udp: true);
+        var info = new RouteInfo(Guid.NewGuid(), "udp") { Decision = selected };
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+        deadline.CancelAfter(TimeSpan.FromSeconds(5));
+        try
+        {
+            if (datagram.Length > NativeUdpRelay.MaxDatagramSize)
+                throw new InvalidDataException("UDP 请求超过支持的数据报大小。");
+            using var socket = await ConnectDirectUdpAsync(current, plan, request, info, deadline.Token).ConfigureAwait(false);
+            PublishActive(request, info, 0, 0);
+            int sent = await socket.SendAsync(datagram, SocketFlags.None, deadline.Token).ConfigureAwait(false);
+            if (sent != datagram.Length) throw new IOException("UDP 请求未完整发送。");
+            PublishActive(request, info, sent, 0);
+            byte[] reply = new byte[65535];
+            int received = await socket.ReceiveAsync(reply.AsMemory(), SocketFlags.None, deadline.Token).ConfigureAwait(false);
+            PublishActive(request, info, sent, received);
+            Record(request, info.Decision, null, info.Network);
+            return reply[..received];
+        }
+        catch (OperationCanceledException error) when (!token.IsCancellationRequested && deadline.IsCancellationRequested)
+        {
+            var timeout = new TimeoutException("UDP 出口等待回包超时。", error);
+            Record(request, info.Decision, timeout.Message, info.Network);
+            throw timeout;
+        }
+        catch (Exception error) when (IsFlowFailure(error))
+        {
+            Record(request, info.Decision, Describe(error), info.Network);
+            throw;
+        }
+        finally { active.TryRemove(info.Id, out _); }
+    }, cancellation);
+
+    // cancellation 管整个会话；仅建立阶段有超时，闲置回收由 NAT 调用方管理。
+    internal async Task<NativeUdpRelay> OpenUdpRelayAsync(ProxyRequest request,
+        Func<ReadOnlyMemory<byte>, CancellationToken, ValueTask> onReply, CancellationToken cancellation,
+        NativeRouteDecision selected = null)
+    {
+        ArgumentNullException.ThrowIfNull(onReply);
+        var flow = BeginTransparent(cancellation);
+        var info = new RouteInfo(Guid.NewGuid(), "udp") { Decision = selected };
+        Socket socket = null;
+        bool transferred = false;
+        try
+        {
+            var token = flow.Token;
+            var plan = PlanForPacket(flow.Current, request, selected, udp: true);
+            using (var deadline = CancellationTokenSource.CreateLinkedTokenSource(token))
+            {
+                deadline.CancelAfter(TimeSpan.FromSeconds(5));
+                try
+                {
+                    socket = await ConnectDirectUdpAsync(flow.Current, plan, request, info, deadline.Token).ConfigureAwait(false);
+                    deadline.Token.ThrowIfCancellationRequested();
+                }
+                catch (OperationCanceledException error) when (!token.IsCancellationRequested && deadline.IsCancellationRequested)
+                {
+                    throw new TimeoutException("UDP 出口建立超时。", error);
+                }
+            }
+
+            var counter = new object();
+            long uploaded = 0, downloaded = 0;
+            Record(request, info.Decision, null, info.Network);
+            PublishActive(request, info, 0, 0);
+            var relay = new NativeUdpRelay(socket, onReply, (count, upload) =>
+            {
+                lock (counter)
+                {
+                    if (upload) uploaded += count;
+                    else downloaded += count;
+                    PublishActive(request, info, uploaded, downloaded);
+                }
+            }, problem =>
+            {
+                active.TryRemove(info.Id, out _);
+                if (problem != null)
+                    Record(request, info.Decision, problem is InvalidOperationException
+                        ? "UDP 回包回调失败" : Describe(problem), info.Network);
+                AddLog(problem == null ? "info" : "warning",
+                    $"UDP {request.Host}:{request.Port} · 转发已结束 · 上行 {uploaded} / 下行 {downloaded} 字节");
+            }, token);
+            _ = relay.Completion.ContinueWith(static (finished, state) =>
+            {
+                // 会话已记录故障，Completion 仍保留原异常；停机等公开的 Completion 完成后再释放会话。
+                _ = finished.Exception;
+                ((TransparentFlow)state).Dispose();
+            }, flow, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+            transferred = true;
+            return relay;
+        }
+        catch (Exception error) when (IsFlowFailure(error))
+        {
+            Record(request, info.Decision, Describe(error), info.Network);
+            throw;
+        }
+        finally
+        {
+            if (!transferred)
+            {
+                active.TryRemove(info.Id, out _);
+                socket?.Dispose();
+                flow.Dispose();
+            }
+        }
+    }
+
+    private static NativeRoutingPlan PlanForPacket(Runtime current, ProxyRequest request, NativeRouteDecision selected, bool udp)
+    {
+        if (selected == null) return current.Plan;
+        if (selected.PacketSelection is not { } snapshot || snapshot.Request != request || snapshot.Udp != udp)
+            throw new ArgumentException("透明转发必须使用同一请求和传输协议的选路结果。", nameof(selected));
+        return snapshot.Plan;
+    }
+
+    private static async Task<Socket> ConnectDirectUdpAsync(Runtime current, NativeRoutingPlan plan, ProxyRequest request,
+        RouteInfo info, CancellationToken cancellation)
+    {
+        cancellation.ThrowIfCancellationRequested();
+        info.Decision ??= await SelectAsync(current, request, udp: true, cancellation).ConfigureAwait(false);
+        if (!NativeRoutingPlan.IsDirect(info.Decision))
+            throw new InvalidDataException(info.Decision.Outlet == "REJECT" || info.Decision.OutletType == "reject"
+                ? "规则拒绝 UDP 请求。" : "所选代理出口不支持 UDP，已拒绝请求。");
+        try { return await NativeEgress.ConnectUdpAsync(request.DialHost, request.Port, plan.AllowIpv6, cancellation).ConfigureAwait(false); }
+        catch (ArgumentException error) { throw new InvalidDataException("UDP 出站目标或地址作用域无效。", error); }
+    }
+
+    private async Task<T> TrackTransparentAsync<T>(Func<Runtime, CancellationToken, Task<T>> run, CancellationToken cancellation)
+    {
+        using var flow = BeginTransparent(cancellation);
+        return await run(flow.Current, flow.Token).ConfigureAwait(false);
+    }
+
+    private TransparentFlow BeginTransparent(CancellationToken cancellation)
+    {
+        lock (lifecycle)
+        {
+            ObjectDisposedException.ThrowIf(disposed || stopping != null, this);
+            var current = runtime ?? throw new InvalidOperationException("自研路由引擎尚未启动。");
+            var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellation, transparentStop.Token);
+            var flow = new TransparentFlow(this, current, linked);
+            transparent.Add(flow.Completion);
+            return flow;
+        }
+    }
+
+    private async Task<Stream> ConnectTcpAsync(Runtime current, ProxyRequest request, RouteInfo info,
+        CancellationToken cancellation, NativeRoutingPlan plan = null)
+    {
+        plan ??= current.Plan;
+        Stream stream = null;
+        try
+        {
+            cancellation.ThrowIfCancellationRequested();
+            info.Decision ??= await SelectAsync(current, request, udp: false, cancellation).ConfigureAwait(false);
+            if (IsUniVpn(info.Decision))
+            {
+                var connect = UniVpnConnect ?? throw new InvalidDataException("UniVPN 出口需要启用 TUN。");
+                stream = await connect(info.Decision, request, cancellation).ConfigureAwait(false);
+            }
+            else stream = await plan.ConnectAsync(info.Decision, request, cancellation).ConfigureAwait(false);
+            if (stream == null || !stream.CanRead || !stream.CanWrite)
+                throw new InvalidOperationException("TCP 出口必须返回可读写的流。");
+            cancellation.ThrowIfCancellationRequested();
+            info.Connected = true;
+            Record(request, info.Decision, null, info.Network);
+            PublishActive(request, info, 0, 0);
+            var connected = stream;
+            stream = null;
+            return connected;
+        }
+        catch (Exception error) when (IsFlowFailure(error))
+        {
+            Record(request, info.Decision, Describe(error), info.Network);
+            throw;
+        }
+        finally
+        {
+            if (stream != null) await stream.DisposeAsync().ConfigureAwait(false);
+        }
+    }
+
+    private static bool IsFlowFailure(Exception error) => error is IOException or SocketException or AuthenticationException
+        or InvalidDataException or OperationCanceledException or UnauthorizedAccessException or TimeoutException;
+
+    private static string Describe(Exception error) => error switch
+    {
+        OperationCanceledException => "连接超时或已取消",
+        TimeoutException => "出口连接超时",
+        SocketException socket => socket.SocketErrorCode switch
+        {
+            SocketError.HostNotFound or SocketError.NoData => "目标域名解析失败",
+            SocketError.ConnectionRefused => "目标拒绝连接",
+            SocketError.NetworkUnreachable or SocketError.HostUnreachable => "网络不可达",
+            SocketError.TimedOut => "出口连接超时",
+            _ => "网络连接失败"
+        },
+        AuthenticationException => "TLS 身份校验失败",
+        UnauthorizedAccessException => "规则拒绝连接",
+        InvalidDataException invalid => invalid.Message,
+        _ => "出口连接中断"
+    };
+
+    private void Record(ProxyRequest request, NativeRouteDecision decision, string problem, string network)
+    {
+        string target = (request.Host.Contains(':') ? "[" + request.Host + "]" : request.Host) + ":" + request.Port;
+        string outlet = decision == null ? "未选定出口" : decision.Policy == decision.Outlet
+            ? decision.Outlet : decision.Policy + "[" + decision.Outlet + "]";
+        string rule = decision?.MatchedRule ?? "尚未完成规则匹配";
+        events.Enqueue(new ConnectionRecord(target, outlet, problem, rule, network));
+        if (Interlocked.Increment(ref eventCount) > 256 && events.TryDequeue(out _)) Interlocked.Decrement(ref eventCount);
+        AddLog(problem == null ? "info" : "warning", network + " " + target + " → " + outlet + " · " +
+            (problem ?? "已建立出口") + " · " + rule);
+    }
+
+    private void Observe(int port, ProxyStreamEvent entry)
+    {
+        if (entry.Request == null)
+        {
+            if (entry.Problem?.StartsWith("listener_accept_", StringComparison.Ordinal) == true)
+                MarkIngressFailure(port, entry.Problem);
+            else if (entry.Problem != null)
+                AddLog("warning", "握手未建立：" + entry.Problem);
+            return;
+        }
+        if (entry.Closed)
+        {
+            active.TryRemove(entry.Id, out _);
+            routes.TryRemove(entry.Request, out _);
+            if (entry.Problem != null) AddLog("warning", "连接已结束：" + entry.Problem);
+            return;
+        }
+        if (!routes.TryGetValue(entry.Request, out RouteInfo info))
+        {
+            if (!routes.TryAdd(entry.Request, new RouteInfo(entry.Id)))
+                throw new InvalidOperationException("同一连接重复登记。");
+            if (entry.Problem != null)
+                AddLog("warning", "无法确认来源进程：" + entry.Problem);
+        }
+        else if (info.Connected)
+            PublishActive(entry.Request, info, entry.Uploaded, entry.Downloaded);
+    }
+
+    private void PublishActive(ProxyRequest request, RouteInfo info, long uploaded, long downloaded)
+    {
+        string target = (request.Host.Contains(':') ? "[" + request.Host + "]" : request.Host) + ":" + request.Port;
+        string outlet = info.Decision.Policy == info.Decision.Outlet ? info.Decision.Outlet :
+            info.Decision.Policy + "[" + info.Decision.Outlet + "]";
+        active[info.Id] = new ActiveConnection(info.Id.ToString("N"), request.Process, info.Network, target, outlet,
+            info.Decision.MatchedRule, uploaded, downloaded, info.StartedAt);
+    }
+
+    internal Task<ActiveConnection[]> ReadConnectionsAsync(CancellationToken cancellation)
+    {
+        cancellation.ThrowIfCancellationRequested();
+        return Task.FromResult(active.Values.OrderByDescending(entry => entry.startedAt).Take(200).ToArray());
+    }
+
+    private void AddLog(string level, string message)
+    {
+        logs.Enqueue(new RuntimeLog(DateTime.Now.ToString("HH:mm:ss"), level, "自研路由核心", message));
+        if (Interlocked.Increment(ref logCount) > 256 && logs.TryDequeue(out _)) Interlocked.Decrement(ref logCount);
+    }
+
+    internal bool TryReadLog(out RuntimeLog entry)
+    {
+        if (!logs.TryDequeue(out entry)) return false;
+        Interlocked.Decrement(ref logCount); return true;
+    }
+
+    internal bool TryReadConnection(out ConnectionRecord entry)
+    {
+        if (!events.TryDequeue(out entry)) return false;
+        Interlocked.Decrement(ref eventCount); return true;
+    }
+
+    internal Task StopProcessAsync()
+    {
+        lock (lifecycle) return stopping ??= StopListeners();
+    }
+
+    private async Task StopListeners()
+    {
+        // 入口快照在 StopProcessAsync/Dispose 持有 lifecycle 时取得；退役连接也要主动取消。
+        Ingress[] closing = listeners.Values.Concat(retired).ToArray();
+        Task[] flows = transparent.ToArray();
+        listeners.Clear();
+        foreach (var ingress in closing) ingress.Listener.StopAccepting();
+        try
+        {
+            await Task.WhenAll(closing.Select(DisposeIngressAsync).Concat(flows).Append(transparentStop.CancelAsync()))
+                .ConfigureAwait(false);
+        }
+        finally
+        {
+            transparentStop.Dispose();
+            active.Clear();
+            routes.Clear();
+            Volatile.Write(ref stopped, true);
+        }
+        AddLog("info", "自研代理入口已停止。");
+    }
+
+    public void Dispose()
+    {
+        Task stop;
+        lock (lifecycle)
+        {
+            if (disposed) return;
+            disposed = true;
+            stop = stopping ??= StopListeners();
+        }
+        stop.GetAwaiter().GetResult();
     }
 }

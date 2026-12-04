@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter_localizations/flutter_localizations.dart';
 
 import 'routing_design.dart';
 import 'univpn_site_page.dart';
@@ -13,6 +14,9 @@ class MobileRoutingStudio extends StatelessWidget {
   Widget build(BuildContext context) => MaterialApp(
     debugShowCheckedModeBanner: false,
     title: 'RoutingStudio',
+    locale: const Locale('zh', 'CN'),
+    supportedLocales: const [Locale('zh', 'CN')],
+    localizationsDelegates: GlobalMaterialLocalizations.delegates,
     theme: routingTheme(),
     darkTheme: routingTheme(brightness: Brightness.dark),
     home: const _MobileHome(),
@@ -36,6 +40,7 @@ class _MobileHomeState extends State<_MobileHome> {
   String _status = 'stopped';
   Set<String> _selected = {};
   String? _notice;
+  bool _noticeIsError = false;
 
   bool get _active =>
       _status == 'starting' || _status == 'connected' || _status == 'stopping';
@@ -66,6 +71,7 @@ class _MobileHomeState extends State<_MobileHome> {
       setState(() {
         _status = status;
         _notice = _messageFor(status);
+        _noticeIsError = _notice != null;
       });
     }
   }
@@ -83,6 +89,7 @@ class _MobileHomeState extends State<_MobileHome> {
           .toSet();
       _status = snapshot['state'] as String;
       _notice = _messageFor(_status);
+      _noticeIsError = _notice != null;
     });
   });
 
@@ -90,6 +97,7 @@ class _MobileHomeState extends State<_MobileHome> {
     setState(() {
       _busy = true;
       _notice = null;
+      _noticeIsError = false;
     });
     try {
       await operation();
@@ -97,11 +105,15 @@ class _MobileHomeState extends State<_MobileHome> {
       if (mounted) {
         setState(() {
           _notice = _messageFor(error.code) ?? '操作未完成，请重试。';
+          _noticeIsError = true;
         });
       }
     } on MissingPluginException {
       if (mounted) {
-        setState(() => _notice = 'Android VPN 组件不可用，请检查安装包。');
+        setState(() {
+          _notice = 'Android VPN 组件不可用，请检查安装包。';
+          _noticeIsError = true;
+        });
       }
     } finally {
       if (mounted) setState(() => _busy = false);
@@ -266,7 +278,7 @@ class _MobileHomeState extends State<_MobileHome> {
           child: ConstrainedBox(
             constraints: const BoxConstraints(maxWidth: 620),
             child: ListView(
-              padding: const EdgeInsets.fromLTRB(20, 16, 20, 16),
+              padding: const EdgeInsets.all(16),
               children: [
                 Card(
                   child: Padding(
@@ -324,7 +336,11 @@ class _MobileHomeState extends State<_MobileHome> {
                       padding: const EdgeInsets.all(12),
                       child: Text(
                         notice,
-                        style: TextStyle(color: colors.error),
+                        style: text.bodyMedium?.copyWith(
+                          color: _noticeIsError
+                              ? colors.error
+                              : colors.onSurfaceVariant,
+                        ),
                       ),
                     ),
                   ),
@@ -350,7 +366,7 @@ class _MobileHomeState extends State<_MobileHome> {
                         ),
                         title: const Text('Clash 配置'),
                         subtitle: Text(
-                          _hasProfile ? '已保存在本机 · 点此更换' : '选择已审阅的 Android YAML',
+                          _hasProfile ? '已保存在本机 · 点此更换' : '导入本机 YAML 配置文件',
                         ),
                         trailing: const Icon(Icons.chevron_right),
                         onTap: _canConfigure ? _chooseProfile : null,
@@ -520,7 +536,7 @@ class _QuickRulePageState extends State<_QuickRulePage> {
             child: ConstrainedBox(
               constraints: const BoxConstraints(maxWidth: 620),
               child: ListView(
-                padding: const EdgeInsets.fromLTRB(20, 12, 20, 24),
+                padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
                 children: [
                   const Text('这条规则会优先于现有规则。应用和域名都填写时，必须同时匹配。'),
                   const SizedBox(height: 24),

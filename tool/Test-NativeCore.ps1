@@ -1,0 +1,92 @@
+#Requires -Version 7.0
+
+[CmdletBinding()]
+param()
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+[Console]::InputEncoding = [Console]::OutputEncoding = $OutputEncoding = [Text.UTF8Encoding]::new($false)
+
+if (!$IsWindows -or [Environment]::OSVersion.Version -lt [version]'10.0.19041') {
+    throw 'Native Core 回环测试需要 Windows 10 2004 或更高版本。'
+}
+if (!(Test-Path -LiteralPath (Join-Path ([Environment]::SystemDirectory) 'curl.exe') -PathType Leaf)) {
+    throw 'Native Core 回环测试需要 Windows 自带的 curl.exe。'
+}
+
+$testSources = @(
+    'ClashYamlTest.cs'
+    'NativeIpPacketTest.cs'
+    'NativeNatTableTest.cs'
+    'NativeEgressTest.cs'
+    'NativeProxyListenerTest.cs'
+    'NativeRoutingPlanTest.cs'
+    'NativeProviderTest.cs'
+    'SystemProxyLeaseTest.cs'
+    'UniVpnProtocolChecks.cs'
+    'DesktopLifecycleTest.cs'
+    'UniVpnCoordinatorTest.cs'
+    'UniVpnPacketOutletTest.cs'
+)
+
+$entrySource = @'
+using System.Reflection;
+
+namespace RoutingStudio;
+
+internal static class NativeTestEntry
+{
+    private const BindingFlags StaticMethods = BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
+
+    internal static async Task<int> Main()
+    {
+        (string Suite, Type Type, string Method)[] suites =
+        [
+            (nameof(ClashYamlTest), typeof(ClashYamlTest), nameof(ClashYamlTest.Run)),
+            (nameof(NativeIpPacketTest), typeof(NativeIpPacketTest), nameof(NativeIpPacketTest.Run)),
+            (nameof(NativeNatTableTest), typeof(NativeNatTableTest), nameof(NativeNatTableTest.Run)),
+            ("NativeEgressTest", typeof(NativeEgress), "Main"),
+            (nameof(NativeProxyListenerTest), typeof(NativeProxyListenerTest), "Main"),
+            (nameof(NativeRoutingPlanTest), typeof(NativeRoutingPlanTest), "Main"),
+            (nameof(NativeProviderTest), typeof(NativeProviderTest), nameof(NativeProviderTest.RunAsync)),
+            ("SystemProxyLeaseTest", typeof(SystemProxyLease), "Main"),
+            (nameof(UniVpnProtocolChecks), typeof(UniVpnProtocolChecks), nameof(UniVpnProtocolChecks.RunAsync)),
+            (nameof(DesktopLifecycleTest), typeof(DesktopLifecycleTest), nameof(DesktopLifecycleTest.RunAsync)),
+            (nameof(UniVpnCoordinatorTest), typeof(UniVpnCoordinatorTest), nameof(UniVpnCoordinatorTest.RunAsync)),
+            (nameof(UniVpnPacketOutletTest), typeof(UniVpnPacketOutletTest), nameof(UniVpnPacketOutletTest.Run))
+        ];
+        int failures = 0;
+        foreach (var suite in suites)
+        {
+            Console.WriteLine($"RUN  {suite.Suite}");
+            try
+            {
+                var entry = suite.Type.GetMethod(suite.Method, StaticMethods)
+                    ?? throw new MissingMethodException(suite.Type.FullName, suite.Method);
+                var parameters = entry.GetParameters();
+                object[] arguments = parameters.Length switch
+                {
+                    0 => null,
+                    1 when parameters[0].ParameterType == typeof(string[]) => [Array.Empty<string>()],
+                    _ => throw new InvalidOperationException("不支持的测试入口参数。")
+                };
+                var result = entry.Invoke(null, arguments);
+                if (result is Task task) await task;
+                string count = result is int assertions ? $" ({assertions} assertions)" : "";
+                Console.WriteLine($"PASS {suite.Suite}{count}");
+            }
+            catch (Exception error)
+            {
+                failures++;
+                Console.Error.WriteLine($"FAIL {suite.Suite}: {error.GetBaseException()}");
+            }
+        }
+        if (failures == 0)
+            Console.WriteLine($"PASS Native Core ({suites.Length} suites, .NET {Environment.Version})");
+        return failures == 0 ? 0 : 1;
+    }
+
+}
+'@
+
+& (Join-Path $PSScriptRoot 'Invoke-NativeTestProject.ps1') -Suite NativeCore -TestSources $testSources -EntrySource $entrySource

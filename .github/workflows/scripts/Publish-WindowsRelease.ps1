@@ -22,7 +22,7 @@ $apiHeaders = @{
     Authorization = "Bearer $env:GH_TOKEN"
     'X-GitHub-Api-Version' = '2022-11-28'
 }
-$notes = 'Windows x64 MSI and SHA-256. The installer is unsigned. No Mihomo or Android APK is included.'
+$notes = 'Windows x64 MSI 与 SHA-256。包含自研 HTTP/SOCKS5 分流和 Wintun TUN 接入；应用安装器未签名，Wintun 使用官方签名版本。UniVPN 为 v1 IPv4 兼容路径，真实企业网关仍需用户验收。本次不含 Android APK；安卓中文排版修改包含在源码中。'
 $checksumName = "$($plan.WindowsInstaller).sha256"
 
 function Read-GitHubJson([string[]] $Arguments) {

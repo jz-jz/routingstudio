@@ -88,7 +88,7 @@ class _UniVpnSitePageState extends State<UniVpnSitePage> {
           child: ConstrainedBox(
             constraints: const BoxConstraints(maxWidth: 620),
             child: ListView(
-              padding: const EdgeInsets.all(20),
+              padding: const EdgeInsets.all(16),
               children: [
                 Card(
                   child: Padding(
@@ -149,7 +149,19 @@ class _UniVpnSitePageState extends State<UniVpnSitePage> {
                             ),
                           ),
                           const SizedBox(height: 6),
-                          SelectableText('网关：$host · 端口：$_port'),
+                          Text(
+                            '网关',
+                            style: theme.textTheme.bodySmall?.copyWith(
+                              color: colors.onSurfaceVariant,
+                            ),
+                          ),
+                          const SizedBox(height: 4),
+                          SelectableText(
+                            host,
+                            key: const ValueKey('univpn-gateway'),
+                          ),
+                          const SizedBox(height: 8),
+                          SelectableText('端口：$_port'),
                           const SizedBox(height: 12),
                           TextField(
                             controller: _username,

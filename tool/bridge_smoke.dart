@@ -5,9 +5,12 @@ import 'dart:io';
 import 'package:routing_studio/bridge.dart';
 
 Future<void> main(List<String> args) async {
+  require(
+    args.length == 2 || (args.length == 3 && args[2] == '--imports-only'),
+    'Usage: dart tool/bridge_smoke.dart <bridge executable> <empty stage> [--imports-only]',
+  );
   final executable = File(args[0]).absolute.path;
-  final mihomo = File(args[1]).absolute.path;
-  final directory = Directory(args[2]).absolute;
+  final directory = Directory(args[1]).absolute;
   require(
     !await directory.exists() || await directory.list().isEmpty,
     'Bridge smoke requires an empty stage directory',
@@ -90,6 +93,9 @@ items:
   name: RoutingStudio Fixture
   url: https://sub.example.com/fixture-private-link
   file: current.yaml
+  selected:
+  - name: 自动导入出口
+    now: fixture-node
 - uid: other
   type: remote
   file: other.yaml
@@ -103,7 +109,7 @@ items:
       '    header: {X-RoutingStudio-Fixture: [fixture-account-a]}\n'
       '    path: ./must-not-write-to-clash.yaml\n'
       'proxy-groups:\n'
-      '- {name: 自动导入出口, type: select, use: [FixtureProvider]}\n'
+      '- {name: 自动导入出口, type: select, proxies: [DIRECT], use: [FixtureProvider]}\n'
       'rules:\n- DOMAIN-SUFFIX,example.com,REJECT\n'
       '${List.generate(49, (index) => '- DOMAIN,fixture-$index.example,DIRECT\n').join()}'
       '- MATCH,自动导入出口\n';
@@ -134,6 +140,25 @@ items:
       child.stdout.transform(utf8.decoder).transform(const LineSplitter()),
     );
     unawaited(child.stderr.drain<void>());
+    const recoveryTimeout = Duration(seconds: 8);
+    final elapsed = Stopwatch()..start();
+    while (elapsed.elapsed < recoveryTimeout) {
+      child.stdin.writeln(jsonEncode({'id': 0, 'command': 'state'}));
+      require(
+        await replies!.moveNext().timeout(recoveryTimeout - elapsed.elapsed),
+        'Bridge exited before startup recovery finished',
+      );
+      final reply = jsonDecode(replies!.current) as Json;
+      require(
+        reply['id'] == 0 && reply['error'] == null,
+        'Bridge startup recovery state request failed',
+      );
+      final state = reply['state'] as Json;
+      checkedStateLogs(state);
+      if (state['busy'] == false) return;
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+    }
+    throw StateError('Bridge startup recovery did not finish');
   }
 
   Future<void> closeBridge() async {
@@ -214,6 +239,12 @@ items:
               row['username'] == username,
         );
 
+    final manualCapture = await send('setCaptureMode', {'value': 'manual'});
+    require(
+      manualCapture['capture']?['mode'] == 'manual' &&
+          manualCapture['capture']?['active'] == false,
+      'Smoke must never apply system capture',
+    );
     final initially = vpn(await send('state'));
     require(
       initially['found'] == true && initially['available'] == 1,
@@ -234,13 +265,27 @@ items:
       importedGateway['host'] == 'vpn.example.com' &&
           importedGateway['port'] == 8443 &&
           importedGateway['username'] == 'fixture-user' &&
-          importedGateway.length == 3,
+          importedGateway['connection']?['status'] == 'disconnected' &&
+          (importedGateway['policy'] as String).startsWith(
+            'UniVPN · vpn.example.com:8443 · ',
+          ) &&
+          importedGateway.keys.toSet().difference({
+            'host',
+            'port',
+            'username',
+            'connection',
+            'policy',
+          }).isEmpty,
       'UniVPN did not fall back to ProfileUser for an empty UserName',
     );
     await requireIniUnchanged(vpnProfile, vpnText.replaceFirst('443', '8443'));
     require(
-      importedState['profile'] == null && importedState['running'] == false,
-      'UniVPN altered the Clash profile or started a connection',
+      importedState['profile'] == 'UniVPN 分流' &&
+          (importedState['policies'] as List).contains(
+            importedGateway['policy'],
+          ) &&
+          importedState['running'] == false,
+      'UniVPN did not create its inactive native profile',
     );
     require(
       !(await File(statePath).readAsString()).contains('fixture-private-value'),
@@ -378,7 +423,7 @@ items:
     );
     require(
       first['detectedClash']?['generated'] == true &&
-          first['profile'] == null &&
+          first['profile'] == 'UniVPN 分流' &&
           first['running'] == false,
       'Startup must detect without importing or starting',
     );
@@ -387,7 +432,7 @@ items:
     ).writeAsString(jsonEncode(first));
     final clashPreview = await send('importClash');
     require(
-      clashPreview['profile'] == null &&
+      clashPreview['profile'] == 'UniVPN 分流' &&
           clashPreview['running'] == false &&
           clashPreview['clashImportPreview']?['rules'] == 51 &&
           clashPreview['clashImportPreview']?['issue'] == null &&
@@ -401,12 +446,19 @@ items:
     await merged.writeAsString(originalConfig);
     final stale = await send('confirmClashImport', {}, '配置已变化');
     require(
-      stale['profile'] == null,
+      stale['profile'] == 'UniVPN 分流',
       'Stale preview changed the active profile',
     );
     await merged.writeAsString(mergedConfig);
     await send('importClash');
     final imported = await send('confirmClashImport');
+    final selection = (imported['policyGroups'] as List).cast<Json>().single;
+    require(
+      selection['name'] == '自动导入出口' &&
+          selection['selected'] == 'fixture-node' &&
+          (selection['options'] as List).first == 'DIRECT',
+      'Detected Clash selection was not retained ahead of the default DIRECT',
+    );
     require(
       imported['profile'] == 'clash-verge.yaml' &&
           imported['clash']?['subscriptionName'] == 'RoutingStudio Fixture' &&
@@ -447,7 +499,6 @@ items:
       'Original rules did not keep their order or returned a full page during polling',
     );
     if (!args.contains('--imports-only')) {
-      await send('core', {'value': mihomo});
       require(
         (await send('state'))['canStart'] == true,
         'Detected profile should start without validation',
@@ -474,7 +525,7 @@ items:
       await waitFor(
         (state) => checkedStateLogs(state).any(
           (entry) =>
-              entry['source'] == '代理核心' &&
+              entry['source'] == '自研路由核心' &&
               (entry['message'] as String).contains('forwarded.example:443'),
         ),
       );
@@ -487,11 +538,20 @@ items:
             !await File('$clashHome/must-not-write-to-clash.yaml').exists(),
         'Running the provider modified the Clash source directory',
       );
+      final cachedRequests = providerRequests;
+      await send('validate');
+      final cached = await waitFor((state) => state['busy'] == false);
+      require(
+        cached['validated'] == true && providerRequests == cachedRequests,
+        'Validation re-downloaded an unchanged provider before expiration',
+      );
       final alternateProfile = File(
         '${directory.path}/provider-account-b.yaml',
       );
       await alternateProfile.writeAsString(
-        mergedConfig.replaceFirst('fixture-account-a', 'fixture-account-b'),
+        mergedConfig
+            .replaceFirst('fixture-account-a', 'fixture-account-b')
+            .replaceFirst('proxies: [DIRECT], use:', 'use:'),
       );
       await send('profile', {'value': alternateProfile.path});
       await send('confirmClashImport');
@@ -510,8 +570,42 @@ items:
         (state) => (state['records'] as List).cast<Json>().any(
           (record) =>
               record['target'] == 'account-b.example:443' &&
-              record['problem'] == '出口认证失败',
+              (record['problem'] as String?)?.contains('认证失败') == true,
         ),
+      );
+      await send('stop');
+      await waitFor(
+        (state) => state['busy'] == false && state['running'] == false,
+      );
+      final inlineProfile = File('${directory.path}/provider-inline.yaml');
+      await inlineProfile.writeAsString(
+        'proxy-providers:\n'
+        '  InlineFixture:\n'
+        '    type: inline\n'
+        '    payload:\n'
+        '    - {name: inline-node, type: http, server: 127.0.0.1, port: ${outlet.port}}\n'
+        'proxy-groups:\n'
+        '- {name: InlineOutlet, type: select, use: [InlineFixture]}\n'
+        'rules:\n- MATCH,InlineOutlet\n',
+      );
+      await send('profile', {'value': inlineProfile.path});
+      await send('confirmClashImport');
+      await send('start');
+      final inlineRunning = await waitFor((state) => state['busy'] == false);
+      require(
+        inlineRunning['running'] == true &&
+            inlineRunning['capture']?['active'] == false,
+        'Inline provider did not start in manual mode: ${inlineRunning['message']}',
+      );
+      await connect(
+        inlineRunning['addresses'][0]['activePort'] as int,
+        'inline-provider.example:443',
+        expectSuccess: true,
+        verifyPayload: true,
+      );
+      require(
+        observedDestinations.contains('inline-provider.example:443'),
+        'Inline provider was not used',
       );
       await send('stop');
       await waitFor(
@@ -519,20 +613,7 @@ items:
       );
       await send('importClash');
       await send('confirmClashImport');
-      final processLookup = await Process.run(
-        '${Platform.environment['WINDIR']}/System32/WindowsPowerShell/v1.0/powershell.exe',
-        [
-          '-NoProfile',
-          '-NonInteractive',
-          '-Command',
-          '(Get-Process -Id $pid).ProcessName',
-        ],
-      );
-      require(
-        processLookup.exitCode == 0,
-        'Could not resolve the actual traffic process',
-      );
-      final executableName = '${(processLookup.stdout as String).trim()}.exe';
+      const executableName = 'curl.exe';
       await send('setRule', {
         'index': -1,
         'rule': {
@@ -555,17 +636,37 @@ items:
         applicationRunning['running'] == true,
         'Application-rule startup failed: ${applicationRunning['message']}',
       );
-      await connect(
-        applicationRunning['addresses'][0]['port'] as int,
-        'process-rule.example:443',
-        expectSuccess: false,
+      final processPort =
+          applicationRunning['addresses'][0]['activePort'] as int;
+      final blockedProcess = await Process.run(
+        '${Platform.environment['WINDIR']}/System32/curl.exe',
+        [
+          '-q',
+          '--silent',
+          '--noproxy',
+          '',
+          '--proxy',
+          'http://127.0.0.1:$processPort',
+          '--proxytunnel',
+          '--max-time',
+          '4',
+          '--write-out',
+          '%{http_connect}',
+          'http://process-rule.example:443/',
+        ],
+      );
+      require(
+        blockedProcess.exitCode != 0 &&
+            (blockedProcess.stdout as String).trim() == '403',
+        'The actual curl.exe process must be explicitly rejected: ${blockedProcess.stdout}',
       );
       final applicationEvidence = await waitFor(
         (state) => (state['records'] as List).cast<Json>().any(
           (record) =>
               record['target'] == 'process-rule.example:443' &&
-              (record['matchedRule'] as String).startsWith('OR(') &&
-              (record['matchedRule'] as String).contains(executableName) &&
+              (record['matchedRule'] as String).contains(
+                'PROCESS-NAME,$executableName',
+              ) &&
               record['problem'] == '规则拒绝连接',
         ),
       );
@@ -626,11 +727,11 @@ items:
       importedOriginal['profile'] == 'current.yaml',
       'Failed to import the selected original file',
     );
-    await send('core', {'value': mihomo});
     final manual = await send('profile', {'value': configuration.path});
     require(
       manual['profile'] == 'current.yaml' &&
-          manual['clashImportPreview']?['outlets'] == 2,
+          manual['clashImportPreview']?['outlets'] ==
+              2 + gateways(vpn(manual)).length,
       'Manual selection imported without confirmation',
     );
     final manualContents = await configuration.readAsString();
@@ -829,7 +930,7 @@ items:
     );
     require(
       (records['records'] as List).cast<Json>().any(
-        (record) => record['problem'] == '出口认证失败',
+        (record) => (record['problem'] as String?)?.contains('认证失败') == true,
       ),
       'No upstream failure in records',
     );
@@ -893,7 +994,7 @@ items:
         (record) =>
             record['target'] == 'example.com:443' &&
             record['outlet'] == '备用出口' &&
-            record['problem'] == '出口认证失败',
+            (record['problem'] as String?)?.contains('认证失败') == true,
       ),
     );
     await closeBridge();
@@ -955,7 +1056,7 @@ items:
     await closeBridge();
     stdout.writeln(
       'PASS UniVPN username fallback, editing, rejection, restart and refresh; '
-      'Clash detection/import, rule protection, save/export, Mihomo validation, '
+      'Clash detection/import, rule protection, save/export, native validation, '
       'two TCP entries, redacted in-memory logs, first-match order and EOF cleanup',
     );
   } finally {
@@ -1042,18 +1143,19 @@ Future<void> connect(
   );
   try {
     socket.write('CONNECT $destination HTTP/1.1\r\nHost: $destination\r\n\r\n');
-    if (expectSuccess) {
-      final response = StringBuffer();
-      do {
-        require(
-          await replies.moveNext().timeout(const Duration(seconds: 4)),
-          'Proxy closed before responding to CONNECT',
-        );
-        response.write(replies.current);
-      } while (!response.toString().contains('\r\n\r\n'));
+    final response = StringBuffer();
+    do {
       require(
-        response.toString().startsWith('HTTP/1.1 200'),
-        'Proxy tunnel did not connect',
+        await replies.moveNext().timeout(const Duration(seconds: 4)),
+        'Proxy closed before responding to CONNECT $destination',
+      );
+      response.write(replies.current);
+    } while (!response.toString().contains('\r\n\r\n'));
+    final status = response.toString().split('\r\n').first;
+    if (expectSuccess) {
+      require(
+        status.startsWith('HTTP/1.1 200 '),
+        'Proxy tunnel did not connect for $destination: $status',
       );
       if (verifyPayload) {
         const payload = 'routingstudio-payload';
@@ -1069,7 +1171,11 @@ Future<void> connect(
         require(echoed.toString() == payload, 'Tunnel payload was not relayed');
       }
     } else {
-      while (await replies.moveNext().timeout(const Duration(seconds: 4))) {}
+      require(
+        status.startsWith('HTTP/1.1 403 ') ||
+            status.startsWith('HTTP/1.1 502 '),
+        'Expected explicit proxy rejection for $destination: $status',
+      );
     }
   } finally {
     socket.destroy();
