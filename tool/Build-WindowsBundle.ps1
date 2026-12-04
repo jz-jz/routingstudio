@@ -5,7 +5,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
-$flutterCommand = (Get-Command $Flutter -CommandType Application).Source
+$flutterCommand = (Get-Command $Flutter -CommandType Application | Select-Object -First 1).Source
 Push-Location $repo
 try {
     & (Join-Path $PSScriptRoot 'Invoke-PortableFlutterAot.ps1') -Build {
