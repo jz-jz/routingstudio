@@ -1,7 +1,6 @@
 using System.Diagnostics;
 using System.Globalization;
 using System.Net;
-using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.ComTypes;
 using System.Runtime.Versioning;
@@ -328,21 +327,12 @@ internal sealed partial class SystemProxyLease : IDisposable
         var signal = Interlocked.Exchange(ref stop, null);
         if (signal == null) return;
         using (signal)
+        using (watchdog)
         {
-            Exception recovery = null;
-            try
-            {
-                if (!UnderMutex(mutexName, () => RecoverIfCurrent(journalPath, id)))
-                    throw new IOException("代理租约恢复记录已变化，无法确认恢复结果。");
-            }
-            catch (Exception error) { recovery = error; }
-            try { signal.Set(); }
-            catch (Exception error) when (recovery != null)
-            {
-                throw new AggregateException("系统代理恢复与监护通知均失败。", recovery, error);
-            }
-            finally { watchdog.Dispose(); }
-            if (recovery != null) ExceptionDispatchInfo.Capture(recovery).Throw();
+            if (!UnderMutex(mutexName, () => RecoverIfCurrent(journalPath, id)))
+                throw new IOException("代理租约恢复记录已变化，无法确认恢复结果。");
+            // 恢复失败时让监护进程继续等 owner 退出，不发正常停止信号。
+            signal.Set();
         }
     }
 

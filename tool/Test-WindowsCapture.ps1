@@ -142,10 +142,16 @@ internal static partial class NativeEgress
 
     internal static void AssertCaptureRoute(IPAddress target, IPAddress source, int expectedIndex)
     {
+        var (error, index) = ReadCaptureRoute(target, source);
+        if (error != 0 || index != expectedIndex)
+            throw new IOException($"Windows 未为测试源地址选中 TUN 路由，未发包（状态 {error}）。");
+    }
+
+    internal static (uint Status, uint InterfaceIndex) ReadCaptureRoute(IPAddress target, IPAddress source)
+    {
         SockaddrInet from = TestSocketAddress(source), to = TestSocketAddress(target);
         uint error = GetBestRoute2(IntPtr.Zero, 0, in from, in to, 0, out var route, out _);
-        if (error != 0 || route.Index != expectedIndex)
-            throw new IOException($"Windows 未为测试源地址选中 TUN 路由，未发包（状态 {error}）。");
+        return (error, route.Index);
     }
 
     private static SockaddrInet TestSocketAddress(IPAddress address)
@@ -187,6 +193,14 @@ internal static partial class NativeEgress
         2 or 87 or 1168 => false,
         _ => throw new IOException($"无法核对 Capture 网卡是否残留（状态 {status}）。")
     };
+}
+
+internal sealed partial class NativeTunCapture
+{
+    // TCP 流只由捕获到的初始 SYN 创建；精确匹配原五元组和实际 NAT 路径。
+    internal bool TestObservedNatTcp(IPEndPoint source, IPEndPoint destination) =>
+        flows.TryGetValue(new NativeNatFlow(ProtocolType.Tcp, source.Address, checked((ushort)source.Port),
+            destination.Address, checked((ushort)destination.Port)), out var state) && state.Path == PathKind.Nat;
 }
 
 internal sealed class NativeTestEntry
@@ -555,7 +569,7 @@ internal sealed class NativeTestEntry
                 await ExerciseAsync("IPv6", Target6, capture.Address6, v6.Mtu, token);
                 await VerifyCurlAsync(engine, processRule, token);
                 await VerifyStunAsync(engine, stun, stunRule, token);
-                await ExerciseAsync("绑定物理 IPv4", Target4, physical.Address4, v4.Mtu, token);
+                await ExerciseAsync("绑定物理 IPv4", Target4, physical.Address4, v4.Mtu, token, physicalSource: true);
                 if (capture.Completion.IsCompleted)
                     throw new IOException("验证期间 Capture 提前退出。", capture.Completion.Exception);
             }
@@ -779,10 +793,20 @@ internal sealed class NativeTestEntry
         return true;
     }
 
-    private async Task ExerciseAsync(string label, IPAddress target, IPAddress source, int mtu, CancellationToken token)
+    private async Task ExerciseAsync(string label, IPAddress target, IPAddress source, int mtu, CancellationToken token,
+        bool physicalSource = false)
     {
         Console.WriteLine($"RUN  {label} TCP NAT / UDP 捕获回注");
-        NativeEgress.AssertCaptureRoute(target, source, capture.InterfaceIndex);
+        if (physicalSource)
+        {
+            // 带源地址的路由查询不代表已绑定 socket 的实际发包路径，以 Capture 观测验收。
+            Diagnose("物理源地址路由查询", () =>
+            {
+                var (status, routeIndex) = NativeEgress.ReadCaptureRoute(target, source);
+                Console.Error.WriteLine($"[DIAG route] status={status} routeIndex={routeIndex} tunIndex={capture.InterfaceIndex}; 以实际发包和 Capture 观测验收");
+            });
+        }
+        else NativeEgress.AssertCaptureRoute(target, source, capture.InterfaceIndex);
         var before = capture.GetStats();
         int maxUdp = mtu - (target.AddressFamily == AddressFamily.InterNetwork ? 20 : 40) - 8;
         if (mtu < (target.AddressFamily == AddressFamily.InterNetwork ? 576 : 1280) || mtu > ushort.MaxValue)
@@ -830,6 +854,10 @@ internal sealed class NativeTestEntry
             clientLocal = client.Client.LocalEndPoint.ToString();
             clientStage = "connect";
             await client.ConnectAsync(target, TcpPort, token);
+            var bound = (IPEndPoint)client.Client.LocalEndPoint;
+            clientLocal = bound.ToString();
+            if (!bound.Address.Equals(source) || bound.Port == 0)
+                throw new IOException("TCP 客户端实际绑定地址或端口与用例不符。");
             var stream = client.GetStream();
             clientStage = "write-request";
             await stream.WriteAsync(payload, token);
@@ -845,6 +873,9 @@ internal sealed class NativeTestEntry
             clientStage = "wait-reply-FIN";
             if (await stream.ReadAsync(new byte[1], token) != 0)
                 throw new IOException("TCP 大流回显或反向 FIN 检查失败。");
+            clientStage = "verify-capture";
+            if (!capture.TestObservedNatTcp(bound, new IPEndPoint(target, TcpPort)))
+                throw new IOException($"Capture 未观察到该 TCP 五元组的 NAT 流：{bound} 到 {new IPEndPoint(target, TcpPort)}。");
             clientStage = "complete";
         }
 
