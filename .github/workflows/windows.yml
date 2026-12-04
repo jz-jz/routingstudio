@@ -210,6 +210,8 @@ jobs:
           if ($captureFailure) {
             throw $captureFailure
           }
+          # 服务不存在的 1060 已显式验收；不能让它成为 Actions 包装脚本的退出码。
+          $global:LASTEXITCODE = 0
       - name: Install pinned Flutter
         shell: pwsh
         run: |
