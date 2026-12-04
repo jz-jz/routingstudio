@@ -13,6 +13,7 @@ internal sealed class SystemCaptureSession : IAsyncDisposable
     private readonly Dictionary<string, UniVpnGateway> gateways;
     private readonly UniVpnPacketOutlet outlets = new();
     private readonly CancellationTokenSource lifetime = new();
+    private readonly TaskCompletionSource publication = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly object lifecycle = new();
     private readonly ConditionalWeakTable<UniVpnSession, Task<Exception>> attachments = new();
     private readonly ConcurrentQueue<RuntimeLog> outletLogs = new();
@@ -98,6 +99,7 @@ internal sealed class SystemCaptureSession : IAsyncDisposable
                 throw new IOException("系统流量接入在发布前已结束。");
             engine.UniVpnConnect = ConnectUniVpnAsync;
             active = true;
+            publication.TrySetResult();
         }
     }
 
@@ -166,6 +168,8 @@ internal sealed class SystemCaptureSession : IAsyncDisposable
     {
         if (NativeIpPacket.Read(packet.Span, out NativeIpPacketInfo info) != NativeIpPacketStatus.Success)
             return true;
+        // 启动自检不走 raw 路径；普通流在发布前不要把未就绪误判成拒绝。
+        await publication.Task.WaitAsync(cancellation).ConfigureAwait(false);
         // 强制出口的内部 socket 优先于普通应用规则；旧会话关闭后也不能改走其他出口。
         if (outlets.TryGetForcedSession(info, out UniVpnSession session) ||
             outlets.TryGetOriginalSession(info, out session))

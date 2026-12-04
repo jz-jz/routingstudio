@@ -22,6 +22,7 @@ internal static class DesktopLifecycleTest
         try
         {
             VerifyStartupCancellation(context, deadline.Token);
+            VerifyUnpublishedPacketCancellation(context, deadline.Token);
             VerifyStop(context, null, deadline.Token);
             VerifyStop(context, new TimeoutException("测试注入：等待代理恢复超时。"), deadline.Token);
             VerifyStop(context, new IOException("测试注入：恢复代理失败。"), deadline.Token);
@@ -56,6 +57,35 @@ internal static class DesktopLifecycleTest
         {
             resumeStartup?.Invoke();
             Pump(context, workspace.CloseAsync(), cancellation);
+        }
+    }
+
+    private static void VerifyUnpublishedPacketCancellation(LoopContext context, CancellationToken cancellation)
+    {
+        using var engine = new ProxyEngine(new ProxyEndpoints(18080, 0, new Dictionary<string, int>()));
+        var accounts = new UniVpnCoordinator();
+        var session = NewCapture(engine, accounts, []);
+        using var captureStop = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
+        try
+        {
+            // 合法的 IPv4 UDP 单报文，只进入真实的 raw 回调；没有创建或模拟 TUN。
+            byte[] packet = Convert.FromHexString("4500001D0001000040118E7DC000020AC6336414C00001BB00090000A5");
+            Check(NativeIpPacket.Read(packet, out var info) == NativeIpPacketStatus.Success &&
+                info.Protocol == ProtocolType.Udp, "发布等待使用有效的应用 UDP 报文");
+            var request = new ProxyRequest(info.DestinationAddress.ToString(), info.DestinationPort,
+                null, 0, info.DestinationAddress);
+            var queued = RouteRawAsync(session, packet, request, captureStop.Token);
+            Check(!queued.IsCompleted && !session.Active, "未发布的 UDP 报文等待，不提前选路或拒绝");
+            captureStop.Cancel();
+            try { Pump(context, queued, cancellation); }
+            catch (OperationCanceledException error) when (error.CancellationToken == captureStop.Token) { }
+            Check(queued.IsCanceled && !session.Active, "捕获取消释放等待，不依赖随后发布");
+        }
+        finally
+        {
+            captureStop.Cancel();
+            Pump(context, session.DisposeAsync().AsTask(), cancellation);
+            Pump(context, accounts.DisposeAsync().AsTask(), cancellation);
         }
     }
 
@@ -221,4 +251,7 @@ internal static class DesktopLifecycleTest
     private static extern ref Task Disposal(SystemCaptureSession capture);
     [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "DisposeCoreAsync")]
     private static extern Task DisposeCoreAsync(SystemCaptureSession capture);
+    [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "RouteRawAsync")]
+    private static extern Task<bool> RouteRawAsync(SystemCaptureSession capture, ReadOnlyMemory<byte> packet,
+        ProxyRequest request, CancellationToken cancellation);
 }

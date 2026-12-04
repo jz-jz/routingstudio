@@ -524,6 +524,7 @@ internal sealed partial class SystemProxyLease : IDisposable
             var security = new DirectorySecurity();
             SetUserOnlyAcl(security, user, InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit);
             folder.Create(security);
+            folder.Refresh();
         }
         if ((folder.Attributes & FileAttributes.ReparsePoint) != 0)
             throw new IOException("代理恢复目录不能使用目录链接。");

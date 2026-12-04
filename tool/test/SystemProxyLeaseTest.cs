@@ -6,7 +6,7 @@ using System.Text.Json;
 
 namespace RoutingStudio;
 
-// 与实现单独编译；只测试内存转换，不调用 WinINet、DPAPI、进程或文件接口。
+// 只测试内存转换和构建暂存目录的 ACL，不调用 WinINet、防火墙、DPAPI 或监护进程。
 internal sealed partial class SystemProxyLease
 {
     static void Main()
@@ -83,8 +83,19 @@ internal sealed partial class SystemProxyLease
                 throw new InvalidOperationException("shared recovery ACL was accepted");
             }
             catch (UnauthorizedAccessException) { }
+
+            // helper 的 finally 会回收整个构建暂存区，包括这里新建的目录。
+            string path = JournalPath(Path.Combine(AppContext.BaseDirectory, $"recovery-acl-{Guid.NewGuid():N}"));
+            Check(!EnsureRecoveryDirectory(path, create: false), "new recovery directory is absent");
+            Check(EnsureRecoveryDirectory(path, create: true), "create recovery directory without stale attributes");
+            var created = new DirectoryInfo(Path.GetDirectoryName(path)!);
+            Check(created.Exists && (created.Attributes & FileAttributes.ReparsePoint) == 0,
+                "fresh recovery directory exists and is not a reparse point");
+            CheckUserOnlyAcl(created.GetAccessControl(AccessControlSections.Owner | AccessControlSections.Access), UserSid());
+            Check(EnsureRecoveryDirectory(path, create: false), "read back the existing recovery directory ACL");
+            Console.WriteLine("PASS: fresh recovery directory and persisted current-user-only ACL");
         }
-        Console.WriteLine("PASS: proxy ownership, partial recovery, journal conversion/redaction and native layouts (no system access)");
+        Console.WriteLine("PASS: proxy ownership, partial recovery, journal conversion/redaction and native layouts");
     }
 
     static Journal ConvertJournal(Journal data)

@@ -1,15 +1,7 @@
-name: Android native rebuild
+name: Legacy Android core maintenance
 
 on:
-  pull_request:
-    paths:
-      - 'android/engines/mihomo/**'
-      - 'tool/Assert-AndroidPayloadPrivacy.ps1'
-      - 'tool/Build-AndroidReleaseCore.ps1'
-      - 'tool/Get-AndroidCoreBuildSpec.ps1'
-      - 'tool/New-AndroidEasyTierModule.ps1'
-      - 'tool/Rebuild-AndroidEasyTier.ps1'
-      - '.github/workflows/android-native.yml'
+  # 旧 APK 的对应源码维护入口；不再随新版 PR 自动重建第三方核心。
   workflow_dispatch:
 
 permissions:
