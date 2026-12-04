@@ -397,7 +397,16 @@ internal sealed class NativeDivertDevice : IAsyncDisposable
     }
 
     internal static bool TryDecode(ReadOnlySpan<byte> captured, NativeDivertAddress address, long generation,
-        out NativeDivertPacket packet) => TryDecode(captured, address, generation, null, out packet, out _);
+        out NativeDivertPacket packet)
+    {
+        if (!address.IsNetworkPacket || !address.Has(NativeDivertAddress.Outbound) ||
+            address.Has(NativeDivertAddress.Loopback) || address.IfIdx == 0)
+        {
+            packet = null;
+            return false;
+        }
+        return TryDecode(captured, address, generation, null, out packet, out _);
+    }
 
     private static bool TryDecode(ReadOnlySpan<byte> captured, NativeDivertAddress address, long generation,
         long[,,,,] counts, out NativeDivertPacket packet, out bool familyMismatch)
@@ -428,9 +437,11 @@ internal sealed class NativeDivertDevice : IAsyncDisposable
         byte[] normalized = captured.ToArray();
         if (status == NativeIpPacketStatus.InvalidChecksum)
         {
-            // 只修驱动未声明有效的校验和；结构校验和普通严格 Read 仍是关口。
-            status = NativeIpPacket.NormalizeCapturedChecksums(normalized, address.Has(NativeDivertAddress.IpChecksum),
-                address.Has(NativeDivertAddress.TcpChecksum), address.Has(NativeDivertAddress.UdpChecksum));
+            // WinDivert 2.2.2 从 NDIS 发送卸载位推导 IPChecksum，未实算 IPv4 头。
+            // 仅在已核对的物理出站副本上补算 IPv4 头；传输层为有效时仍严格验算。
+            status = NativeIpPacket.NormalizeCapturedChecksums(normalized, ipChecksumValid: false,
+                tcpChecksumValid: address.Has(NativeDivertAddress.TcpChecksum),
+                udpChecksumValid: address.Has(NativeDivertAddress.UdpChecksum));
             Count(DecodeStage.Normalize, status);
             if (status != NativeIpPacketStatus.Success) return false;
             status = NativeIpPacket.Read(normalized, out info);
@@ -443,7 +454,8 @@ internal sealed class NativeDivertDevice : IAsyncDisposable
         if (info.Protocol == ProtocolType.Udp &&
             BinaryPrimitives.ReadUInt16BigEndian(normalized.AsSpan(info.IpHeaderLength + 6)) == 0)
         {
-            status = NativeIpPacket.NormalizeCapturedChecksums(normalized, true, true, false);
+            status = NativeIpPacket.NormalizeCapturedChecksums(normalized, ipChecksumValid: false,
+                tcpChecksumValid: true, udpChecksumValid: false);
             Count(DecodeStage.NormalizeMissingUdp, status);
             if (status != NativeIpPacketStatus.Success) return false;
             status = NativeIpPacket.Read(normalized, out info);

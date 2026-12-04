@@ -37,6 +37,7 @@ namespace RoutingStudio
             ReadVectors();
             RewriteVectors();
             NormalizeCapturedVectors();
+            DecodeDivertIpv4Vectors();
             ResponseVectors();
             RejectInvalidPackets();
             RejectUnsupportedPackets();
@@ -221,6 +222,59 @@ namespace RoutingStudio
             byte[] before = (byte[])packet.Clone();
             Equal(expected, NativeIpPacket.NormalizeCapturedChecksums(packet, ipValid, tcpValid, udpValid), scenario);
             Equal(true, packet.AsSpan().SequenceEqual(before), "拒绝时不改写原包");
+        }
+
+        private static void DecodeDivertIpv4Vectors()
+        {
+            // 复用固定线缆报文，只替换捕获时的校验和字段。
+            foreach (int badIpChecksum in new[] { 0, 0x1234 })
+            {
+                byte[] tcp = Bytes(Ipv4Tcp);
+                SetWord(tcp, 10, badIpChecksum);
+                VerifyDecoded(Ipv4Tcp, tcp, NativeDivertAddress.TcpChecksum | NativeDivertAddress.UdpChecksum,
+                    6, 24, "保留已校验的 TCP，只补算 IPv4 头");
+                SetWord(tcp, 40, 0x1234);
+                VerifyDecoded(Ipv4Tcp, tcp, NativeDivertAddress.UdpChecksum,
+                    6, 24, "补算 IPv4 头和未完成的 TCP 校验和");
+
+                byte[] udp = Bytes(Ipv4Udp);
+                SetWord(udp, 10, badIpChecksum);
+                SetWord(udp, 26, badIpChecksum);
+                VerifyDecoded(Ipv4Udp, udp, NativeDivertAddress.TcpChecksum,
+                    17, 20, "补算 IPv4 头和未完成的 UDP 校验和");
+            }
+
+            RejectCorruptTransport(Ipv4Tcp, NativeDivertAddress.TcpChecksum, "TCP");
+            RejectCorruptTransport(Ipv4Udp, NativeDivertAddress.UdpChecksum, "UDP");
+
+            static NativeDivertAddress Outbound(uint transportFlags) => new()
+            {
+                Flags = NativeDivertAddress.Outbound | NativeDivertAddress.IpChecksum | transportFlags,
+                IfIdx = 7
+            };
+
+            static void VerifyDecoded(string expected, byte[] packet, uint transportFlags, int protocol,
+                int ipLength, string scenario)
+            {
+                Status(NativeIpPacketStatus.InvalidChecksum, packet, "普通 Read 拒绝捕获的坏 IPv4 头");
+                Equal(true, NativeDivertDevice.TryDecode(packet, Outbound(transportFlags), 1, out var decoded), scenario);
+                byte[] normalized = decoded.Bytes.ToArray();
+                WireEquals(expected, normalized, "归一化结果逐字节保留预期报头和载荷");
+                CheckWireChecksums(normalized, 4, protocol, ipLength);
+                Status(NativeIpPacketStatus.Success, normalized, "归一化后通过普通严格 Read");
+                Status(NativeIpPacketStatus.InvalidChecksum, packet, "原输入仍不能通过普通 Read");
+            }
+
+            static void RejectCorruptTransport(string wire, uint transportFlag, string protocol)
+            {
+                byte[] packet = Bytes(wire);
+                packet[^1] ^= 1;
+                Status(NativeIpPacketStatus.InvalidChecksum, packet, $"普通 Read 拒绝损坏的 {protocol} 载荷");
+                SetWord(packet, 10, 0);
+                Equal(false, NativeDivertDevice.TryDecode(packet, Outbound(transportFlag), 1, out var decoded),
+                    $"补算 IPv4 头不能掩盖标为有效却已损坏的 {protocol} 载荷");
+                Equal<NativeDivertPacket>(null, decoded, "失败时不返回待回注报文");
+            }
         }
 
         private static void ResponseVectors()
