@@ -71,6 +71,14 @@ internal sealed class NativeDivertPacket(
 // 单包未通过或不能注入；捕获循环可丢弃该包，句柄并未整体失效。
 internal sealed class NativeDivertPacketException(string message, Exception inner = null) : IOException(message, inner);
 
+internal readonly record struct NativeDivertDecodeCount(string Stage, string Status, int IpVersion,
+    string Transport, int ChecksumBits, long Count);
+
+internal sealed record NativeDivertReceiveSnapshot(long RecvSuccess, long Recv122, long RecvError,
+    long InvalidLength, long InvalidNetworkEvent, long NotOutbound, long Loopback, long MissingIfIdx,
+    long TunIfIdx, long DecodeRejected, long AddressFamilyMismatch, long QueueFull,
+    NativeDivertDecodeCount[] DecodeCounts);
+
 internal sealed class NativeDivertDevice : IAsyncDisposable
 {
     // 2.2.2 的 dll/windivert.c 使用 WINDIVERT_DEVICE_NAME，其值在 include/windivert_device.h 中定义。
@@ -85,6 +93,10 @@ internal sealed class NativeDivertDevice : IAsyncDisposable
     private const int ErrorInsufficientBuffer = 122, ErrorHostUnreachable = 1232;
     private const int ShutdownBoth = 3;
     private const int MaximumPacketSize = 40 + 0xffff, ReceiveCapacity = 256;
+    private enum DecodeStage { Read, Normalize, ReadAfterNormalize, NormalizeMissingUdp, ReadAfterMissingUdp }
+    private const int DecodeFamilies = 3, DecodeTransports = 3, ChecksumCombinations = 8;
+    private static readonly DecodeStage[] DecodeStages = Enum.GetValues<DecodeStage>();
+    private static readonly NativeIpPacketStatus[] DecodeStatuses = Enum.GetValues<NativeIpPacketStatus>();
     private static readonly object OpenGate = new();
     private static bool activeFilter;
     private static long nextGeneration;
@@ -105,8 +117,38 @@ internal sealed class NativeDivertDevice : IAsyncDisposable
     private volatile bool _closing;
     private Exception _receiveFailure;
     private long _dropped;
+    private long _recvSuccess, _recv122, _recvError, _invalidLength, _invalidNetworkEvent;
+    private long _notOutbound, _loopback, _missingIfIdx, _tunIfIdx, _decodeRejected, _addressFamilyMismatch, _queueFull;
+    // IP 只分未知、IPv4、IPv6；传输只分其它、TCP、UDP；不保存任何报文或端点。
+    private readonly long[,,,,] _decodeCounts = new long[DecodeStages.Length, DecodeStatuses.Length,
+        DecodeFamilies, DecodeTransports, ChecksumCombinations];
 
     internal long DroppedPackets => Interlocked.Read(ref _dropped);
+
+    internal NativeDivertReceiveSnapshot Snapshot => new(
+        Interlocked.Read(ref _recvSuccess), Interlocked.Read(ref _recv122), Interlocked.Read(ref _recvError),
+        Interlocked.Read(ref _invalidLength), Interlocked.Read(ref _invalidNetworkEvent),
+        Interlocked.Read(ref _notOutbound), Interlocked.Read(ref _loopback), Interlocked.Read(ref _missingIfIdx),
+        Interlocked.Read(ref _tunIfIdx), Interlocked.Read(ref _decodeRejected),
+        Interlocked.Read(ref _addressFamilyMismatch), Interlocked.Read(ref _queueFull), GetDecodeCounts());
+
+    private NativeDivertDecodeCount[] GetDecodeCounts()
+    {
+        var result = new List<NativeDivertDecodeCount>();
+        foreach (DecodeStage stage in DecodeStages)
+        foreach (NativeIpPacketStatus status in DecodeStatuses)
+        for (int family = 0; family < DecodeFamilies; family++)
+        for (int transport = 0; transport < DecodeTransports; transport++)
+        for (int bits = 0; bits < ChecksumCombinations; bits++)
+        {
+            long count = Interlocked.Read(ref _decodeCounts[(int)stage, (int)status, family, transport, bits]);
+            if (count != 0)
+                result.Add(new NativeDivertDecodeCount(stage.ToString(), status.ToString(),
+                    family switch { 1 => 4, 2 => 6, _ => 0 },
+                    transport switch { 1 => "Tcp", 2 => "Udp", _ => "Other" }, bits, count));
+        }
+        return result.ToArray();
+    }
 
     private NativeDivertDevice(VerifiedModule files, DivertHandle handle, uint tunInterfaceIndex,
         ReceiveDelegate receive, SendDelegate send, ShutdownDelegate shutdown)
@@ -296,20 +338,35 @@ internal sealed class NativeDivertDevice : IAsyncDisposable
                     // WinDivertRecv 文档：122 表示此包大于缓冲区，不表示捕获句柄失效。
                     if (error == ErrorInsufficientBuffer)
                     {
-                        Interlocked.Increment(ref _dropped);
+                        CountDrop(ref _recv122);
                         continue;
                     }
+                    Interlocked.Increment(ref _recvError);
                     throw Win32Failure("接收 WinDivert 物理报文", error);
                 }
+                Interlocked.Increment(ref _recvSuccess);
                 if (_closing) break;
-                if (count == 0 || count > buffer.Length || !address.IsNetworkPacket)
+                if (count == 0 || count > buffer.Length)
+                {
+                    Interlocked.Increment(ref _invalidLength);
                     throw new InvalidDataException("WinDivert NETWORK ABI 返回了无效的报文长度或事件。");
-                if (!address.Has(NativeDivertAddress.Outbound) ||
-                    address.Has(NativeDivertAddress.Loopback) || address.IfIdx == 0 ||
-                    address.IfIdx == _tunInterfaceIndex ||
-                    !TryDecode(buffer.AsSpan(0, (int)count), address, _generation, out NativeDivertPacket packet) ||
-                    !_packets.Writer.TryWrite(packet))
-                    Interlocked.Increment(ref _dropped);
+                }
+                if (!address.IsNetworkPacket)
+                {
+                    Interlocked.Increment(ref _invalidNetworkEvent);
+                    throw new InvalidDataException("WinDivert NETWORK ABI 返回了无效的报文长度或事件。");
+                }
+                if (!address.Has(NativeDivertAddress.Outbound)) CountDrop(ref _notOutbound);
+                else if (address.Has(NativeDivertAddress.Loopback)) CountDrop(ref _loopback);
+                else if (address.IfIdx == 0) CountDrop(ref _missingIfIdx);
+                else if (address.IfIdx == _tunInterfaceIndex) CountDrop(ref _tunIfIdx);
+                else if (!TryDecode(buffer.AsSpan(0, (int)count), address, _generation, _decodeCounts,
+                    out NativeDivertPacket packet, out bool familyMismatch))
+                {
+                    if (familyMismatch) CountDrop(ref _addressFamilyMismatch);
+                    else CountDrop(ref _decodeRejected);
+                }
+                else if (!_packets.Writer.TryWrite(packet)) CountDrop(ref _queueFull);
             }
         }
         catch (Exception error)
@@ -325,6 +382,12 @@ internal sealed class NativeDivertDevice : IAsyncDisposable
         }
     }
 
+    private void CountDrop(ref long reason)
+    {
+        Interlocked.Increment(ref reason);
+        Interlocked.Increment(ref _dropped);
+    }
+
     private void ThrowIfReceiveStopped()
     {
         if (!_closing) return;
@@ -334,10 +397,32 @@ internal sealed class NativeDivertDevice : IAsyncDisposable
     }
 
     internal static bool TryDecode(ReadOnlySpan<byte> captured, NativeDivertAddress address, long generation,
-        out NativeDivertPacket packet)
+        out NativeDivertPacket packet) => TryDecode(captured, address, generation, null, out packet, out _);
+
+    private static bool TryDecode(ReadOnlySpan<byte> captured, NativeDivertAddress address, long generation,
+        long[,,,,] counts, out NativeDivertPacket packet, out bool familyMismatch)
     {
         packet = null;
+        familyMismatch = false;
+        int family = 0, transport = 0, bits = 0;
+        if (counts != null && !captured.IsEmpty)
+        {
+            family = (captured[0] >> 4) switch { 4 => 1, 6 => 2, _ => 0 };
+            int protocol = family == 1 ? 9 : family == 2 ? 6 : -1;
+            if (protocol >= 0 && protocol < captured.Length)
+                transport = captured[protocol] switch { 6 => 1, 17 => 2, _ => 0 };
+            // 仅保留三个驱动声明的有效位：IPv4=1、TCP=2、UDP=4。
+            bits = (int)((address.Flags >> 21) & 7);
+        }
+
+        void Count(DecodeStage stage, NativeIpPacketStatus status)
+        {
+            if (counts != null)
+                Interlocked.Increment(ref counts[(int)stage, (int)status, family, transport, bits]);
+        }
+
         var status = NativeIpPacket.Read(captured, out NativeIpPacketInfo info);
+        Count(DecodeStage.Read, status);
         if (status is not (NativeIpPacketStatus.Success or NativeIpPacketStatus.InvalidChecksum))
             return false;
         byte[] normalized = captured.ToArray();
@@ -346,8 +431,11 @@ internal sealed class NativeDivertDevice : IAsyncDisposable
             // 只修驱动未声明有效的校验和；结构校验和普通严格 Read 仍是关口。
             status = NativeIpPacket.NormalizeCapturedChecksums(normalized, address.Has(NativeDivertAddress.IpChecksum),
                 address.Has(NativeDivertAddress.TcpChecksum), address.Has(NativeDivertAddress.UdpChecksum));
-            if (status != NativeIpPacketStatus.Success ||
-                NativeIpPacket.Read(normalized, out info) != NativeIpPacketStatus.Success)
+            Count(DecodeStage.Normalize, status);
+            if (status != NativeIpPacketStatus.Success) return false;
+            status = NativeIpPacket.Read(normalized, out info);
+            Count(DecodeStage.ReadAfterNormalize, status);
+            if (status != NativeIpPacketStatus.Success)
                 return false;
         }
 
@@ -355,11 +443,16 @@ internal sealed class NativeDivertDevice : IAsyncDisposable
         if (info.Protocol == ProtocolType.Udp &&
             BinaryPrimitives.ReadUInt16BigEndian(normalized.AsSpan(info.IpHeaderLength + 6)) == 0)
         {
-            if (NativeIpPacket.NormalizeCapturedChecksums(normalized, true, true, false) != NativeIpPacketStatus.Success ||
-                NativeIpPacket.Read(normalized, out info) != NativeIpPacketStatus.Success)
+            status = NativeIpPacket.NormalizeCapturedChecksums(normalized, true, true, false);
+            Count(DecodeStage.NormalizeMissingUdp, status);
+            if (status != NativeIpPacketStatus.Success) return false;
+            status = NativeIpPacket.Read(normalized, out info);
+            Count(DecodeStage.ReadAfterMissingUdp, status);
+            if (status != NativeIpPacketStatus.Success)
                 return false;
         }
-        if ((info.IpVersion == 6) != address.Has(NativeDivertAddress.Ipv6))
+        familyMismatch = (info.IpVersion == 6) != address.Has(NativeDivertAddress.Ipv6);
+        if (familyMismatch)
             return false;
         packet = new NativeDivertPacket(normalized, info, address, generation);
         return true;

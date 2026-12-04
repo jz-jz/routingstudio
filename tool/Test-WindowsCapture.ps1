@@ -305,9 +305,18 @@ internal sealed class NativeTestEntry
             await using var owned = await NativeTunCapture.StartAsync(dll, engine, (_, _, _) => Task.FromResult(false), token,
                 guardian, openDivert: (tunIndex, ct) => NativeDivertDevice.StartAsync(divertDll, divertDllSha256,
                     divertDriverSha256, tunIndex, ct), isOwnEgress: NativeEgress.MatchesOwnedOutbound);
-            var health = await owned.ProbeHealthAsync(token);
-            if (!health.Healthy) throw new IOException("Capture 未通过健康检查。");
-            await owned.ProbePhysicalHealthAsync(physical, token);
+            try
+            {
+                var health = await owned.ProbeHealthAsync(token);
+                if (!health.Healthy) throw new IOException("Capture 未通过健康检查。");
+                await owned.ProbePhysicalHealthAsync(physical, token);
+            }
+            catch
+            {
+                // 子进程的标准输出只用于健康握手；失败摘要写到继承的标准错误。
+                DumpCaptureDiagnostics("capture-child", owned, includeMessages: false);
+                throw;
+            }
             if (SystemProxyLease.CaptureTestFingerprint() != before)
                 throw new IOException("Prepare 阶段提前修改了系统代理。");
             guardian.Apply(engine.Endpoints.DefaultPort, token, () => !owned.Completion.IsCompleted);
@@ -1175,11 +1184,7 @@ internal sealed class NativeTestEntry
     {
         ReportAdapter("Capture 失败", index);
         if (capture != null)
-        {
-            Diagnose("读取 Capture 计数", () =>
-                Console.Error.WriteLine($"[DIAG capture] completion={TaskOutcome(capture.Completion)} stats={JsonSerializer.Serialize(capture.GetStats())}"));
-            ReportLogs("capture", capture.TryReadLog);
-        }
+            DumpCaptureDiagnostics("capture", capture);
         ReportLogs("engine", engine.TryReadLog);
         Diagnose("读取真实路由记录", () =>
         {
@@ -1190,14 +1195,22 @@ internal sealed class NativeTestEntry
         });
     }
 
+    private static void DumpCaptureDiagnostics(string source, NativeTunCapture capture, bool includeMessages = true)
+    {
+        Diagnose("读取 Capture 计数", () =>
+            Console.Error.WriteLine($"[DIAG {source}] completion={TaskOutcome(capture.Completion)} stats={JsonSerializer.Serialize(capture.GetStats())}"));
+        ReportLogs(source, capture.TryReadLog, includeMessages);
+    }
+
     private delegate bool ReadLog(out RuntimeLog entry);
 
-    private static void ReportLogs(string source, ReadLog read) => Diagnose($"读取 {source} 运行日志", () =>
+    private static void ReportLogs(string source, ReadLog read, bool includeMessages = true) => Diagnose($"读取 {source} 运行日志", () =>
     {
         var logs = new List<RuntimeLog>();
         while (logs.Count < 200 && read(out RuntimeLog entry)) logs.Add(entry);
         foreach (var entry in logs.TakeLast(25))
-            Console.Error.WriteLine($"[DIAG {source}] {entry.time} {entry.level}: {entry.message}");
+            Console.Error.WriteLine($"[DIAG {source}] {entry.time} {entry.level}" +
+                (includeMessages ? $": {entry.message}" : ""));
     });
 
     private static void ReportConnection(ConnectionRecord entry) =>

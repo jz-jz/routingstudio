@@ -26,6 +26,7 @@ internal sealed record NativeTunCaptureStats(long ReadPackets, long NatOutboundP
     public long DivertInjectedPackets { get; init; }
     public long DivertDriverDrops { get; init; }
     public long DivertInjectionDrops { get; init; }
+    public NativeDivertReceiveSnapshot DivertReceive { get; init; }
 }
 
 // NAT 载荷字节数是实际注入的报文长度，包含可能的 TCP 重传。
@@ -339,7 +340,8 @@ internal sealed partial class NativeTunCapture : IAsyncDisposable
         DivertPassedPackets = Interlocked.Read(ref divertPassed),
         DivertInjectedPackets = Interlocked.Read(ref divertInjected),
         DivertDriverDrops = divert?.DroppedPackets ?? 0,
-        DivertInjectionDrops = Interlocked.Read(ref divertInjectionDrops)
+        DivertInjectionDrops = Interlocked.Read(ref divertInjectionDrops),
+        DivertReceive = divert?.Snapshot
     };
 
     internal bool TryReadLog(out RuntimeLog entry)
