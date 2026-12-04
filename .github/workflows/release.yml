@@ -1,25 +1,31 @@
 name: Release
 
 on:
-  push:
-    tags: ['v*']
   workflow_dispatch:
     inputs:
+      platform:
+        description: 'Platform to publish'
+        required: true
+        type: choice
+        options: [Windows]
+        default: Windows
       tag:
         description: 'Release version tag (must match pubspec.yaml on main)'
         required: true
         type: string
 
 permissions:
+  actions: read
   contents: write
 
 concurrency:
-  group: release-${{ inputs.tag || github.ref_name }}
+  group: release-${{ inputs.tag }}
   cancel-in-progress: false
 
 jobs:
   windows:
+    if: inputs.platform == 'Windows'
     uses: ./.github/workflows/windows.yml
     with:
       publish: true
-      manual_tag: ${{ inputs.tag || '' }}
+      release_tag: ${{ inputs.tag }}

@@ -1,16 +1,92 @@
 part of 'studio.dart';
 
+class _ImportedClashRulesDialog extends StatefulWidget {
+  const _ImportedClashRulesDialog({
+    required this.ruleCount,
+    required this.readPage,
+  });
+
+  final int ruleCount;
+  final Future<List<String>> Function(int) readPage;
+
+  @override
+  State<_ImportedClashRulesDialog> createState() =>
+      _ImportedClashRulesDialogState();
+}
+
+class _ImportedClashRulesDialogState extends State<_ImportedClashRulesDialog> {
+  static const _pageSize = 50;
+  int _offset = 0;
+  late Future<List<String>> _page = widget.readPage(_offset);
+
+  void _navigate(int offset) {
+    setState(() {
+      _offset = offset;
+      _page = widget.readPage(offset);
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) => AlertDialog(
+    title: const Text('Clash 原规则'),
+    content: SizedBox(
+      width: 640,
+      height: 360,
+      child: FutureBuilder<List<String>>(
+        future: _page,
+        builder: (context, snapshot) {
+          if (snapshot.connectionState != ConnectionState.done) {
+            return const Center(child: CircularProgressIndicator());
+          }
+          if (snapshot.error case final BridgeFailure error) {
+            return Center(child: Text(error.message));
+          }
+          final rules = snapshot.requireData;
+          return ListView.separated(
+            key: ValueKey(_offset),
+            itemCount: rules.length,
+            separatorBuilder: (_, _) => const Divider(height: 16),
+            itemBuilder: (_, index) =>
+                SelectableText('${_offset + index + 1}. ${rules[index]}'),
+          );
+        },
+      ),
+    ),
+    actions: [
+      Text(
+        '${_offset + 1}–${math.min(_offset + _pageSize, widget.ruleCount)} / ${widget.ruleCount}',
+      ),
+      TextButton(
+        onPressed: _offset == 0 ? null : () => _navigate(_offset - _pageSize),
+        child: const Text('上一页'),
+      ),
+      TextButton(
+        onPressed: _offset + _pageSize >= widget.ruleCount
+            ? null
+            : () => _navigate(_offset + _pageSize),
+        child: const Text('下一页'),
+      ),
+      TextButton(
+        onPressed: () => Navigator.of(context).pop(),
+        child: const Text('关闭'),
+      ),
+    ],
+  );
+}
+
 class _Header extends StatelessWidget {
   const _Header({
     required this.page,
     required this.narrow,
     required this.showWorkspaceLabel,
     required this.navigate,
+    required this.running,
   });
   final int page;
   final bool narrow;
   final bool showWorkspaceLabel;
   final ValueChanged<int> navigate;
+  final bool? running;
 
   @override
   Widget build(BuildContext context) => DecoratedBox(
@@ -24,31 +100,16 @@ class _Header extends StatelessWidget {
         height: narrow ? 56 : 66,
         child: Row(
           children: [
-            const DecoratedBox(
-              decoration: BoxDecoration(
-                color: accent,
-                borderRadius: BorderRadius.all(Radius.circular(9)),
-              ),
-              child: SizedBox.square(
-                dimension: 34,
-                child: Icon(
-                  Icons.alt_route_rounded,
-                  color: Colors.white,
-                  size: 22,
+            const Expanded(
+              flex: 2,
+              child: WindowDragRegion(
+                child: Align(
+                  alignment: Alignment.centerLeft,
+                  child: RoutingBrand(),
                 ),
               ),
             ),
-            const SizedBox(width: 9),
-            const Text(
-              'RoutingStudio',
-              style: TextStyle(
-                fontSize: 18,
-                fontWeight: FontWeight.w800,
-                letterSpacing: -.5,
-              ),
-            ),
             if (!narrow) ...[
-              const Spacer(),
               for (var index = 0; index < pages.length; index++)
                 Padding(
                   padding: const EdgeInsets.only(left: 6),
@@ -75,9 +136,10 @@ class _Header extends StatelessWidget {
                     ),
                   ),
                 ),
-              const Spacer(),
+              const Expanded(child: WindowDragRegion(child: SizedBox.expand())),
               if (showWorkspaceLabel) const _Chip('本机工作区'),
             ],
+            WindowCaptionButtons(running: running),
           ],
         ),
       ),
@@ -102,70 +164,96 @@ class _RuntimeBar extends StatelessWidget {
   final VoidCallback? addresses;
 
   @override
-  Widget build(BuildContext context) => DecoratedBox(
-    decoration: const BoxDecoration(
-      color: surface,
-      border: Border(bottom: BorderSide(color: hairline)),
-    ),
-    child: Padding(
-      padding: EdgeInsets.symmetric(horizontal: narrow ? 17 : 34, vertical: 7),
-      child: Row(
-        children: [
-          Container(
-            width: 7,
-            height: 7,
-            decoration: BoxDecoration(
-              color: running ? green : gray,
-              shape: BoxShape.circle,
-            ),
-          ),
-          const SizedBox(width: 8),
-          ConstrainedBox(
-            constraints: BoxConstraints(maxWidth: narrow ? 110 : 180),
-            child: Semantics(
-              liveRegion: true,
-              child: Text(
-                status,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(
-                  color: running ? green : ink,
-                  fontWeight: FontWeight.w700,
-                ),
-              ),
-            ),
-          ),
-          if (!narrow) ...[
-            const SizedBox(width: 14),
-            const SizedBox(height: 17, child: VerticalDivider(width: 1)),
-          ],
-          if (narrow)
-            const Spacer()
-          else
-            Expanded(
-              flex: 3,
-              child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 14),
-                child: Tooltip(
-                  message: profile ?? '尚未导入配置',
-                  child: Text(
-                    profile ?? '尚未导入配置',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(color: gray, fontSize: 12),
-                  ),
-                ),
-              ),
-            ),
-          if (addresses != null) ...[
-            TextButton(onPressed: addresses, child: const Text('代理地址')),
-            const SizedBox(width: 4),
-          ],
-          action,
-        ],
+  Widget build(BuildContext context) {
+    final stacked = narrow && MediaQuery.textScalerOf(context).scale(14) > 18;
+    final indicator = Container(
+      width: 7,
+      height: 7,
+      decoration: BoxDecoration(
+        color: running ? green : gray,
+        shape: BoxShape.circle,
       ),
-    ),
-  );
+    );
+    final label = Semantics(
+      liveRegion: true,
+      child: Text(
+        status,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: TextStyle(
+          color: running ? green : ink,
+          fontWeight: FontWeight.w700,
+        ),
+      ),
+    );
+    return DecoratedBox(
+      decoration: const BoxDecoration(
+        color: surface,
+        border: Border(bottom: BorderSide(color: hairline)),
+      ),
+      child: Padding(
+        padding: EdgeInsets.symmetric(
+          horizontal: narrow ? 17 : 34,
+          vertical: 7,
+        ),
+        child: stacked
+            ? Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Row(
+                    children: [
+                      indicator,
+                      const SizedBox(width: 8),
+                      Expanded(child: label),
+                    ],
+                  ),
+                  const SizedBox(height: 6),
+                  Align(alignment: Alignment.centerRight, child: action),
+                ],
+              )
+            : Row(
+                children: [
+                  indicator,
+                  const SizedBox(width: 8),
+                  ConstrainedBox(
+                    constraints: BoxConstraints(maxWidth: narrow ? 110 : 180),
+                    child: label,
+                  ),
+                  if (!narrow) ...[
+                    const SizedBox(width: 14),
+                    const SizedBox(
+                      height: 17,
+                      child: VerticalDivider(width: 1),
+                    ),
+                  ],
+                  if (narrow)
+                    const Spacer()
+                  else
+                    Expanded(
+                      flex: 3,
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 14),
+                        child: Tooltip(
+                          message: profile ?? '尚未导入配置',
+                          child: Text(
+                            profile ?? '尚未导入配置',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(color: gray, fontSize: 12),
+                          ),
+                        ),
+                      ),
+                    ),
+                  if (addresses != null) ...[
+                    TextButton(onPressed: addresses, child: const Text('代理地址')),
+                    const SizedBox(width: 4),
+                  ],
+                  action,
+                ],
+              ),
+      ),
+    );
+  }
 }
 
 class _RuleList extends StatelessWidget {
@@ -221,30 +309,42 @@ class _Section extends StatelessWidget {
   final Widget? action;
 
   @override
-  Widget build(BuildContext context) => Row(
-    children: [
-      Expanded(
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Semantics(
-              header: true,
-              child: Text(
-                title,
-                style: const TextStyle(
-                  fontSize: 25,
-                  fontWeight: FontWeight.w800,
-                  height: 1.25,
-                ),
-              ),
-            ),
-            const SizedBox(height: 4),
-            Text(caption, style: const TextStyle(color: gray, fontSize: 13)),
-          ],
+  Widget build(BuildContext context) => LayoutBuilder(
+    builder: (context, constraints) {
+      final stacked = constraints.maxWidth < 560;
+      final heading = Semantics(
+        header: true,
+        child: Text(
+          title,
+          style: const TextStyle(
+            fontSize: 25,
+            fontWeight: FontWeight.w800,
+            height: 1.25,
+          ),
         ),
-      ),
-      if (action != null) ...[const SizedBox(width: 10), action!],
-    ],
+      );
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          if (stacked || action == null)
+            heading
+          else
+            Row(
+              children: [
+                Expanded(child: heading),
+                const SizedBox(width: 10),
+                action!,
+              ],
+            ),
+          const SizedBox(height: 4),
+          Text(caption, style: const TextStyle(color: gray, fontSize: 13)),
+          if (stacked && action != null) ...[
+            const SizedBox(height: 10),
+            Align(alignment: Alignment.centerLeft, child: action!),
+          ],
+        ],
+      );
+    },
   );
 }
 
@@ -517,19 +617,29 @@ class _Empty extends StatelessWidget {
 }
 
 class _Editor extends StatefulWidget {
-  const _Editor({this.rule, required this.options, required this.submit});
+  const _Editor({
+    this.rule,
+    required this.options,
+    required this.submit,
+    this.initialKind = 1,
+    this.readApplications,
+    this.initialTarget,
+  });
   final Json? rule;
   final List<String> options;
   final Future<String?> Function(Json) submit;
+  final int initialKind;
+  final Future<List<Json>> Function()? readApplications;
+  final String? initialTarget;
   @override
   State<_Editor> createState() => _EditorState();
 }
 
 class _EditorState extends State<_Editor> {
-  late int kind = widget.rule?['kind'] as int? ?? 1;
+  late int kind = widget.rule?['kind'] as int? ?? widget.initialKind;
   late String? policy = widget.rule?['policy'] as String?;
   late final target = TextEditingController(
-    text: widget.rule?['target'] as String? ?? '',
+    text: widget.rule?['target'] as String? ?? widget.initialTarget ?? '',
   );
   late final port = TextEditingController(
     text: widget.rule?['port'] as String? ?? '',
@@ -573,15 +683,23 @@ class _EditorState extends State<_Editor> {
                     }),
             ),
             const SizedBox(height: 12),
+            if (kind == 0) ...[
+              OutlinedButton.icon(
+                onPressed: busy ? null : _chooseApplication,
+                icon: const Icon(Icons.apps_rounded),
+                label: const Text('从应用列表选择'),
+              ),
+              const SizedBox(height: 8),
+            ],
             TextField(
               controller: target,
               autofocus: true,
               enabled: !busy,
               key: const ValueKey('target'),
               decoration: InputDecoration(
-                labelText: const ['应用名称', '域名', 'IP 或 CIDR'][kind],
+                labelText: const ['应用进程', '域名', 'IP 或 CIDR'][kind],
                 helperText: const [
-                  '例如 mstsc.exe，需配置专用代理地址',
+                  '选择应用后，将本地代理地址填入该应用的代理设置。',
                   '例如 example.com，包含其子域名',
                   '例如 192.0.2.0/24',
                 ][kind],
@@ -631,9 +749,25 @@ class _EditorState extends State<_Editor> {
         onPressed: busy ? null : () => Navigator.pop(context),
         child: const Text('取消'),
       ),
-      FilledButton(onPressed: busy ? null : _submit, child: const Text('应用规则')),
+      FilledButton(
+        onPressed: busy ? null : _submit,
+        child: Text(widget.rule == null ? '添加规则' : '保存修改'),
+      ),
     ],
   );
+
+  Future<void> _chooseApplication() async {
+    final executable = await showDialog<String>(
+      context: context,
+      builder: (_) => _ApplicationPicker(read: widget.readApplications),
+    );
+    if (mounted && executable != null) {
+      setState(() {
+        target.text = executable;
+        error = null;
+      });
+    }
+  }
 
   Future<void> _submit() async {
     if (policy == null) {

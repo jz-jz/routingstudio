@@ -4,7 +4,7 @@ using System.Text;
 
 namespace RoutingStudio;
 
-internal sealed record UniVpnGateway(string Host, int Port);
+internal sealed record UniVpnGateway(string Host, int Port, string Username = null);
 internal sealed record UniVpnScan(bool Found, UniVpnGateway[] Gateways, bool Incomplete);
 
 internal static class UniVpnDiscovery
@@ -49,7 +49,7 @@ internal static class UniVpnDiscovery
                 }
             }
             return new(true, gateways.OrderBy(item => item.Host, StringComparer.Ordinal)
-                .ThenBy(item => item.Port).ToArray(), incomplete);
+                .ThenBy(item => item.Port).ThenBy(item => item.Username, StringComparer.Ordinal).ToArray(), incomplete);
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
@@ -58,6 +58,9 @@ internal static class UniVpnDiscovery
     }
 
     private static bool IsLink(string path) => (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0;
+
+    internal static bool ValidUsername(string value) => value is { Length: > 0 and <= 128 } && !string.IsNullOrWhiteSpace(value) &&
+        !value.Any(character => char.IsControl(character) || char.GetUnicodeCategory(character) == UnicodeCategory.Format);
 
     private static UniVpnGateway ReadGateway(string path)
     {
@@ -75,6 +78,10 @@ internal static class UniVpnDiscovery
         using var reader = new StreamReader(buffer, Utf8, detectEncodingFromByteOrderMarks: true);
         string host = null;
         string port = null;
+        string username = null;
+        string profileUser = null;
+        bool duplicateUsername = false;
+        bool duplicateProfileUser = false;
         bool global = false;
         while (reader.ReadLine() is { } raw)
         {
@@ -102,14 +109,28 @@ internal static class UniVpnDiscovery
                 if (port != null) return null;
                 port = line[(equals + 1)..].Trim().ToString();
             }
+            else if (name.Equals("UserName", StringComparison.OrdinalIgnoreCase))
+            {
+                duplicateUsername |= username != null;
+                username = line[(equals + 1)..].Trim().ToString();
+            }
+            else if (name.Equals("ProfileUser", StringComparison.OrdinalIgnoreCase))
+            {
+                duplicateProfileUser |= profileUser != null;
+                profileUser = line[(equals + 1)..].Trim().ToString();
+            }
         }
         if (!int.TryParse(port, NumberStyles.None, CultureInfo.InvariantCulture, out int number) || number is < 1 or > 65535)
             return null;
         if (host == null || host.Length > 253 || host.Contains('%'))
             return null;
+        bool useUsername = !string.IsNullOrEmpty(username);
+        string account = useUsername ? username : profileUser;
+        if ((useUsername ? duplicateUsername : duplicateProfileUser) || !ValidUsername(account))
+            account = null;
         if (IPAddress.TryParse(host, out var address))
-            return new(address.ToString(), number);
+            return new(address.ToString(), number, account);
         return Uri.CheckHostName(host) == UriHostNameType.Dns && host.All(char.IsAscii)
-            ? new(host.ToLowerInvariant(), number) : null;
+            ? new(host.ToLowerInvariant(), number, account) : null;
     }
 }

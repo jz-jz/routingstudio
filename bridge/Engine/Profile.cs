@@ -7,12 +7,14 @@ using System.Net;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Threading;
+using System.Threading.Tasks;
 #if NET10_0_OR_GREATER
 using System.Text.Json;
 #else
 using System.Web.Script.Serialization;
 #endif
-using YamlDotNet.RepresentationModel;
+using System.Text.Json.Nodes;
 
 namespace RoutingStudio
 {
@@ -97,59 +99,131 @@ namespace RoutingStudio
         }
     }
 
+    internal sealed record PolicyGroupState(string name, string[] options, string selected);
+
     internal sealed class Profile
     {
-        private readonly YamlMappingNode root;
-        private readonly YamlSequenceNode importedRules;
-        private readonly YamlMappingNode runtimeBase = new YamlMappingNode();
+        private readonly JsonObject root;
+        private readonly JsonArray importedRules;
+        private readonly JsonObject runtimeBase = new();
+        private readonly NativeProviderExpander providerExpander = new();
         internal readonly string Name;
         internal readonly string FilePath;
+        internal readonly string ContentFingerprint;
         internal readonly string RuntimeIssue;
-        internal readonly string[] Policies;
-        internal int RuleCount { get { return importedRules.Children.Count; } }
+        private readonly string[] sourcePolicies;
+        private UniVpnGateway[] uniVpnGateways = Array.Empty<UniVpnGateway>();
+        private readonly bool nativeProfile;
+        private Dictionary<string, string[]> policyOptions = new(StringComparer.Ordinal);
+        internal string[] Policies => sourcePolicies.Concat(uniVpnGateways.Select(UniVpnPolicy)).ToArray();
+        internal readonly string[] ProxyProviderNames;
+        internal int RuleCount { get { return importedRules.Count; } }
 
-        internal Profile(string path)
+        internal IEnumerable<string> ReadRules(int offset, int limit) =>
+            importedRules.Skip(offset).Take(limit).Select(rule =>
+            {
+                string text = rule.GetValue<string>();
+                return text.Length > 512 ? text.Substring(0, 512) + "…" : text;
+            });
+
+        internal static string DisplayName(string name, string fallback) =>
+            string.IsNullOrWhiteSpace(name) || name.Length > 128 || name.Contains("://") || name.Any(char.IsControl)
+                ? fallback : name.Trim();
+
+        internal Profile(string path, string workspaceId)
         {
             FilePath = Path.GetFullPath(path);
             Name = Path.GetFileName(FilePath);
-            if (new FileInfo(path).Length > 4 * 1024 * 1024)
-                throw new InvalidDataException("配置超过 4 MiB。");
-
-            var stream = new YamlStream();
-            using (var reader = new StreamReader(path, new UTF8Encoding(false, true), true))
-                stream.Load(reader);
-            if (stream.Documents.Count != 1 || !(stream.Documents[0].RootNode is YamlMappingNode))
-                throw new InvalidDataException("需要一个 Clash YAML 或 JSON 配置。");
-
-            root = (YamlMappingNode)stream.Documents[0].RootNode;
+            using (var file = File.OpenRead(FilePath))
+            {
+                if (file.Length > 4 * 1024 * 1024)
+                    throw new InvalidDataException("配置超过 4 MiB。");
+                using (var hash = SHA256.Create())
+                    ContentFingerprint = Convert.ToBase64String(hash.ComputeHash(file));
+                file.Position = 0;
+                using (var reader = new StreamReader(file, new UTF8Encoding(false, true), true))
+                    root = ClashYaml.Read(reader);
+            }
             importedRules = Sequence("rules");
-            if (importedRules.Children.Any(node => !(node is YamlScalarNode) ||
-                string.IsNullOrWhiteSpace(((YamlScalarNode)node).Value)))
+            if (importedRules.Any(node => node is not JsonValue scalar ||
+                !scalar.TryGetValue(out string text) || string.IsNullOrWhiteSpace(text)))
                 throw new InvalidDataException("原配置的 rules 必须由规则字符串组成。");
 
             var policies = new List<string> { "DIRECT", "REJECT" };
             foreach (string key in new[] { "proxies", "proxy-groups" })
             {
-                foreach (YamlNode entry in Sequence(key))
+                foreach (JsonNode entry in Sequence(key))
                 {
-                    var mapping = entry as YamlMappingNode;
+                    var mapping = entry as JsonObject;
                     string name = mapping == null ? null : Scalar(mapping, "name");
-                    if (string.IsNullOrWhiteSpace(name))
-                        throw new InvalidDataException("节点或策略组缺少名称。");
-                    policies.Add(name);
+                    policies.Add(NativeRoutingPlan.ValidatePolicyName(name));
                 }
             }
-            Policies = policies.Distinct(StringComparer.Ordinal).ToArray();
-            try { PrepareRuntime(); }
+            sourcePolicies = policies.Distinct(StringComparer.Ordinal).ToArray();
+            ProxyProviderNames = root["proxy-providers"] is JsonObject mappedProviders
+                ? mappedProviders.Select(entry => DisplayName(entry.Key, "未命名提供器")).Take(50).ToArray()
+                : Array.Empty<string>();
+            try
+            {
+                PrepareRuntime();
+                policyOptions = ReadPolicyOptions(runtimeBase);
+                var validation = runtimeBase.DeepClone().AsObject();
+                validation["rules"] = importedRules.DeepClone();
+                // 导入只验证提供器声明；启动或校验时展开，再严格编译完整计划。
+                if (!NativeProviderExpander.ValidateSource(validation))
+                    NativeRoutingPlan.Parse(Serialize(validation), sourceValidation: true);
+            }
             catch (InvalidDataException error) { RuntimeIssue = error.Message; }
         }
 
-        private YamlSequenceNode Sequence(string key)
+        private Profile(UniVpnGateway[] gateways)
         {
-            YamlNode value;
-            if (!root.Children.TryGetValue(new YamlScalarNode(key), out value))
-                return new YamlSequenceNode();
-            var sequence = value as YamlSequenceNode;
+            nativeProfile = true;
+            Name = "UniVPN 分流";
+            root = new JsonObject();
+            importedRules = new JsonArray();
+            sourcePolicies = ["DIRECT", "REJECT"];
+            ProxyProviderNames = Array.Empty<string>();
+            SetUniVpn(gateways);
+        }
+
+        internal static Profile ForUniVpn(UniVpnGateway[] gateways) => new(gateways);
+
+        internal bool HasPolicyGroup(string group) => Volatile.Read(ref policyOptions).ContainsKey(group);
+
+        internal bool HasPolicyOption(string group, string option) =>
+            Volatile.Read(ref policyOptions).TryGetValue(group, out string[] options) &&
+            options.Contains(option, StringComparer.Ordinal);
+
+        internal PolicyGroupState[] PolicyGroups(IReadOnlyDictionary<string, string> choices) =>
+            Volatile.Read(ref policyOptions).Select(pair =>
+                new PolicyGroupState(pair.Key, pair.Value, choices.GetValueOrDefault(pair.Key))).ToArray();
+
+        internal static string UniVpnPolicy(UniVpnGateway gateway)
+        {
+            string identity = gateway.Host.TrimEnd('.').ToLowerInvariant() + "\n" + gateway.Port + "\n" + gateway.Username;
+            string key = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(identity)))[..12];
+            return "UniVPN · " + gateway.Host + ":" + gateway.Port + " · " + key;
+        }
+
+        internal void SetUniVpn(UniVpnGateway[] gateways)
+        {
+            if (gateways.Select(UniVpnPolicy).Any(sourcePolicies.Contains))
+                throw new InvalidDataException("原配置含有与 UniVPN 出口重复的名称，请更名后重新导入。");
+            uniVpnGateways = gateways.ToArray();
+            if (nativeProfile)
+            {
+                importedRules.Clear();
+                // 仅有 UniVPN 时，默认明确选择第一个已导入账号；未认证便拒绝，不回落直连。
+                importedRules.Add("MATCH," + (gateways.Length == 0 ? "REJECT" : UniVpnPolicy(gateways[0])));
+            }
+        }
+
+        private JsonArray Sequence(string key)
+        {
+            if (root[key] == null)
+                return new JsonArray();
+            var sequence = root[key] as JsonArray;
             if (sequence == null)
                 throw new InvalidDataException(key + " 必须是一个列表。");
             return sequence;
@@ -158,107 +232,122 @@ namespace RoutingStudio
         private void PrepareRuntime()
         {
             foreach (string key in new[] { "proxies", "proxy-groups", "hosts", "sub-rules", "geodata-mode",
-                "geodata-loader", "geosite-matcher", "geox-url", "ipv6" })
+                "geodata-loader", "geosite-matcher", "geox-url", "ipv6", "proxy-providers", "rule-providers" })
             {
-                YamlNode value;
-                if (root.Children.TryGetValue(new YamlScalarNode(key), out value))
-                    runtimeBase.Add(key, value);
+                if (root[key] is JsonNode value)
+                    runtimeBase.Add(key, value.DeepClone());
             }
 
-            AddProviders(runtimeBase, "proxy-providers");
-            AddProviders(runtimeBase, "rule-providers");
-            YamlNode inputDns;
-            if (root.Children.TryGetValue(new YamlScalarNode("dns"), out inputDns))
+            if (root["dns"] is JsonNode inputDns)
             {
-                var dns = inputDns as YamlMappingNode;
+                var dns = inputDns as JsonObject;
                 if (dns == null)
                     throw new InvalidDataException("dns 必须是一个映射。");
-                var safeDns = new YamlMappingNode();
-                foreach (var entry in dns.Children.Where(entry => entry.Key.ToString() != "listen"))
-                    safeDns.Add(entry.Key, entry.Value);
+                var safeDns = new JsonObject();
+                foreach (var entry in dns.Where(entry => entry.Key != "listen"))
+                    safeDns.Add(entry.Key, entry.Value?.DeepClone());
                 runtimeBase.Add("dns", safeDns);
             }
         }
 
-        internal string RuntimeConfig(IEnumerable<RouteRule> rules, ProxyEndpoints endpoints)
+        internal async Task<string> RuntimeConfigAsync(IEnumerable<RouteRule> rules, ProxyEndpoints endpoints,
+            CancellationToken cancellation, IReadOnlyDictionary<string, string> policyChoices = null)
         {
             if (RuntimeIssue != null)
                 throw new InvalidDataException(RuntimeIssue);
-            var result = new YamlMappingNode(runtimeBase.Children);
-            result.Add("mixed-port", endpoints.DefaultPort.ToString(CultureInfo.InvariantCulture));
-            result.Add("allow-lan", new YamlScalarNode("false"));
+            var result = runtimeBase.DeepClone().AsObject();
+            if (uniVpnGateways.Length > 0)
+            {
+                var nodes = result["proxies"] as JsonArray;
+                if (nodes == null) result["proxies"] = nodes = new JsonArray();
+                foreach (UniVpnGateway gateway in uniVpnGateways)
+                    nodes.Add(new JsonObject { ["name"] = UniVpnPolicy(gateway), ["type"] = "univpn" });
+            }
+            result.Add("mixed-port", endpoints.DefaultPort);
+            result.Add("allow-lan", false);
             result.Add("bind-address", "127.0.0.1");
             result.Add("mode", "rule");
             result.Add("find-process-mode", "strict");
             result.Add("log-level", "info");
-            result.Add("profile", new YamlMappingNode { { "store-selected", "false" }, { "store-fake-ip", "false" } });
+            result.Add("profile", new JsonObject { ["store-selected"] = false, ["store-fake-ip"] = false });
             if (endpoints.Applications.Count > 0)
             {
-                var listeners = new YamlSequenceNode(endpoints.Applications.Values.Select(port =>
-                    new YamlMappingNode
+                var listeners = new JsonArray(endpoints.Applications.Values.Select(port =>
+                    (JsonNode)new JsonObject
                     {
-                        { "name", ProxyEndpoints.ListenerName(port) }, { "type", "mixed" },
-                        { "listen", "127.0.0.1" }, { "port", port.ToString(CultureInfo.InvariantCulture) }
-                    }));
+                        ["name"] = ProxyEndpoints.ListenerName(port), ["type"] = "mixed",
+                        ["listen"] = "127.0.0.1", ["port"] = port
+                    }).ToArray());
                 result.Add("listeners", listeners);
             }
-            var combined = new YamlSequenceNode(rules.Select(rule => new YamlScalarNode(
+            var combined = new JsonArray(rules.Select(rule => (JsonNode)JsonValue.Create(
                 rule.Kind == RuleKind.Application
-                    ? "IN-NAME," + ProxyEndpoints.ListenerName(endpoints.Applications[rule.Target]) + "," + rule.Policy
-                    : rule.Text)));
+                    ? "OR,((IN-NAME," + ProxyEndpoints.ListenerName(endpoints.Applications[rule.Target]) +
+                        "),(PROCESS-NAME," + rule.Target + "))," + rule.Policy
+                      : rule.Text)).ToArray());
             string probe = "AND,((IP-CIDR,127.0.0.1/32,no-resolve),(DST-PORT," + endpoints.ProbePort + ")),DIRECT";
-            combined.Children.Insert(0, new YamlScalarNode(probe));
-            foreach (YamlNode rule in importedRules)
-                combined.Add(rule);
-            if (!importedRules.Children.Any(rule => ((YamlScalarNode)rule).Value.StartsWith("MATCH,", StringComparison.OrdinalIgnoreCase)))
+            combined.Insert(0, JsonValue.Create(probe));
+            foreach (JsonNode rule in importedRules)
+                combined.Add(rule.DeepClone());
+            if (!importedRules.Any(rule => rule.GetValue<string>().StartsWith("MATCH,", StringComparison.OrdinalIgnoreCase)))
                 combined.Add("MATCH,REJECT");
             result.Add("rules", combined);
+            return await providerExpander.ExpandAsync(result,
+                () => CompileWithChoices(result, endpoints, policyChoices), cancellation).ConfigureAwait(false);
+        }
+
+        private string CompileWithChoices(JsonObject result, ProxyEndpoints endpoints,
+            IReadOnlyDictionary<string, string> choices)
+        {
+            // 先校验整个候选，再发布已确认的成员列表；无效的已选成员可据此在界面修正。
+            string configuration = Serialize(result);
+            NativeRoutingPlan.Parse(configuration).ValidateEndpoints(endpoints);
+            var options = ReadPolicyOptions(result);
+            Volatile.Write(ref policyOptions, options);
+            if (choices == null || choices.Count == 0) return configuration;
+
+            foreach (var choice in choices)
+                if (!options.TryGetValue(choice.Key, out string[] members) || !members.Contains(choice.Value, StringComparer.Ordinal))
+                    throw new InvalidDataException("已选出口不属于当前策略组，请重新选择后保存并应用。");
+
+            foreach (var group in SelectGroups(result))
+            {
+                if (!choices.TryGetValue(Scalar(group, "name"), out string chosen)) continue;
+                var members = (JsonArray)group["proxies"];
+                int i = 0;
+                while (members[i].GetValue<string>() != chosen) i++;
+                if (i == 0) continue;
+                JsonNode member = members[i];
+                members.RemoveAt(i);
+                members.Insert(0, member);
+            }
             return Serialize(result);
         }
 
-        private void AddProviders(YamlMappingNode result, string key)
+        private static Dictionary<string, string[]> ReadPolicyOptions(JsonObject config)
         {
-            YamlNode value;
-            if (!root.Children.TryGetValue(new YamlScalarNode(key), out value))
-                return;
-            var providers = value as YamlMappingNode;
-            if (providers == null)
-                throw new InvalidDataException(key + " 必须是一个映射。");
-
-            var normalized = new YamlMappingNode();
-            foreach (var entry in providers.Children)
+            var result = new Dictionary<string, string[]>(StringComparer.Ordinal);
+            foreach (var group in SelectGroups(config))
             {
-                var provider = entry.Value as YamlMappingNode;
-                string type = provider == null ? null : Scalar(provider, "type");
-                if (type != "inline" && !(key == "rule-providers" && type == "http"))
-                    throw new InvalidDataException("此配置含有独立运行不支持的提供器。可以编辑和导出规则。运行前请使用包含内联节点的 Clash 配置。");
-                var scoped = new YamlMappingNode();
-                foreach (var setting in provider.Children.Where(setting => setting.Key.ToString() != "path"))
-                    scoped.Add(setting.Key, setting.Value);
-                if (type == "http")
-                {
-                    Uri url;
-                    if (!Uri.TryCreate(Scalar(provider, "url"), UriKind.Absolute, out url) ||
-                        (url.Scheme != Uri.UriSchemeHttps && url.Scheme != Uri.UriSchemeHttp))
-                        throw new InvalidDataException("HTTP 节点或规则集缺少有效的下载地址。");
-                    using (var hash = SHA256.Create())
-                    {
-                        string identity = key + "\n" + entry.Key + "\n" + url.AbsoluteUri;
-                        string fingerprint = BitConverter.ToString(hash.ComputeHash(Encoding.UTF8.GetBytes(identity))).Replace("-", "");
-                        scoped.Add("path", "providers/" + fingerprint + ".yaml");
-                    }
-                }
-                normalized.Add(entry.Key, scoped);
+                string name = NativeRoutingPlan.ValidatePolicyName(Scalar(group, "name"));
+                string[] options = group["proxies"] is JsonArray members
+                    ? members.Select(item => NativeRoutingPlan.ValidatePolicyName(
+                        item is JsonValue value && value.TryGetValue(out string option) ? option : null))
+                        .Distinct(StringComparer.Ordinal).ToArray()
+                    : Array.Empty<string>();
+                if (!result.TryAdd(name, options))
+                    throw new InvalidDataException("策略组名称重复。");
             }
-            result.Add(key, normalized);
+            return result;
         }
 
-        private static string Scalar(YamlMappingNode map, string key)
-        {
-            YamlNode value;
-            return map.Children.TryGetValue(new YamlScalarNode(key), out value) && value is YamlScalarNode
-                ? ((YamlScalarNode)value).Value : null;
-        }
+        private static IEnumerable<JsonObject> SelectGroups(JsonObject config) =>
+            config["proxy-groups"] is JsonArray groups
+                ? groups.OfType<JsonObject>().Where(group => Scalar(group, "type") == "select")
+                : Array.Empty<JsonObject>();
+
+        private static string Scalar(JsonObject map, string key) =>
+            map[key] is JsonValue value && value.TryGetValue(out string text) ? text : null;
 
         internal static string Export(IEnumerable<RouteRule> rules)
         {
@@ -272,13 +361,6 @@ namespace RoutingStudio
                 "  return config;\n}\n";
         }
 
-        private static string Serialize(YamlMappingNode map)
-        {
-            using (var output = new StringWriter(CultureInfo.InvariantCulture))
-            {
-                new YamlStream(new YamlDocument(map)).Save(output);
-                return output.ToString();
-            }
-        }
+        private static string Serialize(JsonObject map) => ClashYaml.Serialize(map);
     }
 }

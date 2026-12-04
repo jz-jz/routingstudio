@@ -4,9 +4,15 @@
            Scope="perUser" InstallerVersion="500" Compressed="yes">
     <MajorUpgrade DowngradeErrorMessage="A newer version of RoutingStudio is already installed." />
     <MediaTemplate EmbedCab="yes" />
+    <Property Id="INSTALLFOLDER" Secure="yes" />
 
     <StandardDirectory Id="LocalAppDataFolder">
-      <Directory Id="INSTALLFOLDER" Name="RoutingStudio" />
+      <Directory Id="INSTALLFOLDER" Name="RoutingStudio">
+        <Directory Id="BridgeFolder" Name="bridge">
+          <Directory Id="BridgeNativeFolder" Name="native" />
+        </Directory>
+        <Directory Id="LicensesFolder" Name="licenses" />
+      </Directory>
     </StandardDirectory>
     <StandardDirectory Id="ProgramMenuFolder">
       <Component Id="RoutingStudioShortcut">
@@ -17,7 +23,18 @@
       </Component>
     </StandardDirectory>
     <Feature Id="RoutingStudio" Title="RoutingStudio" Level="1">
-      <Files Include="$(Bundle)\**" Directory="INSTALLFOLDER" />
+      <Files Include="$(Bundle)\**" Directory="INSTALLFOLDER">
+        <Exclude Files="$(Bundle)\bridge\**" />
+        <Exclude Files="$(Bundle)\licenses\**" />
+      </Files>
+      <Files Include="$(Bundle)\bridge\*" Directory="BridgeFolder" />
+      <Files Include="$(Bundle)\bridge\native\wintun.dll" Directory="BridgeNativeFolder" />
+      <Files Include="$(Bundle)\bridge\native\WinDivert.dll" Directory="BridgeNativeFolder" />
+      <Files Include="$(Bundle)\bridge\native\WinDivert64.sys" Directory="BridgeNativeFolder" />
+      <Files Include="$(Bundle)\licenses\.NET-*.TXT" Directory="LicensesFolder" />
+      <Files Include="$(Bundle)\licenses\Wintun-Prebuilt-LICENSE.txt" Directory="LicensesFolder" />
+      <Files Include="$(Bundle)\licenses\WinDivert-2.2.2-LICENSE.txt" Directory="LicensesFolder" />
+      <Files Include="$(Bundle)\licenses\WinDivert-2.2.2-SOURCE.md" Directory="LicensesFolder" />
       <ComponentRef Id="RoutingStudioShortcut" />
     </Feature>
   </Package>

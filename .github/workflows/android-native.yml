@@ -1,0 +1,103 @@
+name: Legacy Android core maintenance
+
+on:
+  # 旧 APK 的对应源码维护入口；不再随新版 PR 自动重建第三方核心。
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-native-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rebuild:
+    runs-on: windows-2025
+    timeout-minutes: 90
+    env:
+      GIT_TERMINAL_PROMPT: '0'
+      GOAUTH: 'off'
+      GOENV: 'off'
+      GOTOOLCHAIN: local
+      GOWORK: 'off'
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          persist-credentials: false
+      - name: Rebuild both native architectures from public source
+        shell: pwsh
+        run: |
+          $work = Join-Path $env:RUNNER_TEMP 'routingstudio-native'
+          [void][IO.Directory]::CreateDirectory($work)
+          function Get-BuildInput([string] $Url, [string] $Name, [string] $Sha256) {
+            $destination = Join-Path $work $Name
+            curl.exe --fail --silent --show-error --location --proto '=https' --proto-redir '=https' `
+              --connect-timeout 15 --max-time 180 --retry 2 --output $destination $Url
+            if ($LASTEXITCODE -ne 0 -or (Get-FileHash -LiteralPath $destination).Hash -ine $Sha256) {
+              throw "Could not obtain the pinned build input: $Name"
+            }
+            $destination
+          }
+          $goArchive = Get-BuildInput 'https://go.dev/dl/go1.27.4.windows-amd64.zip' `
+            'go.zip' '178ab98950ac69ab25069307dc6ade79f3816e414cce95b4da166a115cde1e7e'
+          $optimizer = Get-BuildInput 'https://github.com/WebAssembly/binaryen/releases/download/version_131/binaryen-version_131-x86_64-windows.tar.gz' `
+            'binaryen.tar.gz' '2f4edac1703a2f695254d6ff52ede03481e67db1f094915763d863158c17d9bc'
+          $protocArchive = Get-BuildInput 'https://github.com/protocolbuffers/protobuf/releases/download/v35.1/protoc-35.1-win64.zip' `
+            'protoc.zip' '5d3ff218d7d91eea95f7569bcb5a98f3030f8996d44151279d9772edcff76082'
+          Expand-Archive -LiteralPath $goArchive -DestinationPath $work
+          Expand-Archive -LiteralPath $protocArchive -DestinationPath (Join-Path $work 'protobuf')
+          tar.exe -xzf $optimizer -C $work
+          if ($LASTEXITCODE -ne 0) { throw 'Could not extract Binaryen.' }
+          $env:JAVA_HOME = (Resolve-Path -LiteralPath $env:JAVA_HOME_17_X64).Path
+          $env:ANDROID_NDK_HOME = Join-Path $env:ANDROID_HOME 'ndk/28.2.13676358'
+          if (!(Test-Path -LiteralPath (Join-Path $env:ANDROID_NDK_HOME 'source.properties'))) {
+            $sdkManager = Join-Path $env:ANDROID_HOME 'cmdline-tools/latest/bin/sdkmanager.bat'
+            & $sdkManager --install 'ndk;28.2.13676358' "--sdk_root=$env:ANDROID_HOME"
+            if ($LASTEXITCODE -ne 0) { throw 'Could not install the pinned Android NDK.' }
+          }
+          rustup toolchain install 1.95.0 --profile minimal --target wasm32-wasip1 --no-self-update
+          if ($LASTEXITCODE -ne 0) { throw 'Could not install the pinned WASI Rust toolchain.' }
+          $env:GOBIN = [IO.Directory]::CreateDirectory((Join-Path $work 'go-tools')).FullName
+          $env:GOMODCACHE = Join-Path $work 'go-modules'
+          $env:CARGO_HOME = Join-Path $work 'cargo-home'
+          $env:GOPROXY = 'https://proxy.golang.org'
+          $env:GOSUMDB = 'sum.golang.org'
+          $env:Path = "$(Join-Path $work 'go/bin');$env:GOBIN;$env:JAVA_HOME/bin;$env:Path"
+          go install golang.org/x/mobile/cmd/gomobile@v0.0.0-20261117202452-47699113848a `
+            golang.org/x/mobile/cmd/gobind@v0.0.0-20261117202452-47699113848a
+          if ($LASTEXITCODE -ne 0) { throw 'Could not build the pinned Go Android tools.' }
+          go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.11
+          if ($LASTEXITCODE -ne 0) { throw 'Could not build the pinned Go protobuf tool.' }
+          $pin = (.\tool\Get-AndroidCoreBuildSpec.ps1).EasyTier
+          if ($pin.sourceCommit -cnotmatch '^[a-f0-9]{40}$' -or $pin.rustInputs.hickory.version -cnotmatch '^\d+\.\d+\.\d+$') {
+            throw 'Invalid EasyTier source lock.'
+          }
+          $hickory = "hickory-proto-$($pin.rustInputs.hickory.version).crate"
+          $crate = Get-BuildInput "https://static.crates.io/crates/hickory-proto/$hickory" $hickory $pin.rustInputs.hickory.crateSha256
+          $upstream = Join-Path $work 'easytier'
+          git init --quiet $upstream
+          if ($LASTEXITCODE -ne 0) { throw 'Could not initialize the EasyTier checkout.' }
+          git -C $upstream -c credential.helper= fetch --depth=1 --no-tags https://github.com/EasyTier/EasyTier.git $pin.sourceCommit
+          if ($LASTEXITCODE -ne 0) { throw 'Could not fetch the pinned EasyTier commit.' }
+          git -C $upstream -c core.autocrlf=false checkout --quiet --detach FETCH_HEAD
+          if ($LASTEXITCODE -ne 0) { throw 'Could not check out the pinned EasyTier commit.' }
+          $generated = Join-Path $work 'generated'
+          .\tool\Rebuild-AndroidEasyTier.ps1 -EasyTierSource $upstream -HickorySourceArchive $crate `
+            -OutputDirectory $generated -WasmOpt (Join-Path $work 'binaryen-version_131/bin/wasm-opt.exe') `
+            -Protoc (Join-Path $work 'protobuf/bin/protoc.exe') -ProtocGenGo (Join-Path $env:GOBIN 'protoc-gen-go.exe')
+          .\tool\Build-AndroidReleaseCore.ps1 -EasyTierRebuild $generated
+          $aar = (Resolve-Path -LiteralPath 'build/routingstudio-mihomo-release.aar').Path
+          $archive = [IO.Compression.ZipFile]::OpenRead($aar)
+          try {
+            .\tool\Assert-AndroidPayloadPrivacy.ps1 -Archive $archive
+            $nativeEntries = @($archive.Entries | Where-Object FullName -CLike 'jni/*/libgojni.so')
+            if ($nativeEntries.Count -ne 2) { throw 'Expected two native libraries in the rebuilt AAR.' }
+            foreach ($abi in 'arm64-v8a', 'x86_64') {
+              $entry = @($nativeEntries | Where-Object FullName -CEQ "jni/$abi/libgojni.so")
+              if ($entry.Count -ne 1) { throw "Missing native library: $abi" }
+              $stream = $entry[0].Open()
+              try { "$abi SHA-256: $([Convert]::ToHexStringLower([Security.Cryptography.SHA256]::HashData($stream)))" }
+              finally { $stream.Dispose() }
+            }
+          } finally { $archive.Dispose() }

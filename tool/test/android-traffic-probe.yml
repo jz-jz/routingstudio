@@ -1,0 +1,23 @@
+proxies:
+  - name: LoopbackProbe
+    type: socks5
+    server: 10.0.2.2
+    port: 17282
+  - name: AlternateLoopbackProbe
+    type: socks5
+    server: 10.0.2.2
+    port: 17283
+rules:
+  - 'AND,((PROCESS-NAME,com.routingstudio.testprobe.selected),(IP-CIDR,10.0.2.2/32,no-resolve),(DST-PORT,17280)),DIRECT'
+  - 'AND,((PROCESS-NAME,com.routingstudio.testprobe.selected),(DOMAIN,routingstudio-probe.test)),LoopbackProbe'
+  - 'AND,((PROCESS-NAME,com.routingstudio.testprobe.excluded),(DOMAIN,routingstudio-probe.test)),AlternateLoopbackProbe'
+  - MATCH,REJECT
+hosts:
+  routingstudio-probe.test: 10.0.2.2
+dns:
+  enable: true
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.18.0.1/16
+  use-hosts: false
+  nameserver:
+    - 127.0.0.1

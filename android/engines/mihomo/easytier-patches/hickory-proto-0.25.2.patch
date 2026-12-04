@@ -1,0 +1,65 @@
+diff --git a/src/op/message.rs b/src/op/message.rs
+index 3689ea3..d73c1a4 100644
+--- a/src/op/message.rs
++++ b/src/op/message.rs
+@@ -646,3 +646,3 @@ impl Message {
+     pub fn read_queries(decoder: &mut BinDecoder<'_>, count: usize) -> ProtoResult<Vec<Query>> {
+-        let mut queries = Vec::with_capacity(count);
++        let mut queries = Vec::with_capacity(count.min(8));
+         for _ in 0..count {
+@@ -664,3 +664,3 @@ impl Message {
+     ) -> ProtoResult<(Vec<Record>, Option<Edns>, Vec<Record>)> {
+-        let mut records: Vec<Record> = Vec::with_capacity(count);
++        let mut records: Vec<Record> = Vec::with_capacity(count.min(8));
+         let mut edns: Option<Edns> = None;
+@@ -1048,3 +1048,3 @@ impl<'r> BinDecodable<'r> for Message {
+         let count = header.query_count() as usize;
+-        let mut queries = Vec::with_capacity(count);
++        let mut queries = Vec::with_capacity(count.min(8));
+         for _ in 0..count {
+diff --git a/src/serialize/binary/encoder.rs b/src/serialize/binary/encoder.rs
+index c299524..a1e8f08 100644
+--- a/src/serialize/binary/encoder.rs
++++ b/src/serialize/binary/encoder.rs
+@@ -19,2 +19,4 @@ use super::BinEncodable;
+ 
++const COMPRESSION_CANDIDATE_LIMIT: usize = 64;
++
+ // this is private to make sure there is no accidental access to the inner buffer.
+@@ -250,3 +252,3 @@ impl<'a> BinEncoder<'a> {
+         assert!(start <= end);
+-        if self.offset < 0x3FFF_usize {
++        if self.offset < 0x3FFF_usize && self.name_pointers.len() < COMPRESSION_CANDIDATE_LIMIT {
+             self.name_pointers
+diff --git a/src/serialize/txt/rdata_parsers/svcb.rs b/src/serialize/txt/rdata_parsers/svcb.rs
+index 15d1fb1..c0f2a6b 100644
+--- a/src/serialize/txt/rdata_parsers/svcb.rs
++++ b/src/serialize/txt/rdata_parsers/svcb.rs
+@@ -103,2 +103,5 @@ pub(crate) fn parse<'i, I: Iterator<Item = &'i str>>(mut tokens: I) -> ParseResu
+         if let Some(value) = value.as_mut() {
++            if *value == "\"" {
++                return Err(ParseErrorKind::Message("unclosed SVCB parameter quote").into());
++            }
+             if value.starts_with('"') && value.ends_with('"') {
+@@ -204,3 +207,3 @@ fn parse_alpn(value: Option<&str>) -> Result<SvcParamValue, ParseError> {
+ 
+-    let alpns = parse_list::<String>(value).expect("infallible");
++    let alpns = parse_list::<String>(value)?;
+     Ok(SvcParamValue::Alpn(Alpn(alpns)))
+diff --git a/src/serialize/txt/zone_lex.rs b/src/serialize/txt/zone_lex.rs
+index 8d2ecbb..8198585 100644
+--- a/src/serialize/txt/zone_lex.rs
++++ b/src/serialize/txt/zone_lex.rs
+@@ -38,6 +38,3 @@ impl<'a> Lexer<'a> {
+ 
+-        for i in 0..4_096 {
+-            // max chars in a single lex, helps with issues in the lexer...
+-            assert!(i < 4095); // keeps the bounds of the loop defined (nothing lasts forever)
+-
++        loop {
+             // This is to get around mutability rules such that we can peek at the iter without moving next...
+@@ -270,4 +267,2 @@ impl<'a> Lexer<'a> {
+         }
+-
+-        unreachable!("The above match statement should have found a terminal state");
+     }

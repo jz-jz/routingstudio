@@ -4,25 +4,214 @@ on:
   workflow_call:
     inputs:
       publish:
-        description: Publish a release for the triggering tag
+        description: Publish the verified Windows x64 MSI
         type: boolean
         default: false
-      manual_tag:
-        description: Create a release tag for a verified build of main
+      release_tag:
+        description: Version tag selected for manual publishing from main
         type: string
         default: ''
 
 jobs:
   check:
     runs-on: windows-2025
-    timeout-minutes: 35
+    timeout-minutes: 50
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
         with:
           persist-credentials: false
+      - name: Check Windows release request
+        if: inputs.publish
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          $plan = .\tool\Get-ReleasePlan.ps1 -Platform Windows
+          if ($env:GITHUB_EVENT_NAME -cne 'workflow_dispatch' -or $env:GITHUB_REF -cne 'refs/heads/main' -or
+              $env:RELEASE_TAG -cne $plan.Tag) {
+            throw 'Select main and the Windows platform, and enter the version tag from pubspec.yaml.'
+          }
       - uses: actions/setup-dotnet@2016bd2012dba4e32de620c46fe006a3ac9f0602
         with:
           dotnet-version: '10.0.x'
+      - name: Test native protocols and routing on loopback
+        shell: pwsh
+        run: .\tool\Test-NativeCore.ps1
+      - name: Verify real TUN traffic on the disposable runner
+        shell: pwsh
+        run: |
+          if (-not [OperatingSystem]::IsWindows() -or $env:GITHUB_ACTIONS -cne 'true' -or
+              $env:RUNNER_ENVIRONMENT -cne 'github-hosted') {
+            throw 'WinDivert capture and service cleanup require a disposable GitHub-hosted Windows runner.'
+          }
+
+          function Invoke-WinDivertSc([string] $Operation) {
+            $PSNativeCommandUseErrorActionPreference = $false
+            $lines = @(sc.exe $Operation WinDivert)
+            [pscustomobject]@{ ExitCode = $LASTEXITCODE; Lines = $lines }
+          }
+
+          function Get-WinDivertImagePath {
+            $path = (Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services\WinDivert' -Name ImagePath -ErrorAction SilentlyContinue).ImagePath
+            if ($path) {
+              $path = $path.Trim().Trim('"') -replace '^(?:\\\?\?\\|\\\\\?\\)', ''
+              if ([IO.Path]::IsPathFullyQualified($path)) { [IO.Path]::GetFullPath($path) }
+            }
+          }
+
+          $initial = Invoke-WinDivertSc query
+          if ($initial.ExitCode -ne 1060) {
+            $initial.Lines | ForEach-Object { Write-Host $_ }
+            throw "WinDivert must be absent before staging (sc query exit $($initial.ExitCode), expected 1060). No service was touched."
+          }
+          Write-Host 'Initial WinDivert sc query exit 1060: service absent before staging.'
+
+          $stage = [IO.Path]::GetFullPath((Join-Path (Get-Location) ('build/.tmp/capture-driver-' + [Guid]::NewGuid().ToString('N'))))
+          $testRoot = [IO.Path]::GetFullPath((Join-Path (Get-Location) 'build/.tmp')) + '\'
+          $divertLock = Get-Content -LiteralPath '.\licenses\WinDivert-2.2.2.lock.json' -Raw -Encoding UTF8 | ConvertFrom-Json
+          $stageDriver = [IO.Path]::GetFullPath((Join-Path (Join-Path $stage 'windivert') $divertLock.driver.path))
+          $stageDll = [IO.Path]::GetFullPath((Join-Path (Join-Path $stage 'windivert') $divertLock.dll.path))
+          $captureInvoked = $false
+
+          function Assert-CaptureProcessesExited {
+            $processes = Get-CimInstance -ClassName Win32_Process -Filter "Name = 'Tests.exe'" -Property ProcessId, ExecutablePath, CommandLine -ErrorAction Stop
+            foreach ($process in $processes) {
+              if (!$process.ExecutablePath -or ![IO.Path]::IsPathFullyQualified($process.ExecutablePath)) {
+                throw "Cannot verify Tests.exe PID $($process.ProcessId) executable path; WinDivert cleanup is unconfirmed."
+              }
+              $exe = [IO.Path]::GetFullPath($process.ExecutablePath)
+              $command = ([string]$process.CommandLine).Replace('/', '\')
+              $mentionsDll = $command.Contains($stageDll, [StringComparison]::OrdinalIgnoreCase)
+              $mentionsStage = $mentionsDll -or $command.Contains($stage, [StringComparison]::OrdinalIgnoreCase)
+              if (!$exe.StartsWith($testRoot, [StringComparison]::OrdinalIgnoreCase) -and !$mentionsStage) { continue }
+              # 监护进程的专用入口只恢复系统代理，不加载 WinDivert。
+              if (!$mentionsDll -and $command -match '^\s*(?:"[^"]+"|\S+)\s+--watch-system-proxy\s+(?:"[^"]+"|\S+)\s+[0-9a-f-]{36}\s*$') { continue }
+              if ($mentionsStage) {
+                throw "Tests.exe PID $($process.ProcessId) still references this stage; WinDivert cleanup is unconfirmed."
+              }
+              throw "Cannot verify the capture arguments of Tests.exe PID $($process.ProcessId) under this project's build/.tmp; WinDivert cleanup is unconfirmed."
+            }
+          }
+
+          function Assert-StageWinDivert($Service) {
+            $Service.Refresh()
+            if ($Service.ServiceType -ne [System.ServiceProcess.ServiceType]::KernelDriver -or
+                (Get-WinDivertImagePath) -ine $stageDriver) {
+              throw 'WinDivert does not match this stage kernel driver; the service will not be touched.'
+            }
+            $file = Get-Item -LiteralPath $stageDriver -Force
+            if ($file -isnot [IO.FileInfo]) {
+              throw 'The stage WinDivert driver is not a regular file.'
+            }
+            for ($item = $file; $null -ne $item; $item = $(if ($item -is [IO.FileInfo]) { $item.Directory } else { $item.Parent })) {
+              if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                throw 'The stage WinDivert driver path contains a filesystem link; the service will not be touched.'
+              }
+            }
+            if ((Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash -ine $divertLock.driver.sha256) {
+              throw 'The stage WinDivert driver hash does not match the source lock; the service will not be touched.'
+            }
+          }
+
+          function Remove-CaptureWinDivert {
+            if ($captureInvoked) { Assert-CaptureProcessesExited }
+            $current = Invoke-WinDivertSc query
+            if ($current.ExitCode -eq 1060) { return }
+            if ($current.ExitCode -ne 0 -or !$captureInvoked -or $initial.ExitCode -ne 1060) {
+              throw "Cannot establish ownership of WinDivert (sc query exit $($current.ExitCode)). No service was touched."
+            }
+
+            Add-Type -AssemblyName System.ServiceProcess.ServiceController
+            $service = [System.ServiceProcess.ServiceController]::new('WinDivert')
+            try {
+              Assert-StageWinDivert $service
+              if ($service.Status -notin @('Stopped', 'StopPending')) {
+                # sc stop 仅请求停止指定服务，不递归停止依赖它的服务。
+                $stop = Invoke-WinDivertSc stop
+                if ($stop.ExitCode -ne 0) {
+                  throw "Could not stop this stage's WinDivert service (sc stop exit $($stop.ExitCode))."
+                }
+              }
+              # 官方 DLL 创建服务时会标记删除。停止后，服务可能直接消失。
+              try {
+                $service.WaitForStatus([System.ServiceProcess.ServiceControllerStatus]::Stopped, [TimeSpan]::FromSeconds(30))
+              } catch {
+                if ((Invoke-WinDivertSc query).ExitCode -ne 1060) { throw }
+              }
+              $afterStop = Invoke-WinDivertSc query
+              if ($afterStop.ExitCode -eq 1060) {
+                Write-Host 'This stage WinDivert service is absent after stop; sc query confirmed exit 1060.'
+                return
+              }
+              if ($afterStop.ExitCode -ne 0) {
+                throw "Cannot verify WinDivert status after stop (sc query exit $($afterStop.ExitCode))."
+              }
+              Assert-CaptureProcessesExited
+              Assert-StageWinDivert $service
+              if ($service.Status -ne [System.ServiceProcess.ServiceControllerStatus]::Stopped) {
+                throw 'WinDivert no longer reports Stopped; the service will not be deleted.'
+              }
+            } finally {
+              $service.Dispose()
+            }
+
+            $delete = Invoke-WinDivertSc delete
+            $afterDelete = Invoke-WinDivertSc query
+            if ($delete.ExitCode -notin @(0, 1060, 1072) -or $afterDelete.ExitCode -ne 1060) {
+              throw "WinDivert removal is not confirmed (sc delete exit $($delete.ExitCode), query exit $($afterDelete.ExitCode))."
+            }
+            Write-Host 'This stage WinDivert service was stopped and deleted; sc query confirmed exit 1060.'
+          }
+
+          $captureFailure = $null
+          try {
+            $driver = .\tool\Stage-Wintun.ps1 -OutputDirectory $stage
+            $divert = .\tool\Stage-WinDivert.ps1 -OutputDirectory (Join-Path $stage 'windivert')
+            $beforeCapture = Invoke-WinDivertSc query
+            if ($beforeCapture.ExitCode -ne 1060) {
+              throw "WinDivert is no longer confirmed absent after staging (sc query exit $($beforeCapture.ExitCode))."
+            }
+            $captureInvoked = $true
+            .\tool\Test-WindowsCapture.ps1 -AllowNetworkChanges -WintunDllPath $driver.Files['bridge/native/wintun.dll'] -WinDivertDllPath $divert.Files['bridge/native/WinDivert.dll']
+          } catch {
+            $captureFailure = $_
+          } finally {
+            try {
+              Remove-CaptureWinDivert
+              .\tool\Recycle-BuildStage.ps1 -Path $stage
+            } catch {
+              $cleanupFailure = $_
+              try {
+                $cause = $cleanupFailure.Exception.GetBaseException()
+                $stagePath = [IO.Path]::GetFullPath($stage)
+                $item = Get-Item -LiteralPath $stagePath -Force -ErrorAction SilentlyContinue -ErrorVariable stageReadError
+                $exists = if ($item) { 'true' } elseif ($stageReadError.CategoryInfo.Category -contains 'ObjectNotFound') { 'false' } else { 'unknown' }
+                $attributes = if ($item) { $item.Attributes } else { 'unavailable' }
+                Write-Host ('Capture stage cleanup: path={0}; exists={1}; attributes={2}; exception={3}; HResult=0x{4:X8}' -f $stagePath, $exists, $attributes, $cause.GetType().FullName, $cause.HResult)
+
+                $query = Invoke-WinDivertSc query
+                $query.Lines | ForEach-Object { Write-Host $_ }
+                $imagePath = Get-WinDivertImagePath
+                if (!$imagePath) {
+                  Write-Host 'WinDivert ImagePath: missing or unreadable'
+                } elseif ($imagePath -ieq $stageDriver) {
+                  Write-Host "WinDivert ImagePath: $stageDriver"
+                } else {
+                  Write-Host 'WinDivert ImagePath: set, but does not match this stage driver'
+                }
+              } finally {
+                if ($captureFailure) {
+                  throw [AggregateException]::new('Windows Capture and stage recycle both failed.', [Exception[]]@($captureFailure.Exception, $cleanupFailure.Exception))
+                }
+                throw $cleanupFailure
+              }
+            }
+          }
+          if ($captureFailure) {
+            throw $captureFailure
+          }
+          # 服务不存在的 1060 已显式验收；不能让它成为 Actions 包装脚本的退出码。
+          $global:LASTEXITCODE = 0
       - name: Install pinned Flutter
         shell: pwsh
         run: |
@@ -46,60 +235,24 @@ jobs:
           $env:ROUTINGSTUDIO_TEST_SNAPSHOTS = (Resolve-Path test/fixtures).Path
           flutter test --no-pub
           exit $LASTEXITCODE
-      - name: Check release tag
-        if: inputs.publish
-        id: release
+      - name: Build Windows and native test targets
         shell: pwsh
         env:
-          MANUAL_TAG: ${{ inputs.manual_tag }}
-        run: |
-          $version = (Select-String -LiteralPath pubspec.yaml -Pattern '^version: (\d+\.\d+\.\d+)(?:\+\d+)?$').Matches[0].Groups[1].Value
-          $tag = "v$version"
-          if ($env:GITHUB_EVENT_NAME -ceq 'workflow_dispatch') {
-            if ($env:GITHUB_REF -cne 'refs/heads/main' -or $env:MANUAL_TAG -cne $tag) {
-              throw 'Manual release must target main and match pubspec.yaml.'
-            }
-          } elseif ($env:GITHUB_REF -cne "refs/tags/$tag") {
-            throw 'Tag does not match pubspec.yaml.'
-          }
-          "tag=$tag" >> $env:GITHUB_OUTPUT
-          $installer = "RoutingStudio-$version-Windows-x64.msi"
-          "installer=$installer" >> $env:GITHUB_OUTPUT
-      - name: Build and verify installer
-        if: inputs.publish
+          FLUTTER_SUPPRESS_ANALYTICS: 'true'
+        run: .\tool\Build-WindowsBundle.ps1 -BuildNativeTests
+      - name: Build and inspect the Windows MSI
         shell: pwsh
-        env:
-          INSTALLER_NAME: ${{ steps.release.outputs.installer }}
+        run: .\Build-Release.ps1
+      - name: Run native and installer tests
+        if: ${{ !inputs.publish }}
+        shell: pwsh
         run: |
-          flutter build windows --release --no-pub
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          .\Build-Release.ps1
-          .\tool\Verify-WindowsRelease.ps1 -Directory dist -InstallerName $env:INSTALLER_NAME
-      - name: Upload draft and verify downloads before publishing
+          $plan = .\tool\Get-ReleasePlan.ps1 -Platform Windows
+          .\tool\Test-WindowsInstaller.ps1 -Directory build/release/windows -InstallerName $plan.WindowsInstaller
+      - name: Verify, stage and publish the Windows MSI
         if: inputs.publish
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-          INSTALLER_NAME: ${{ steps.release.outputs.installer }}
-          RELEASE_TAG: ${{ steps.release.outputs.tag }}
-        run: |
-          $installer = Join-Path dist $env:INSTALLER_NAME
-          if ($env:GITHUB_EVENT_NAME -ceq 'workflow_dispatch') {
-            gh api --method POST "repos/$env:GITHUB_REPOSITORY/git/refs" --silent `
-              -f "ref=refs/tags/$env:RELEASE_TAG" -f "sha=$env:GITHUB_SHA"
-            if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          }
-          gh release create $env:RELEASE_TAG $installer "$installer.sha256" `
-            --repo $env:GITHUB_REPOSITORY --verify-tag --draft --title "RoutingStudio $env:RELEASE_TAG" `
-            --notes 'Windows x64 installer and SHA-256 checksum. This build is unsigned. No Android APK is included.'
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          $download = Join-Path $env:RUNNER_TEMP 'verified-release'
-          gh release download $env:RELEASE_TAG --repo $env:GITHUB_REPOSITORY --dir $download
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          .\tool\Verify-WindowsRelease.ps1 -Directory $download -InstallerName $env:INSTALLER_NAME
-          $downloadedInstaller = Join-Path $download $env:INSTALLER_NAME
-          if ((Get-FileHash -LiteralPath $downloadedInstaller).Hash -ne (Get-FileHash -LiteralPath $installer).Hash) {
-            throw 'Downloaded installer differs from the verified build.'
-          }
-          gh release edit $env:RELEASE_TAG --repo $env:GITHUB_REPOSITORY --draft=false --verify-tag
-          exit $LASTEXITCODE
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: .\.github\workflows\scripts\Publish-WindowsRelease.ps1 -Tag $env:RELEASE_TAG

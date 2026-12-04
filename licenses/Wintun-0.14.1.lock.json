@@ -1,0 +1,24 @@
+{
+  "version": "0.14.1",
+  "rid": "win-x64",
+  "archive": {
+    "url": "https://www.wintun.net/builds/wintun-0.14.1.zip",
+    "cachePath": "build/native-driver/wintun-0.14.1.zip",
+    "sha256": "07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51"
+  },
+  "dll": {
+    "entry": "wintun/bin/amd64/wintun.dll",
+    "path": "bridge/native/wintun.dll",
+    "sha256": "e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce",
+    "signer": "WireGuard LLC"
+  },
+  "license": {
+    "name": "WireGuard LLC Prebuilt Binaries License",
+    "entry": "wintun/LICENSE.txt",
+    "path": "licenses/Wintun-Prebuilt-LICENSE.txt",
+    "sha256": "183adac21e7d96c508c8fd34d394b7b6708bc81564ad1bad61ab66143a008cd2",
+    "permittedApi": "wintun/include/wintun.h",
+    "redistribution": "第 3(d) 条：未经 WireGuard LLC 事先书面同意，只有在 DLL 随仅通过许可 API 使用该 DLL 的其他软件一并分发时，才适用分发例外。随包保留官方 DLL 和完整预编译许可原文。",
+    "scope": "此 DLL 适用压缩包内的预编译许可，不能标注为 MIT。RoutingStudio 仅使用官方 API 提供虚拟网卡，认证协议和流量分流由 RoutingStudio 实现。"
+  }
+}
