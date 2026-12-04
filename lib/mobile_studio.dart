@@ -574,7 +574,6 @@ class _QuickRulePageState extends State<_QuickRulePage> {
                     decoration: const InputDecoration(
                       labelText: '域名',
                       hintText: 'example.com',
-                      helperText: '包含子域名；按应用分流时可留空。',
                       border: OutlineInputBorder(),
                     ),
                     onChanged: (domain) => setState(() {
@@ -582,7 +581,14 @@ class _QuickRulePageState extends State<_QuickRulePage> {
                       _error = null;
                     }),
                   ),
-                  const SizedBox(height: 8),
+                  const SizedBox(height: 6),
+                  Text(
+                    '包含子域名；按应用分流时可留空。',
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: theme.colorScheme.onSurfaceVariant,
+                    ),
+                  ),
+                  const SizedBox(height: 16),
                   DropdownButtonFormField<String>(
                     isExpanded: true,
                     decoration: const InputDecoration(

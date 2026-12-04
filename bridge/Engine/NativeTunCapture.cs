@@ -120,7 +120,7 @@ internal sealed partial class NativeTunCapture : IAsyncDisposable
         ArgumentNullException.ThrowIfNull(engine);
         ArgumentNullException.ThrowIfNull(rawPacket);
         if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException("透明 TUN 捕获仅支持 Windows。");
-        var device = await NativeTunDevice.StartAsync(dllPath, startupCancellation).ConfigureAwait(false);
+        var device = await NativeTunDevice.StartAsync(dllPath, startupCancellation, guardian).ConfigureAwait(false);
         NativeTunCapture capture = null;
         try
         {

@@ -203,10 +203,11 @@ internal sealed class SystemCaptureSession : IAsyncDisposable
         var cleanup = new NetworkCleanup();
         cleanup.Try(lifetime.Cancel);
         cleanup.Try(() => engine.UniVpnConnect = null);
-        cleanup.Try(() => guardian?.Dispose());
+        cleanup.Try(() => guardian?.RestoreProxy());
         await cleanup.TryAsync(() => outlets.DisposeAsync().AsTask()).ConfigureAwait(false);
         bool tunStopped = capture == null ? !captureRecoveryUncertain :
             await cleanup.TryAsync(() => capture.DisposeAsync().AsTask()).ConfigureAwait(false);
+        cleanup.Try(() => guardian?.Dispose());
         if (physicalActive && tunStopped) cleanup.Try(NativeEgress.Deactivate);
         cleanup.Try(lifetime.Dispose);
         cleanup.ThrowIfFailed("系统流量接入未能完整恢复。");

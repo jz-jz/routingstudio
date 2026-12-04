@@ -8,6 +8,7 @@ using System.Runtime.Versioning;
 using System.Security.AccessControl;
 using System.Security.Cryptography;
 using System.Security.Principal;
+using System.Text;
 using System.Text.Json;
 using Microsoft.Win32;
 using Microsoft.Win32.SafeHandles;
@@ -27,9 +28,14 @@ internal sealed partial class SystemProxyLease : IDisposable
     const uint ProcessQueryLimitedAndSynchronize = 0x00101000;
     const uint DpapiNoUi = 1, ReplaceWriteThrough = 9;
     const int InvalidParameter = 87, InvalidInternetOption = 12009;
+    const int NoSuchDeviceInstance = unchecked((int)0xE000020B);
+    const uint RemoveDeviceFunction = 5;
+    const int WintunInterfaceType = 53; // Wintun 0.14.1 INF 的 IF_TYPE_PROP_VIRTUAL。
+    static readonly Guid NetworkDeviceClass = new("4d36e972-e325-11ce-bfc1-08002be10318");
     static readonly TimeSpan WatchdogStartTimeout = TimeSpan.FromSeconds(8);
     static readonly TimeSpan MutexTimeout = TimeSpan.FromSeconds(15);
-    static readonly TimeSpan FirewallCrashRecheckDelay = TimeSpan.FromSeconds(1);
+    static readonly TimeSpan CrashResourceRecheckDelay = TimeSpan.FromSeconds(1);
+    static readonly TimeSpan DeviceRemovalTimeout = TimeSpan.FromSeconds(3);
 
     readonly string journalPath;
     readonly string mutexName;
@@ -48,8 +54,10 @@ internal sealed partial class SystemProxyLease : IDisposable
         public override string ToString() => nameof(Settings);
     }
 
+    sealed record TunAdapterFingerprint(Guid InterfaceGuid, string DeviceInstanceId, ulong Luid);
+
     sealed record Journal(int Version, Guid Id, int OwnerPid, long OwnerStart, int Port, Settings Before,
-        FirewallRuleFingerprint[] FirewallRules = null)
+        FirewallRuleFingerprint[] FirewallRules = null, TunAdapterFingerprint TunAdapter = null)
     {
         // Before 为 null 时只守护已登记的资源，还未授权写入 WinINet。
         public override string ToString() => nameof(Journal);
@@ -160,6 +168,58 @@ internal sealed partial class SystemProxyLease : IDisposable
             if (existing == rule) return true;
             if (existing != null) throw new InvalidOperationException("同名防火墙规则已登记不同的指纹。");
             WriteJournal(journalPath, journal with { FirewallRules = [.. rules, rule] });
+            return true;
+        });
+    }
+
+    // Wintun 0.14.1 在支持的 Windows 上以 RequestedGUID 作为 SwDevice 实例 ID。
+    internal void RecordTunAdapterIntent(Guid requestedGuid)
+    {
+        if (requestedGuid == Guid.Empty) throw new ArgumentException("TUN 网卡 GUID 不能为空。", nameof(requestedGuid));
+        UnderMutex(mutexName, () =>
+        {
+            var journal = ReadOwnedJournal();
+            if (journal.TunAdapter != null) throw new InvalidOperationException("本次启动已登记 TUN 网卡。");
+            var intent = new TunAdapterFingerprint(requestedGuid, WintunInstanceId(requestedGuid), 0);
+            using var devices = OpenDeviceSet();
+            if (TryOpenDevice(devices, intent, out _) || FindTunLuid(requestedGuid) != null)
+                throw new IOException("TUN 网卡 GUID 或设备实例已存在，不能登记为本次创建。");
+            WriteJournal(journalPath, journal with { TunAdapter = intent });
+            return true;
+        });
+    }
+
+    internal void RecordTunAdapter(Guid interfaceGuid, ulong luid)
+    {
+        if (luid == 0) throw new ArgumentException("TUN 网卡 LUID 不能为空。", nameof(luid));
+        UnderMutex(mutexName, () =>
+        {
+            var journal = ReadOwnedJournal();
+            if (journal.TunAdapter is not { } intent || intent.InterfaceGuid != interfaceGuid ||
+                (intent.Luid != 0 && intent.Luid != luid))
+                throw new IOException("TUN 网卡与启动前登记的身份不一致。");
+            var created = intent with { Luid = luid };
+            using var devices = OpenDeviceSet();
+            if (!TryOpenDevice(devices, created, out var device) || FindTunLuid(interfaceGuid) != luid)
+                throw new IOException("无法核对已创建的 TUN 网卡身份。");
+            VerifyTunAdapter(devices, ref device, created, luid);
+            WriteJournal(journalPath, journal with { TunAdapter = created });
+            return true;
+        });
+    }
+
+    // 正常停止先还原代理，但把防火墙/网卡记录留给监护，直到捕获确实停止。
+    internal void RestoreProxy()
+    {
+        UnderMutex(mutexName, () =>
+        {
+            var journal = ReadJournal(journalPath);
+            if (journal?.Id != id) throw new IOException("网络资源守护记录已变化。");
+            if (journal.Before != null)
+            {
+                RecoverProxy(journal);
+                WriteJournal(journalPath, journal with { Before = null });
+            }
             return true;
         });
     }
@@ -301,7 +361,13 @@ internal sealed partial class SystemProxyLease : IDisposable
                     ownerExited = WaitHandle.WaitAny([owner, stop]) == 0;
                 }
             }
-            UnderMutex(mutex, () => RecoverIfCurrent(path, leaseId, ownerExited));
+            try { UnderMutex(mutex, () => RecoverIfCurrent(path, leaseId, ownerExited)); }
+            catch (Exception) when (!ownerExited && owner != null)
+            {
+                // 正常收尾失败时不能在父进程仍在使用网卡时强拆；进程退出后再按崩溃路径恢复。
+                owner.WaitOne();
+                UnderMutex(mutex, () => RecoverIfCurrent(path, leaseId, ownerExited: true));
+            }
             return 0;
         }
         catch (Exception)
@@ -330,12 +396,129 @@ internal sealed partial class SystemProxyLease : IDisposable
             {
                 // 父进程可能在防火墙服务提交最后一次 Rules.Add 时退出。
                 // 崩溃恢复在清空记录之前再检查最后一条；正常停止没有这次等待。
-                Thread.Sleep(FirewallCrashRecheckDelay);
+                Thread.Sleep(CrashResourceRecheckDelay);
                 cleanup.Try(() => RecoverFirewallRule(firewall[^1]));
             }
         }
+        if (journal.TunAdapter is { } adapter) cleanup.Try(() => RecoverTunAdapter(adapter, ownerExited));
         cleanup.ThrowIfFailed("网络资源未能完整恢复。");
         WriteJournal(path, null);
+    }
+
+    static string WintunInstanceId(Guid id) => @"SWD\WINTUN\" + id.ToString("B").ToUpperInvariant();
+
+    static void RecoverTunAdapter(TunAdapterFingerprint expected, bool ownerExited)
+    {
+        ulong? active = FindTunLuid(expected.InterfaceGuid);
+        if (!ownerExited)
+        {
+            if (active != null) throw new IOException("本次 TUN 网卡尚未关闭，保留恢复记录。");
+            return;
+        }
+
+        using var devices = OpenDeviceSet();
+        bool found = TryOpenDevice(devices, expected, out var device);
+        if (!found && active == null && expected.Luid == 0)
+        {
+            // WintunCreateAdapter 可能已提交 SwDevice 创建请求，父进程在取得 LUID 前退出。
+            Thread.Sleep(CrashResourceRecheckDelay);
+            active = FindTunLuid(expected.InterfaceGuid);
+            found = TryOpenDevice(devices, expected, out device);
+        }
+        if (!found)
+        {
+            if (active != null) throw new IOException("TUN 网卡仍存在，但无法核对本次设备实例。");
+            return;
+        }
+        VerifyTunAdapter(devices, ref device, expected, active);
+
+        // 只对重新核验过的精确 devnode 发 DIF_REMOVE，不卸载驱动包、不遍历或清理其他设备。
+        var remove = new RemoveDeviceParameters {
+            HeaderSize = 2 * sizeof(uint), Function = RemoveDeviceFunction, Scope = 1
+        };
+        if (!SetupDiSetClassInstallParamsW(devices, ref device, in remove, (uint)Marshal.SizeOf<RemoveDeviceParameters>()) ||
+            !SetupDiCallClassInstaller(RemoveDeviceFunction, devices, ref device))
+        {
+            int error = Marshal.GetLastWin32Error();
+            devices.Dispose();
+            using var check = OpenDeviceSet();
+            if (!DeviceInstanceMissing(error) || TryOpenDevice(check, expected, out _) ||
+                FindTunLuid(expected.InterfaceGuid) != null)
+                throw SystemError("移除本次 Wintun 设备", error);
+            return;
+        }
+        devices.Dispose();
+
+        long started = Stopwatch.GetTimestamp();
+        while (true)
+        {
+            using var check = OpenDeviceSet();
+            if (FindTunLuid(expected.InterfaceGuid) == null && !TryOpenDevice(check, expected, out _)) return;
+            if (Stopwatch.GetElapsedTime(started) >= DeviceRemovalTimeout)
+                throw new IOException("Windows 未确认本次 Wintun 设备已移除。");
+            Thread.Sleep(100);
+        }
+    }
+
+    static ulong? FindTunLuid(Guid id)
+    {
+        uint status = ConvertInterfaceGuidToLuid(in id, out ulong luid);
+        return status switch
+        {
+            0 => luid,
+            2 or 1168 or InvalidParameter => null,
+            _ => throw SystemError("查询本次 TUN 网卡 LUID", (int)status)
+        };
+    }
+
+    static bool DeviceInstanceMissing(int error) => error is NoSuchDeviceInstance or 1168 or 2;
+
+    static SafeDeviceSet OpenDeviceSet()
+    {
+        var devices = SetupDiCreateDeviceInfoList(IntPtr.Zero, IntPtr.Zero);
+        if (!devices.IsInvalid) return devices;
+        int error = Marshal.GetLastWin32Error();
+        devices.Dispose();
+        throw SystemError("打开 TUN 设备信息集", error);
+    }
+
+    static bool TryOpenDevice(SafeDeviceSet devices, TunAdapterFingerprint expected, out DeviceInfo device)
+    {
+        device = new DeviceInfo { Size = (uint)Marshal.SizeOf<DeviceInfo>() };
+        if (SetupDiOpenDeviceInfoW(devices, expected.DeviceInstanceId, IntPtr.Zero, 0, ref device)) return true;
+        int error = Marshal.GetLastWin32Error();
+        if (DeviceInstanceMissing(error)) return false;
+        throw SystemError("查询本次 Wintun 设备实例", error);
+    }
+
+    static void VerifyTunAdapter(SafeDeviceSet devices, ref DeviceInfo device, TunAdapterFingerprint expected, ulong? active)
+    {
+        if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException("Wintun 设备核验仅支持 Windows。");
+        var hardwareIds = new byte[1024];
+        if (device.ClassGuid != NetworkDeviceClass)
+            throw new IOException("设备类别与本次 Wintun 网卡不符，未移除设备。");
+        if (!SetupDiGetDeviceRegistryPropertyW(devices, ref device, 1 /* SPDRP_HARDWAREID */,
+            out uint registryType, hardwareIds, (uint)hardwareIds.Length, out uint size))
+            throw LastError("核对本次 Wintun 硬件 ID");
+        if (registryType != 7 /* REG_MULTI_SZ */ || size > hardwareIds.Length || (size & 1) != 0 ||
+            !Encoding.Unicode.GetString(hardwareIds, 0, (int)size).Split('\0')
+                .Any(value => string.Equals(value, "Wintun", StringComparison.OrdinalIgnoreCase)))
+            throw new IOException("设备硬件 ID 与 Wintun 不符，未移除设备。");
+        using var key = SetupDiOpenDevRegKey(devices, ref device, 1 /* DICS_FLAG_GLOBAL */, 0, 2 /* DIREG_DRV */, 1 /* KEY_QUERY_VALUE */);
+        if (key.IsInvalid) throw LastError("读取本次 Wintun 设备身份");
+        using var settings = RegistryKey.FromHandle(key);
+        if (settings.GetValue("NetCfgInstanceId") is not string id || !Guid.TryParse(id, out Guid actual) ||
+            settings.GetValue("NetLuidIndex") is not int index || settings.GetValue("*IfType") is not int type ||
+            !MatchesTunIdentity(expected, actual, index, type, active))
+            throw new IOException("设备 GUID 或 LUID 与本次 Wintun 网卡不符，未移除设备。");
+    }
+
+    static bool MatchesTunIdentity(TunAdapterFingerprint expected, Guid actual, int index, int type, ulong? active)
+    {
+        if (actual != expected.InterfaceGuid || index is <= 0 or > 0xFFFFFF || type != WintunInterfaceType)
+            return false;
+        ulong luid = ((ulong)(uint)type << 48) | ((ulong)(uint)index << 24);
+        return (expected.Luid == 0 || expected.Luid == luid) && (active == null || active == luid);
     }
 
     static void RecoverProxy(Journal journal)
@@ -393,7 +576,7 @@ internal sealed partial class SystemProxyLease : IDisposable
             rules = (FirewallRules)(object)policy.Rules;
             if (!HasOwnedFirewallRule(rules, expected)) return;
             try { rules.Remove(expected.Name); }
-            catch (COMException error) when ((uint)error.HResult is 0x80070002 or 0x80070490) { }
+            catch (Exception error) when (IsFirewallRuleMissing(error)) { }
             if (HasOwnedFirewallRule(rules, expected))
                 throw new IOException("Windows 未确认本次 TUN 防火墙规则已移除。");
         }
@@ -403,6 +586,10 @@ internal sealed partial class SystemProxyLease : IDisposable
             Marshal.FinalReleaseComObject((object)policy);
         }
     }
+
+    // COM interop 会把 ERROR_FILE_NOT_FOUND 映射为 FileNotFoundException。
+    internal static bool IsFirewallRuleMissing(Exception error) =>
+        (uint)error.HResult is 0x80070002 or 0x80070490;
 
     [SupportedOSPlatform("windows")]
     static bool HasOwnedFirewallRule(FirewallRules rules, FirewallRuleFingerprint expected)
@@ -739,7 +926,9 @@ internal sealed partial class SystemProxyLease : IDisposable
             data.OwnerPid <= 0 || data.OwnerStart <= 0 || data.Port is < 0 or > ushort.MaxValue ||
             (data.Port == 0 && (data.Before != null || data.FirewallRules == null)) ||
             (data.FirewallRules is { } firewall && (firewall.Any(rule => !ValidFirewallRule(rule)) ||
-                firewall.Select(rule => rule.Name).Distinct(StringComparer.OrdinalIgnoreCase).Count() != firewall.Length)))
+                firewall.Select(rule => rule.Name).Distinct(StringComparer.OrdinalIgnoreCase).Count() != firewall.Length)) ||
+            (data.TunAdapter is { } adapter && (adapter.InterfaceGuid == Guid.Empty ||
+                !string.Equals(adapter.DeviceInstanceId, WintunInstanceId(adapter.InterfaceGuid), StringComparison.OrdinalIgnoreCase))))
             throw InvalidJournal();
         return data;
     }
@@ -855,6 +1044,47 @@ internal sealed partial class SystemProxyLease : IDisposable
         internal int Size;
         internal IntPtr Data;
     }
+
+    sealed class SafeDeviceSet : SafeHandleZeroOrMinusOneIsInvalid
+    {
+        private SafeDeviceSet() : base(ownsHandle: true) { }
+        protected override bool ReleaseHandle() => SetupDiDestroyDeviceInfoList(handle);
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct DeviceInfo
+    {
+        internal uint Size;
+        internal Guid ClassGuid;
+        internal uint DevInst;
+        internal IntPtr Reserved;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct RemoveDeviceParameters
+    {
+        internal uint HeaderSize, Function, Scope, HwProfile;
+    }
+
+    [DllImport("iphlpapi.dll", ExactSpelling = true)]
+    static extern uint ConvertInterfaceGuidToLuid(in Guid id, out ulong luid);
+    [DllImport("setupapi.dll", ExactSpelling = true, SetLastError = true)]
+    static extern SafeDeviceSet SetupDiCreateDeviceInfoList(IntPtr classGuid, IntPtr parent);
+    [DllImport("setupapi.dll", ExactSpelling = true, SetLastError = true)]
+    static extern bool SetupDiDestroyDeviceInfoList(IntPtr devices);
+    [DllImport("setupapi.dll", ExactSpelling = true, SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern bool SetupDiOpenDeviceInfoW(SafeDeviceSet devices, string instance, IntPtr parent, uint flags, ref DeviceInfo device);
+    [DllImport("setupapi.dll", ExactSpelling = true, SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern bool SetupDiGetDeviceRegistryPropertyW(SafeDeviceSet devices, ref DeviceInfo device, uint property,
+        out uint type, [Out] byte[] buffer, uint bufferSize, out uint requiredSize);
+    [DllImport("setupapi.dll", ExactSpelling = true, SetLastError = true)]
+    static extern SafeRegistryHandle SetupDiOpenDevRegKey(SafeDeviceSet devices, ref DeviceInfo device, uint scope,
+        uint profile, uint keyType, uint access);
+    [DllImport("setupapi.dll", ExactSpelling = true, SetLastError = true)]
+    static extern bool SetupDiSetClassInstallParamsW(SafeDeviceSet devices, ref DeviceInfo device,
+        in RemoveDeviceParameters parameters, uint size);
+    [DllImport("setupapi.dll", ExactSpelling = true, SetLastError = true)]
+    static extern bool SetupDiCallClassInstaller(uint function, SafeDeviceSet devices, ref DeviceInfo device);
 
     [DllImport("wininet.dll", ExactSpelling = true, SetLastError = true)]
     static extern bool InternetQueryOptionW(IntPtr internet, uint option, ref OptionList settings, ref uint size);

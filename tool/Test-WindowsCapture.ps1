@@ -200,7 +200,7 @@ internal sealed class NativeTestEntry
     private static readonly string NormalLease = Path.Combine(AppContext.BaseDirectory, "test-lease-normal");
     private static readonly string CrashLease = Path.Combine(AppContext.BaseDirectory, "test-lease-crash");
     private static readonly string CaptureCrashLease = Path.Combine(AppContext.BaseDirectory, "test-capture-crash");
-    private readonly TcpListener tcpEcho = new(IPAddress.Loopback, 0);
+    private TcpListener tcpEcho;
     private readonly UdpClient udpEcho = new(new IPEndPoint(IPAddress.Loopback, 0));
     private NativeTunCapture capture;
 
@@ -464,7 +464,6 @@ internal sealed class NativeTestEntry
     {
         using var time = new CancellationTokenSource(TimeSpan.FromSeconds(90));
         using var echoDatagrams = udpEcho;
-        using var echoConnections = tcpEcho;
         CancellationToken token = time.Token;
         if (CaptureAdapter() != null || ProductFirewallRules() != 0)
             throw new InvalidOperationException("已存在产品 TUN 网卡或规则，拒绝接管现有资源。");
@@ -475,6 +474,8 @@ internal sealed class NativeTestEntry
         var physical = NativeEgress.ReadPhysicalInterface();
         if (physical.Address4 == null)
             throw new InvalidOperationException("runner 没有可显式绑定的物理 IPv4 地址。");
+        // 物理出口启用后不允许拨号到回环地址；仍由本机回显端接收生产出站连接。
+        using var echoConnections = tcpEcho = new TcpListener(physical.Address4, 0);
         IPAddress[] stunAddresses;
         using (var dns = CancellationTokenSource.CreateLinkedTokenSource(token))
         {
@@ -486,6 +487,7 @@ internal sealed class NativeTestEntry
         string before = SystemProxyLease.CaptureTestFingerprint();
         var errors = new List<Exception>();
         int index = 0;
+        bool physicalActive = false;
         try
         {
             tcpEcho.Start();
@@ -498,12 +500,15 @@ internal sealed class NativeTestEntry
                 string stunRule = $"AND,((NETWORK,udp),(IP-CIDR,{stun.Address}/32,no-resolve),(DST-PORT,{StunPort}))";
                 var plan = new JsonObject
                 {
-                    ["proxies"] = new JsonArray(EchoProxy("ci-echo", echoPort), EchoProxy("ci-curl", echoPort)),
+                    ["proxies"] = new JsonArray(EchoProxy("ci-echo", physical.Address4, echoPort),
+                        EchoProxy("ci-curl", physical.Address4, echoPort)),
                     ["rules"] = new JsonArray(processRule + ",ci-curl", stunRule + ",DIRECT",
                         $"IP-CIDR,{Target4}/32,ci-echo", $"IP-CIDR6,{Target6}/128,ci-echo", "MATCH,REJECT")
                 };
                 await engine.SubmitAsync(plan.ToJsonString(), validate: false, token);
                 // 代理租约在本用例前单独恢复；公网出口仅开放明确的 STUN 目标。
+                NativeEgress.Activate(physical);
+                physicalActive = true;
                 capture = await NativeTunCapture.StartAsync(dll, engine, RouteRawAsync, token);
                 index = capture.InterfaceIndex;
                 var adapter = CaptureAdapter() ?? throw new IOException("启动后未观察到产品网卡。");
@@ -523,7 +528,7 @@ internal sealed class NativeTestEntry
                 await ExerciseAsync("IPv4", Target4, capture.Address4, v4.Mtu, token);
                 await ExerciseAsync("IPv6", Target6, capture.Address6, v6.Mtu, token);
                 await VerifyCurlAsync(engine, processRule, token);
-                await VerifyStunAsync(engine, physical, stun, stunRule, token);
+                await VerifyStunAsync(engine, stun, stunRule, token);
                 await ExerciseAsync("绑定物理 IPv4", Target4, physical.Address4, v4.Mtu, token);
                 if (capture.Completion.IsCompleted)
                     throw new IOException("验证期间 Capture 提前退出。", capture.Completion.Exception);
@@ -550,6 +555,8 @@ internal sealed class NativeTestEntry
                 // 网卡身份消失意味着它不再持有接口地址或 DNS；单独核对路由及规则。
                 if (CaptureAdapter() != null || NativeEgress.TestHasRoutes(index) || ProductFirewallRules() != 0)
                     throw new IOException("停止后仍有本次 Capture 创建的网卡、路由或入站规则。");
+                if (physicalActive && (capture == null || capture.Completion.IsCompleted))
+                    NativeEgress.Deactivate();
                 if (SystemProxyLease.CaptureTestFingerprint() != before)
                     throw new IOException("停止后系统代理指纹与启动前不一致。");
             }
@@ -560,8 +567,8 @@ internal sealed class NativeTestEntry
         Console.WriteLine("PASS Windows Capture 正常停止：网卡、路由和入站规则已回收，系统代理指纹未变。");
     }
 
-    private static JsonObject EchoProxy(string name, int port) =>
-        new() { ["name"] = name, ["type"] = "http", ["server"] = "127.0.0.1", ["port"] = port };
+    private static JsonObject EchoProxy(string name, IPAddress address, int port) =>
+        new() { ["name"] = name, ["type"] = "http", ["server"] = address.ToString(), ["port"] = port };
 
     private static bool IsPublicIpv4(IPAddress address)
     {
@@ -595,7 +602,7 @@ internal sealed class NativeTestEntry
             Task<string> error = curl.StandardError.ReadToEndAsync(token);
             await Task.WhenAll(ServeCurlAsync(), curl.WaitForExitAsync(token), output, error);
             if (curl.ExitCode != 0 || output.Result != "curl-ok")
-                throw new IOException($"curl 未从回环出口返回预期结果（退出码 {curl.ExitCode}）。");
+                throw new IOException($"curl 未从本机测试出口返回预期结果（退出码 {curl.ExitCode}）。");
             AssertRuleRecord(engine, new IPEndPoint(Target4, TcpPort), "tcp", rule, "ci-curl");
         }
         finally
@@ -603,7 +610,7 @@ internal sealed class NativeTestEntry
             if (!curl.HasExited) curl.Kill(entireProcessTree: false);
             await curl.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5));
         }
-        Console.WriteLine("PASS TUN 真实 curl.exe 命中进程规则，到达回环 HTTP 出口");
+        Console.WriteLine("PASS TUN 真实 curl.exe 命中进程规则，到达本机 HTTP 测试出口");
 
         async Task ServeCurlAsync()
         {
@@ -617,7 +624,7 @@ internal sealed class NativeTestEntry
         }
     }
 
-    private async Task VerifyStunAsync(ProxyEngine engine, PhysicalNetworkInterface physical, IPEndPoint target, string rule,
+    private async Task VerifyStunAsync(ProxyEngine engine, IPEndPoint target, string rule,
         CancellationToken cancellation)
     {
         Console.WriteLine("RUN UDP NAT：公网 STUN，两次绑定请求复用同一应用套接字");
@@ -626,7 +633,6 @@ internal sealed class NativeTestEntry
         scenario.CancelAfter(TimeSpan.FromSeconds(16));
         CancellationToken token = scenario.Token;
         var before = capture.GetStats();
-        NativeEgress.Activate(physical);
         try
         {
             using var app = new UdpClient(new IPEndPoint(capture.Address4, 0));
@@ -664,7 +670,6 @@ internal sealed class NativeTestEntry
         }
         catch (OperationCanceledException error) when (!cancellation.IsCancellationRequested && scenario.IsCancellationRequested)
         { throw new TimeoutException("公网 STUN 双向 UDP NAT 超时，未通过验收。", error); }
-        finally { NativeEgress.Deactivate(); }
         Console.WriteLine("PASS UDP NAT：双向计数增加，两次真实 STUN 响应及映射通过校验");
     }
 
@@ -846,7 +851,7 @@ internal sealed class NativeTestEntry
     {
         object entry;
         try { entry = SystemProxyLease.TestFirewallItem(rules, name); }
-        catch (COMException error) when ((uint)error.HResult is 0x80070002 or 0x80070490) { return null; }
+        catch (Exception error) when (unchecked((uint)error.HResult) is 0x80070002 or 0x80070490) { return null; }
         try
         {
             dynamic rule = entry;

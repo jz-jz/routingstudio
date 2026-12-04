@@ -520,7 +520,7 @@ void main() {
       expect(Localizations.localeOf(homeContext), const Locale('zh', 'CN'));
       expect(Theme.of(homeContext).textTheme.bodyMedium!.letterSpacing, 0);
       expect(tester.takeException(), isNull);
-      if (width == 393 || scale == 1.6) {
+      if (width == 393 || scale == 1.6 || (width == 320 && scale == 2)) {
         await preview(tester, '${width.toInt()}-$scale-home');
       }
 
@@ -534,7 +534,7 @@ void main() {
       );
       expect(find.text('端口：8443'), findsOneWidget);
       expect(tester.takeException(), isNull);
-      if (width == 393 || scale == 1.6) {
+      if (width == 393 || scale == 1.6 || (width == 320 && scale == 2)) {
         await preview(tester, '${width.toInt()}-$scale-account');
       }
 
@@ -552,13 +552,28 @@ void main() {
       addTearDown(tester.view.resetViewInsets);
       await tester.pumpAndSettle();
       await tester.scrollUntilVisible(
+        find.text('包含子域名；按应用分流时可留空。'),
+        100,
+        scrollable: find.byType(Scrollable).first,
+      );
+      await tester.pumpAndSettle();
+      expect(
+        tester
+            .renderObject<RenderParagraph>(
+              find.text('包含子域名；按应用分流时可留空。'),
+            )
+            .didExceedMaxLines,
+        isFalse,
+        reason: '大字号下完整显示域名填写说明',
+      );
+      await tester.scrollUntilVisible(
         find.text('保存规则'),
         160,
         scrollable: find.byType(Scrollable).first,
       );
       await tester.pumpAndSettle();
       expect(tester.takeException(), isNull);
-      if (width == 393 || scale == 1.6) {
+      if (width == 393 || scale == 1.6 || (width == 320 && scale == 2)) {
         await preview(tester, '${width.toInt()}-$scale-rule-keyboard');
       }
     });

@@ -64,7 +64,8 @@ internal sealed class NativeTunDevice : IAsyncDisposable
         }
     }
 
-    internal static Task<NativeTunDevice> StartAsync(string dllPath, CancellationToken cancellation)
+    internal static Task<NativeTunDevice> StartAsync(string dllPath, CancellationToken cancellation,
+        SystemProxyLease guardian = null)
     {
         cancellation.ThrowIfCancellationRequested();
         if (!OperatingSystem.IsWindowsVersionAtLeast(10, 0, 19041))
@@ -81,12 +82,12 @@ internal sealed class NativeTunDevice : IAsyncDisposable
 
         var device = new NativeTunDevice();
         // Windows Mutex 只能由取得它的线程释放；持有至路由和适配器清理结束。
-        var owner = new Thread(() => device.Run(dllPath, cancellation)) { IsBackground = true };
+        var owner = new Thread(() => device.Run(dllPath, cancellation, guardian)) { IsBackground = true };
         owner.Start();
         return device.started.Task;
     }
 
-    private void Run(string dllPath, CancellationToken cancellation)
+    private void Run(string dllPath, CancellationToken cancellation, SystemProxyLease guardian)
     {
         Exception failure = null;
         bool ready = false;
@@ -100,7 +101,7 @@ internal sealed class NativeTunDevice : IAsyncDisposable
                 throw new InvalidOperationException("已有 RoutingStudio 实例在使用原生 TUN。");
             try
             {
-                Configure(dllPath, cancellation);
+                Configure(dllPath, cancellation, guardian);
                 cancellation.ThrowIfCancellationRequested();
                 ready = true;
                 started.SetResult(this);
@@ -133,7 +134,7 @@ internal sealed class NativeTunDevice : IAsyncDisposable
         }
     }
 
-    private void Configure(string dllPath, CancellationToken cancellation)
+    private void Configure(string dllPath, CancellationToken cancellation, SystemProxyLease guardian)
     {
         cancellation.ThrowIfCancellationRequested();
         if (NetworkInterface.GetAllNetworkInterfaces().Any(nic =>
@@ -153,6 +154,9 @@ internal sealed class NativeTunDevice : IAsyncDisposable
         api = new TunApi(library);
         cancellation.ThrowIfCancellationRequested();
         Guid requested = Guid.NewGuid();
+        // 先落盘本次随机 GUID；原进程在 WintunCreateAdapter 内退出，守护器也有精确的清理依据。
+        guardian?.RecordTunAdapterIntent(requested);
+        cancellation.ThrowIfCancellationRequested();
         adapter = api.Create(Alias, Alias, in requested);
         if (adapter == IntPtr.Zero) throw LastError("创建 RoutingStudio 网卡");
 
@@ -164,6 +168,7 @@ internal sealed class NativeTunDevice : IAsyncDisposable
         if (adapterGuid != requested || index == 0 || indexLuid != luid || aliasLuid != luid)
             throw new InvalidOperationException("无法确认 RoutingStudio 网卡为本次创建，未配置网络。");
         InterfaceIndex = checked((int)index);
+        guardian?.RecordTunAdapter(adapterGuid, luid);
 
         cancellation.ThrowIfCancellationRequested();
         session = api.Start(adapter, RingCapacity);

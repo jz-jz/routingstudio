@@ -11,6 +11,13 @@ internal sealed partial class SystemProxyLease
 {
     static void Main()
     {
+        Check(IsFirewallRuleMissing(new FileNotFoundException()) &&
+            IsFirewallRuleMissing(new COMException(null, unchecked((int)0x80070490))) &&
+            !IsFirewallRuleMissing(new UnauthorizedAccessException()) &&
+            !IsFirewallRuleMissing(new DirectoryNotFoundException()) &&
+            !IsFirewallRuleMissing(new COMException(null, unchecked((int)0x800706BA))),
+            "firewall interop recognizes only exact missing-rule HRESULTs");
+
         const uint UnrelatedFlag = 0x100;
         var before = new Settings(Direct | AutoConfig | AutoDetect | UnrelatedFlag,
             "http=old.example.invalid:80;https=old.example.invalid:81",
@@ -60,6 +67,20 @@ internal sealed partial class SystemProxyLease
         RejectJournal(pending with { Id = Guid.Empty });
         RejectJournal(pending with { OwnerStart = 0 });
         RejectJournal(pending with { Port = 0 });
+        var adapterGuid = Guid.NewGuid();
+        const ulong adapterLuid = (53UL << 48) | (123UL << 24);
+        var intent = new TunAdapterFingerprint(adapterGuid, WintunInstanceId(adapterGuid), 0);
+        var registered = intent with { Luid = adapterLuid };
+        Check(ConvertJournal(pending with { TunAdapter = intent }).TunAdapter == intent &&
+            ConvertJournal(pending with { TunAdapter = registered }).TunAdapter == registered,
+            "Wintun intent and confirmed binding survive the journal round trip");
+        RejectJournal(pending with { TunAdapter = intent with { DeviceInstanceId = WintunInstanceId(Guid.NewGuid()) } });
+        Check(MatchesTunIdentity(intent, adapterGuid, 123, 53, null) &&
+            MatchesTunIdentity(registered, adapterGuid, 123, 53, adapterLuid) &&
+            !MatchesTunIdentity(registered, Guid.NewGuid(), 123, 53, adapterLuid) &&
+            !MatchesTunIdentity(registered, adapterGuid, 124, 53, null) &&
+            !MatchesTunIdentity(registered, adapterGuid, 123, 53, adapterLuid + 1),
+            "Wintun removal identity rejects mismatched GUID and LUID");
         try { DecodeJournal("{"u8); throw new InvalidOperationException("malformed journal was accepted"); }
         catch (InvalidDataException) { }
 
