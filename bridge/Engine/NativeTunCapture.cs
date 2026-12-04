@@ -16,7 +16,15 @@ namespace RoutingStudio;
 internal sealed record NativeTunCaptureStats(long ReadPackets, long NatOutboundPackets, long NatReplyPackets,
     long RawAcceptedPackets, long RawInjectedPackets, long DnsReplies, long DroppedPackets,
     IReadOnlyDictionary<NativeIpPacketStatus, long> DroppedByPacketStatus,
-    IReadOnlyDictionary<NativeNatStatus, long> DroppedByNatStatus);
+    IReadOnlyDictionary<NativeNatStatus, long> DroppedByNatStatus)
+{
+    public NativeTunTcpStats Tcp { get; init; }
+    public long SendRingDrops { get; init; }
+}
+
+// NAT 载荷字节数是实际注入的报文长度，包含可能的 TCP 重传。
+internal sealed record NativeTunTcpStats(long Accepted, long RelayStarted, long RelayCompleted,
+    long NatOutboundPayloadBytes, long NatReplyPayloadBytes, long NatOutboundFin, long NatReplyFin, long QueueDrops);
 
 internal sealed record NativeTunHealthResult(bool? Ipv4, bool? Ipv6)
 {
@@ -58,6 +66,8 @@ internal sealed partial class NativeTunCapture : IAsyncDisposable
     private NativeNatTable nat;
     private Task cancelling;
     private long readPackets, natOutbound, natReplies, rawAccepted, rawInjected, dnsReplies, dropped;
+    private long tcpAccepted, tcpRelayStarted, tcpRelayCompleted, tcpOutboundBytes, tcpReplyBytes;
+    private long tcpOutboundFin, tcpReplyFin, tcpQueueDrops, sendRingDrops;
     private readonly ushort probePort = (ushort)RandomNumberGenerator.GetInt32(49152, 65536);
 
     private enum PathKind { Pending, Nat, Raw, Denied }
@@ -265,7 +275,14 @@ internal sealed partial class NativeTunCapture : IAsyncDisposable
     internal NativeTunCaptureStats GetStats() => new(
         Interlocked.Read(ref readPackets), Interlocked.Read(ref natOutbound), Interlocked.Read(ref natReplies),
         Interlocked.Read(ref rawAccepted), Interlocked.Read(ref rawInjected), Interlocked.Read(ref dnsReplies),
-        Interlocked.Read(ref dropped), droppedByPacket.ToDictionary(), droppedByNat.ToDictionary());
+        Interlocked.Read(ref dropped), droppedByPacket.ToDictionary(), droppedByNat.ToDictionary())
+    {
+        Tcp = new(Interlocked.Read(ref tcpAccepted), Interlocked.Read(ref tcpRelayStarted),
+            Interlocked.Read(ref tcpRelayCompleted), Interlocked.Read(ref tcpOutboundBytes),
+            Interlocked.Read(ref tcpReplyBytes), Interlocked.Read(ref tcpOutboundFin), Interlocked.Read(ref tcpReplyFin),
+            Interlocked.Read(ref tcpQueueDrops)),
+        SendRingDrops = Interlocked.Read(ref sendRingDrops)
+    };
 
     internal bool TryReadLog(out RuntimeLog entry)
     {
@@ -330,9 +347,17 @@ internal sealed partial class NativeTunCapture : IAsyncDisposable
         }
         catch (Win32Exception error) when (error.NativeErrorCode == SendRingFull)
         {
+            Interlocked.Increment(ref sendRingDrops);
             Drop();
             return false;
         }
+    }
+
+    private static void CountTcpInjection(NativeIpPacketInfo info, ref long bytes, ref long fin)
+    {
+        if (info.Protocol != ProtocolType.Tcp) return;
+        if (info.PayloadLength != 0) Interlocked.Add(ref bytes, info.PayloadLength);
+        if ((info.TcpFlags & NativeTcpFlags.Fin) != 0) Interlocked.Increment(ref fin);
     }
 
     internal async Task InjectAsync(ReadOnlyMemory<byte> packet, CancellationToken cancellation)
@@ -365,7 +390,11 @@ internal sealed partial class NativeTunCapture : IAsyncDisposable
             var incoming = nat.TranslateInbound(packet);
             if (incoming.Status == NativeNatStatus.Success)
             {
-                if (await WriteAsync(packet, token).ConfigureAwait(false)) Interlocked.Increment(ref natReplies);
+                if (await WriteAsync(packet, token).ConfigureAwait(false))
+                {
+                    Interlocked.Increment(ref natReplies);
+                    CountTcpInjection(info, ref tcpReplyBytes, ref tcpReplyFin);
+                }
                 continue;
             }
             if (incoming.Status != NativeNatStatus.NotListenerReply) { Drop(incoming); continue; }
@@ -402,13 +431,20 @@ internal sealed partial class NativeTunCapture : IAsyncDisposable
         // 每条流同一时刻只有一个消费者。选路、DNS 或 UniVPN TLS 背压只会影响这一条流。
         lock (state.Packets)
         {
-            if (state.Path == PathKind.Denied || state.Packets.Count >= MaxQueuedPacketsPerFlow) { Drop(); return; }
+            if (state.Path == PathKind.Denied) { Drop(); return; }
+            if (state.Packets.Count >= MaxQueuedPacketsPerFlow)
+            {
+                if (key.Protocol == ProtocolType.Tcp) Interlocked.Increment(ref tcpQueueDrops);
+                Drop();
+                return;
+            }
             state.Packets.Enqueue((packet, info));
             if (state.PacketWorkerRunning) return;
             state.PacketWorkerRunning = true;
             if (TryRunWorker(() => DrainPacketsAsync(key, state))) return;
             state.PacketWorkerRunning = false;
             Interlocked.Add(ref dropped, state.Packets.Count);
+            if (key.Protocol == ProtocolType.Tcp) Interlocked.Add(ref tcpQueueDrops, state.Packets.Count);
             state.Packets.Clear();
             if (state.Path == PathKind.Pending) flows.TryRemove(new KeyValuePair<NativeNatFlow, FlowState>(key, state));
         }
@@ -494,7 +530,11 @@ internal sealed partial class NativeTunCapture : IAsyncDisposable
             { Drop(); continue; }
             var outbound = nat.TranslateOutbound(item.Packet, state.Request.Process);
             if (outbound.Status != NativeNatStatus.Success) { Drop(outbound); continue; }
-            if (await WriteAsync(item.Packet, token).ConfigureAwait(false)) Interlocked.Increment(ref natOutbound);
+            if (await WriteAsync(item.Packet, token).ConfigureAwait(false))
+            {
+                Interlocked.Increment(ref natOutbound);
+                CountTcpInjection(item.Info, ref tcpOutboundBytes, ref tcpOutboundFin);
+            }
         }
     }
 
@@ -520,6 +560,7 @@ internal sealed partial class NativeTunCapture : IAsyncDisposable
             { Drop(); return; }
             NativeNatFlow key = entry.OriginalFlow;
             state.Active = true;
+            Interlocked.Increment(ref tcpAccepted);
             try
             {
                 client.NoDelay = true;
@@ -534,6 +575,7 @@ internal sealed partial class NativeTunCapture : IAsyncDisposable
                 {
                     var (prefix, host) = await ReadPrefixAsync(stream, token).ConfigureAwait(false);
                     ProxyRequest request = host == null ? state.Request : state.Request with { Host = host };
+                    Interlocked.Increment(ref tcpRelayStarted);
                     if (prefix.Length == 0)
                         await engine.RelayTcpAsync(stream, request, token).ConfigureAwait(false);
                     else
@@ -541,6 +583,7 @@ internal sealed partial class NativeTunCapture : IAsyncDisposable
                         using var downstream = new PrefixStream(stream, client, prefix);
                         await engine.RelayTcpAsync(downstream, request, token).ConfigureAwait(false);
                     }
+                    Interlocked.Increment(ref tcpRelayCompleted);
                 }
             }
             catch (Exception error) when (IsFlowFailure(error) || error is ArgumentException && IsDns(key))

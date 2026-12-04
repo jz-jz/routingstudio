@@ -17,6 +17,7 @@ internal sealed partial class SystemProxyLease
             !IsFirewallRuleMissing(new DirectoryNotFoundException()) &&
             !IsFirewallRuleMissing(new COMException(null, unchecked((int)0x800706BA))),
             "firewall interop recognizes only exact missing-rule HRESULTs");
+        CheckFirewallOwnership();
 
         const uint UnrelatedFlag = 0x100;
         var before = new Settings(Direct | AutoConfig | AutoDetect | UnrelatedFlag,
@@ -117,6 +118,41 @@ internal sealed partial class SystemProxyLease
             Console.WriteLine("PASS: fresh recovery directory and persisted current-user-only ACL");
         }
         Console.WriteLine("PASS: proxy ownership, partial recovery, journal conversion/redaction and native layouts");
+    }
+
+    static void CheckFirewallOwnership()
+    {
+        var expected = new FirewallRuleFingerprint("RoutingStudio.TUN." + Guid.NewGuid().ToString("N"),
+            @"C:\fixture\RoutingBridge.exe", "2001:db8::1", "2001:db8::3", "23456", 6, 1, 1, int.MaxValue, true);
+        var canonical = expected with
+        {
+            ApplicationName = @"c:\FIXTURE\RoutingBridge.exe",
+            LocalAddresses = "2001:0DB8:0:0:0:0:0:1/128",
+            RemoteAddresses = "2001:DB8::3/FFFF:FFFF:FFFF:FFFF:FFFF:FFFF:FFFF:FFFF",
+            Profiles = 7
+        };
+        Check(MatchesFirewallRule(expected, canonical, "*", false) &&
+            MatchesFirewallRule(expected, canonical with { RemoteAddresses = "2001:db8::3-2001:0db8::3" }, null, false),
+            "equivalent single-host IPv6 forms keep the firewall rule owned");
+
+        var expected4 = expected with { LocalAddresses = "192.0.2.1", RemoteAddresses = "192.0.2.3" };
+        Check(MatchesFirewallRule(expected4, expected4 with
+            { LocalAddresses = "192.0.2.1/255.255.255.255", RemoteAddresses = "192.0.2.3/32" }, "", false),
+            "equivalent single-host IPv4 forms keep the firewall rule owned");
+
+        foreach (string changed in new[] { "*", "LocalSubnet", "2001:db8::3/127", "2001:db8::3-2001:db8::4",
+            "2001:db8::3,2001:db8::4", "2001:db8::3,2001:db8::3", "2001:db8::3%2",
+            "2001:db8::3/ffff:ffff:ffff:ffff:ffff:ffff:ffff:fffe" })
+            Check(GetFirewallRuleDifferences(expected, canonical with { RemoteAddresses = changed }, "*", false) ==
+                FirewallRuleField.RemoteAddresses, "changed firewall address is excluded from ownership");
+
+        Check(GetFirewallRuleDifferences(expected, canonical with { Enabled = false }, "*", false) ==
+            FirewallRuleField.Enabled, "an intentionally disabled fixture remains modified");
+        Check(GetFirewallRuleDifferences(expected, canonical with { Name = "RoutingStudio.TUN.unregistered" }, "*", false) ==
+            FirewallRuleField.Name, "an unregistered rule with the same prefix is not owned");
+        Check(GetFirewallRuleDifferences(expected, canonical with { LocalPorts = "23456-23457" }, "443", true) ==
+            (FirewallRuleField.LocalPorts | FirewallRuleField.RemotePorts | FirewallRuleField.EdgeTraversal),
+            "other modified firewall fields remain excluded");
     }
 
     static Journal ConvertJournal(Journal data)

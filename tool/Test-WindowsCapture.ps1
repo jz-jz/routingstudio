@@ -88,10 +88,10 @@ internal sealed partial class SystemProxyLease
     internal static bool TestJournalArmed(string directory, int ownerPid) =>
         ReadJournal(JournalPath(directory)) is { Before: not null } record && record.OwnerPid == ownerPid;
 
-    internal static string[] TestRegisteredFirewallNames(string directory, int ownerPid) =>
+    internal static FirewallRuleFingerprint[] TestRegisteredFirewallRules(string directory, int ownerPid) =>
         ReadJournal(JournalPath(directory)) is { Before: not null, FirewallRules: { Length: 4 } rules } record &&
         record.OwnerPid == ownerPid
-            ? rules.Select(rule => rule.Name).ToArray()
+            ? rules
             : throw new IOException("Capture 的加密记录未登记本次四条防火墙规则和代理租约。");
 
     internal static object TestFirewallItem(object rules, string name) => ((FirewallRules)rules).Item(name);
@@ -290,7 +290,11 @@ internal sealed class NativeTestEntry
         Guid adapter = Guid.Empty;
         int index = 0;
         Process watchdog = null;
+        int? watchdogExit = null;
         string[] names = [];
+        SystemProxyLease.FirewallRuleFingerprint[] registered = [];
+        var beforeKill = new Dictionary<string, FirewallObservation>();
+        string adapterBeforeKill = null;
         FirewallObservation modified = null, unrelated = null;
         try
         {
@@ -302,7 +306,8 @@ internal sealed class NativeTestEntry
                 throw new IOException("未收到实际 Capture 和 guardian 的健康握手。");
             watchdog = Process.GetProcessById(watchdogPid);
             AssertLeaseApplied(CaptureCrashLease, before, child.Id);
-            names = SystemProxyLease.TestRegisteredFirewallNames(CaptureCrashLease, child.Id);
+            registered = SystemProxyLease.TestRegisteredFirewallRules(CaptureCrashLease, child.Id);
+            names = registered.Select(rule => rule.Name).ToArray();
             if (!NativeEgress.TestCaptureAdapterPresent(adapter) || !NativeEgress.TestHasRoutes(index) ||
                 ProductFirewallRules() != 4 || names.Distinct(StringComparer.OrdinalIgnoreCase).Count() != 4 ||
                 names.Any(name => ObserveFirewall(name)?.Fingerprint.Enabled != true))
@@ -312,6 +317,9 @@ internal sealed class NativeTestEntry
         }
         catch (Exception error) { errors.Add(error); }
 
+        Diagnose("记录终止前网卡", () => adapterBeforeKill = DescribeAdapter(index, adapter));
+        foreach (string name in names)
+            Diagnose("记录终止前自有规则", () => beforeKill[name] = ObserveFirewall(name));
         using (watchdog)
         {
             try
@@ -323,6 +331,7 @@ internal sealed class NativeTestEntry
             catch (Exception error) { errors.Add(error); }
             try { await AssertLeaseRestoredAsync(CaptureCrashLease, before, watchdog); }
             catch (Exception error) { errors.Add(error); }
+            Diagnose("读取 Capture watchdog 退出码", () => { if (watchdog?.HasExited == true) watchdogExit = watchdog.ExitCode; });
         }
         try { await AssertCaptureGoneAsync(adapter, index); }
         catch (Exception error) { errors.Add(error); }
@@ -342,11 +351,28 @@ internal sealed class NativeTestEntry
         catch (Exception error) { errors.Add(error); }
         finally
         {
+            if (errors.Count != 0)
+            {
+                Diagnose("watchdog 退出", () => Console.Error.WriteLine($"[DIAG watchdog] exit={watchdogExit?.ToString() ?? "not-observed"}"));
+                Diagnose("终止前网卡", () => Console.Error.WriteLine($"[DIAG adapter before-kill] {adapterBeforeKill ?? "not-observed"}"));
+                ReportAdapter("崩溃回收", index, adapter);
+                for (int i = 0; i < registered.Length; i++)
+                {
+                    var expected = registered[i];
+                    ReportRegisteredFirewall(i + 1, expected, beforeKill);
+                }
+                ReportProtectedFirewall("已修改", modified);
+                ReportProtectedFirewall("未登记", unrelated);
+            }
             // 只清测试故意留下且指纹仍相同的两条规则，不替 watchdog 清除它应清理的规则。
             foreach (var fixture in new[] { modified, unrelated })
             {
                 try { RemoveFirewallFixture(fixture); }
-                catch (Exception error) { errors.Add(error); }
+                catch (Exception error)
+                {
+                    errors.Add(error);
+                    ReportProtectedFirewall("测试对照规则清理失败", fixture);
+                }
             }
         }
         if (errors.Count != 0) throw new AggregateException("Capture 崩溃恢复或防火墙归属验收失败。", errors);
@@ -533,7 +559,11 @@ internal sealed class NativeTestEntry
                 if (capture.Completion.IsCompleted)
                     throw new IOException("验证期间 Capture 提前退出。", capture.Completion.Exception);
             }
-            catch (Exception failure) { errors.Add(failure); }
+            catch (Exception failure)
+            {
+                errors.Add(failure);
+                ReportCaptureFailure(capture, engine, index);
+            }
             finally
             {
                 if (capture != null)
@@ -543,7 +573,11 @@ internal sealed class NativeTestEntry
                         await capture.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(20));
                         await capture.Completion;
                     }
-                    catch (Exception cleanup) { errors.Add(cleanup); }
+                    catch (Exception cleanup)
+                    {
+                        errors.Add(cleanup);
+                        ReportAdapter("正常停止失败", index);
+                    }
                 }
             }
         }
@@ -560,7 +594,11 @@ internal sealed class NativeTestEntry
                 if (SystemProxyLease.CaptureTestFingerprint() != before)
                     throw new IOException("停止后系统代理指纹与启动前不一致。");
             }
-            catch (Exception cleanup) { errors.Add(cleanup); }
+            catch (Exception cleanup)
+            {
+                errors.Add(cleanup);
+                ReportAdapter("正常停止回收检查", index);
+            }
         }
         if (errors.Count != 0)
             throw new AggregateException("真实 Capture 验证或回收失败。", errors);
@@ -706,9 +744,18 @@ internal sealed class NativeTestEntry
 
     private static void AssertRuleRecord(ProxyEngine engine, IPEndPoint target, string network, string rule, string outlet)
     {
+        var records = new List<ConnectionRecord>();
         while (engine.TryReadConnection(out ConnectionRecord entry))
+        {
             if (entry.Target == target.ToString() && entry.Network == network && entry.MatchedRule == rule &&
                 entry.Outlet == outlet && entry.Problem == null) return;
+            records.Add(entry);
+        }
+        Diagnose("规则记录不匹配", () =>
+        {
+            Console.Error.WriteLine($"[DIAG route] expected network={network} target={target} rule={rule} outlet={outlet}");
+            foreach (var record in records.TakeLast(20)) ReportConnection(record);
+        });
         throw new IOException("产品连接记录未证实预期的规则和出口。");
     }
 
@@ -756,40 +803,99 @@ internal sealed class NativeTestEntry
         scenario.CancelAfter(TimeSpan.FromSeconds(12));
         CancellationToken token = scenario.Token;
         byte[] payload = Payload(length);
-        await Task.WhenAll(DriveClient(), ServeEcho());
+        string clientStage = "bind", echoStage = "accept";
+        string clientLocal = null, echoRemote = null;
+        bool? connectMatched = null;
+        int clientSent = 0, clientRead = 0, echoSent = 0, echoRead = 0;
+        long started = Stopwatch.GetTimestamp();
+        Task clientTask = DriveClient(), echoTask = ServeEcho();
+        try { await Task.WhenAll(clientTask, echoTask); }
+        catch
+        {
+            Diagnose("TCP 阶段", () =>
+            {
+                Console.Error.WriteLine($"[DIAG TCP] elapsedMs={Stopwatch.GetElapsedTime(started).TotalMilliseconds:F0} " +
+                    $"source={clientLocal ?? source.ToString()} target={new IPEndPoint(target, TcpPort)} expectedBytes={length}");
+                Console.Error.WriteLine($"[DIAG TCP client] stage={clientStage} written={clientSent} read={clientRead} {TaskOutcome(clientTask)}");
+                Console.Error.WriteLine($"[DIAG TCP echo] stage={echoStage} peer={echoRemote ?? "-"} " +
+                    $"connectMatched={connectMatched?.ToString() ?? "not-read"} written={echoSent} read={echoRead} {TaskOutcome(echoTask)}");
+            });
+            throw;
+        }
 
         async Task DriveClient()
         {
             using var client = new TcpClient(target.AddressFamily);
             client.Client.Bind(new IPEndPoint(source, 0));
+            clientLocal = client.Client.LocalEndPoint.ToString();
+            clientStage = "connect";
             await client.ConnectAsync(target, TcpPort, token);
             var stream = client.GetStream();
+            clientStage = "write-request";
             await stream.WriteAsync(payload, token);
+            clientSent = length;
+            clientStage = "send-FIN";
             client.Client.Shutdown(SocketShutdown.Send);
             var reply = new byte[length];
-            await stream.ReadExactlyAsync(reply, token);
-            if (!reply.AsSpan().SequenceEqual(payload) || await stream.ReadAsync(new byte[1], token) != 0)
+            clientStage = "read-reply";
+            await ReadCountedAsync(stream, reply, count => clientRead = count, token);
+            clientStage = "compare-reply";
+            if (!reply.AsSpan().SequenceEqual(payload))
                 throw new IOException("TCP 大流回显或反向 FIN 检查失败。");
+            clientStage = "wait-reply-FIN";
+            if (await stream.ReadAsync(new byte[1], token) != 0)
+                throw new IOException("TCP 大流回显或反向 FIN 检查失败。");
+            clientStage = "complete";
         }
 
         async Task ServeEcho()
         {
             using var peer = await tcpEcho.AcceptTcpClientAsync(token);
             var stream = peer.GetStream();
-            await ConfirmConnectAsync(stream, target, token);
+            echoRemote = peer.Client.RemoteEndPoint.ToString();
+            echoStage = "read-CONNECT";
+            await ConfirmConnectAsync(stream, target, token, matched =>
+            {
+                connectMatched = matched;
+                if (matched) echoStage = "write-CONNECT-200";
+            });
             var request = new byte[length];
-            await stream.ReadExactlyAsync(request, token);
-            if (!request.AsSpan().SequenceEqual(payload) || await stream.ReadAsync(new byte[1], token) != 0)
+            echoStage = "read-request";
+            await ReadCountedAsync(stream, request, count => echoRead = count, token);
+            echoStage = "compare-request";
+            if (!request.AsSpan().SequenceEqual(payload))
                 throw new IOException("回显端未收到完整 TCP 数据或应用的发送半关闭。");
+            echoStage = "wait-request-FIN";
+            if (await stream.ReadAsync(new byte[1], token) != 0)
+                throw new IOException("回显端未收到完整 TCP 数据或应用的发送半关闭。");
+            echoStage = "write-reply";
             await stream.WriteAsync(request, token);
+            echoSent = length;
+            echoStage = "send-FIN";
             peer.Client.Shutdown(SocketShutdown.Send);
+            echoStage = "complete";
         }
     }
 
-    private static async Task ConfirmConnectAsync(Stream stream, IPAddress target, CancellationToken token)
+    private static async Task ReadCountedAsync(Stream stream, byte[] data, Action<int> onRead, CancellationToken token)
+    {
+        int total = 0;
+        while (total < data.Length)
+        {
+            int count = await stream.ReadAsync(data.AsMemory(total), token);
+            if (count == 0) throw new EndOfStreamException();
+            total += count;
+            onRead(total);
+        }
+    }
+
+    private static async Task ConfirmConnectAsync(Stream stream, IPAddress target, CancellationToken token,
+        Action<bool> onCheck = null)
     {
         string header = await ReadHttpHeaderAsync(stream, token);
-        if (!header.StartsWith($"CONNECT {new IPEndPoint(target, TcpPort)} HTTP/1.1\r\n", StringComparison.Ordinal))
+        bool matched = header.StartsWith($"CONNECT {new IPEndPoint(target, TcpPort)} HTTP/1.1\r\n", StringComparison.Ordinal);
+        onCheck?.Invoke(matched);
+        if (!matched)
             throw new IOException("透明 TCP 出口未携带原始目标。");
         await stream.WriteAsync("HTTP/1.1 200 Connection Established\r\n\r\n"u8.ToArray(), token);
     }
@@ -840,6 +946,97 @@ internal sealed class NativeTestEntry
 
     private static NetworkInterface CaptureAdapter() => NetworkInterface.GetAllNetworkInterfaces()
         .SingleOrDefault(nic => nic.Name.Equals("RoutingStudio", StringComparison.OrdinalIgnoreCase));
+
+    private static void Diagnose(string stage, Action write)
+    {
+        try { write(); }
+        catch (Exception error)
+        {
+            // 诊断失败也不能替换正在传播的测试异常。
+            try { Console.Error.WriteLine($"[DIAG unavailable] {stage}: {error.GetType().Name} 0x{error.HResult:X8}"); }
+            catch (Exception) { }
+        }
+    }
+
+    private static string TaskOutcome(Task task)
+    {
+        Exception failure = task.Exception?.GetBaseException();
+        string error = failure is SocketException socket ? $" socket={socket.SocketErrorCode}/{socket.NativeErrorCode}" :
+            failure != null ? $" error={failure.GetType().Name}/0x{failure.HResult:X8}" : "";
+        return $"status={task.Status}{error}";
+    }
+
+    private static void ReportAdapter(string stage, int index, Guid identity = default) =>
+        Diagnose("读取本次 TUN 网卡", () => Console.Error.WriteLine($"[DIAG adapter {stage}] {DescribeAdapter(index, identity)}"));
+
+    private static string DescribeAdapter(int index, Guid identity)
+    {
+        var adapter = CaptureAdapter();
+        string presence = $"expectedGuid={identity:D} expectedIndex={index} " +
+            $"aliasOrGuidPresent={NativeEgress.TestCaptureAdapterPresent(identity)} routesPresent={NativeEgress.TestHasRoutes(index)}";
+        if (adapter == null) return presence + " adapter=absent";
+        var properties = adapter.GetIPProperties();
+        var v4 = properties.GetIPv4Properties();
+        var v6 = properties.GetIPv6Properties();
+        return presence + $" actualGuid={adapter.Id} status={adapter.OperationalStatus} " +
+            $"v4Index={v4?.Index} v4Mtu={v4?.Mtu} v6Index={v6?.Index} v6Mtu={v6?.Mtu} " +
+            $"addresses=[{string.Join(",", properties.UnicastAddresses.Select(address => $"{address.Address}/{address.PrefixLength}"))}]";
+    }
+
+    private static void ReportRegisteredFirewall(int slot, SystemProxyLease.FirewallRuleFingerprint expected,
+        Dictionary<string, FirewallObservation> beforeKill) => Diagnose($"读取已登记规则 #{slot}", () =>
+    {
+        string before = beforeKill.TryGetValue(expected.Name, out var observed)
+            ? FirewallFields(expected, observed) : "not-observed";
+        string after = FirewallFields(expected, ObserveFirewall(expected.Name));
+        Console.Error.WriteLine($"[DIAG firewall registered #{slot}] beforeKillFields={before} afterWatchdogFields={after}");
+    });
+
+    private static void ReportProtectedFirewall(string role, FirewallObservation expected) => Diagnose($"读取保护样本 {role}", () =>
+    {
+        var after = expected == null ? null : ObserveFirewall(expected.Fingerprint.Name);
+        string result = expected == null ? "not-prepared" : after == null ? "missing" :
+            after == expected ? "unchanged" : "changed";
+        string fields = expected == null ? "not-observed" : FirewallFields(expected.Fingerprint, after);
+        Console.Error.WriteLine($"[DIAG firewall protected] sample={role} result={result} fields={fields}");
+    });
+
+    private static string FirewallFields(SystemProxyLease.FirewallRuleFingerprint expected, FirewallObservation actual) =>
+        actual == null ? "absent" : SystemProxyLease.GetFirewallRuleDifferences(
+            expected, actual.Fingerprint, actual.RemotePorts, actual.EdgeTraversal).ToString();
+
+    private static void ReportCaptureFailure(NativeTunCapture capture, ProxyEngine engine, int index)
+    {
+        ReportAdapter("Capture 失败", index);
+        if (capture != null)
+        {
+            Diagnose("读取 Capture 计数", () =>
+                Console.Error.WriteLine($"[DIAG capture] completion={TaskOutcome(capture.Completion)} stats={JsonSerializer.Serialize(capture.GetStats())}"));
+            ReportLogs("capture", capture.TryReadLog);
+        }
+        ReportLogs("engine", engine.TryReadLog);
+        Diagnose("读取真实路由记录", () =>
+        {
+            var records = new List<ConnectionRecord>();
+            while (records.Count < 256 && engine.TryReadConnection(out ConnectionRecord entry)) records.Add(entry);
+            Console.Error.WriteLine($"[DIAG route] records={records.Count}");
+            foreach (var entry in records.TakeLast(20)) ReportConnection(entry);
+        });
+    }
+
+    private delegate bool ReadLog(out RuntimeLog entry);
+
+    private static void ReportLogs(string source, ReadLog read) => Diagnose($"读取 {source} 运行日志", () =>
+    {
+        var logs = new List<RuntimeLog>();
+        while (logs.Count < 200 && read(out RuntimeLog entry)) logs.Add(entry);
+        foreach (var entry in logs.TakeLast(25))
+            Console.Error.WriteLine($"[DIAG {source}] {entry.time} {entry.level}: {entry.message}");
+    });
+
+    private static void ReportConnection(ConnectionRecord entry) =>
+        Console.Error.WriteLine($"[DIAG route] network={entry.Network} target={entry.Target} rule={entry.MatchedRule} " +
+            $"outlet={entry.Outlet} problem={entry.Problem ?? "-"}");
 
     private sealed record FirewallObservation(SystemProxyLease.FirewallRuleFingerprint Fingerprint,
         string RemotePorts, bool EdgeTraversal);

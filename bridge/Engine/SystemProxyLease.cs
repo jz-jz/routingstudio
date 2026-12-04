@@ -49,6 +49,14 @@ internal sealed partial class SystemProxyLease : IDisposable
         public override string ToString() => nameof(FirewallRuleFingerprint);
     }
 
+    [Flags]
+    internal enum FirewallRuleField
+    {
+        None = 0, Name = 1, ApplicationName = 2, LocalAddresses = 4, RemoteAddresses = 8,
+        LocalPorts = 16, Protocol = 32, Direction = 64, Action = 128, Profiles = 256,
+        Enabled = 512, RemotePorts = 1024, EdgeTraversal = 2048
+    }
+
     sealed record Settings(uint Flags, string Server, string Bypass, string Pac)
     {
         public override string ToString() => nameof(Settings);
@@ -544,26 +552,48 @@ internal sealed partial class SystemProxyLease : IDisposable
 
     static bool SameFirewallName(string left, string right) => string.Equals(left, right, StringComparison.OrdinalIgnoreCase);
 
-    static bool MatchesFirewallRule(FirewallRuleFingerprint expected, FirewallRuleFingerprint actual) =>
-        SameFirewallName(expected.Name, actual.Name) &&
-        string.Equals(expected.ApplicationName, actual.ApplicationName, StringComparison.OrdinalIgnoreCase) &&
-        SameFirewallAddress(expected.LocalAddresses, actual.LocalAddresses) &&
-        SameFirewallAddress(expected.RemoteAddresses, actual.RemoteAddresses) &&
-        string.Equals(expected.LocalPorts, actual.LocalPorts, StringComparison.Ordinal) &&
-        expected.Protocol == actual.Protocol && expected.Direction == actual.Direction &&
-        expected.Action == actual.Action && expected.Enabled == actual.Enabled &&
-        (expected.Profiles == actual.Profiles || (expected.Profiles is 7 or int.MaxValue && actual.Profiles is 7 or int.MaxValue));
+    // 归属判断和测试诊断共用同一比较器；结果只有字段名，不包含规则内容。
+    internal static FirewallRuleField GetFirewallRuleDifferences(FirewallRuleFingerprint expected,
+        FirewallRuleFingerprint actual, string remotePorts, bool edgeTraversal)
+    {
+        var fields = FirewallRuleField.None;
+        if (!SameFirewallName(expected.Name, actual.Name)) fields |= FirewallRuleField.Name;
+        if (!string.Equals(expected.ApplicationName, actual.ApplicationName, StringComparison.OrdinalIgnoreCase))
+            fields |= FirewallRuleField.ApplicationName;
+        if (!SameFirewallAddress(expected.LocalAddresses, actual.LocalAddresses)) fields |= FirewallRuleField.LocalAddresses;
+        if (!SameFirewallAddress(expected.RemoteAddresses, actual.RemoteAddresses)) fields |= FirewallRuleField.RemoteAddresses;
+        if (!string.Equals(expected.LocalPorts, actual.LocalPorts, StringComparison.Ordinal)) fields |= FirewallRuleField.LocalPorts;
+        if (expected.Protocol != actual.Protocol) fields |= FirewallRuleField.Protocol;
+        if (expected.Direction != actual.Direction) fields |= FirewallRuleField.Direction;
+        if (expected.Action != actual.Action) fields |= FirewallRuleField.Action;
+        if (expected.Profiles != actual.Profiles &&
+            !(expected.Profiles is 7 or int.MaxValue && actual.Profiles is 7 or int.MaxValue))
+            fields |= FirewallRuleField.Profiles;
+        if (expected.Enabled != actual.Enabled) fields |= FirewallRuleField.Enabled;
+        if (!string.IsNullOrEmpty(remotePorts) && remotePorts != "*") fields |= FirewallRuleField.RemotePorts;
+        if (edgeTraversal) fields |= FirewallRuleField.EdgeTraversal;
+        return fields;
+    }
+
+    static bool MatchesFirewallRule(FirewallRuleFingerprint expected, FirewallRuleFingerprint actual,
+        string remotePorts, bool edgeTraversal) =>
+        GetFirewallRuleDifferences(expected, actual, remotePorts, edgeTraversal) == FirewallRuleField.None;
 
     static bool SameFirewallAddress(string expected, string actual)
     {
-        if (string.IsNullOrWhiteSpace(actual)) return false;
-        var parts = actual.Trim().Split('/');
-        if (parts.Length > 2 || !IPAddress.TryParse(parts[0], out var observed) ||
-            !IPAddress.TryParse(expected, out var recorded) || !observed.Equals(recorded))
-            return false;
-        // COM 可能把单地址读回为 /32、全一掩码或 /128；不把地址段当作同一规则。
-        return parts.Length == 1 || (observed.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork
-            ? parts[1] is "32" or "255.255.255.255" : parts[1] == "128");
+        var value = actual.AsSpan().Trim();
+        if (value.IsEmpty || value.Contains(',') || !IPAddress.TryParse(expected, out var address)) return false;
+        int suffix = value.IndexOfAny('/', '-');
+        var host = suffix < 0 ? value : value[..suffix].Trim();
+        if (!IPAddress.TryParse(host, out var observed) || !address.Equals(observed)) return false;
+        if (suffix < 0) return true;
+        var end = value[(suffix + 1)..].Trim();
+        // 只接受同一单地址的完整前缀、全一掩码或首尾相同的范围；列表和较宽范围均不归本次所有。
+        if (value[suffix] == '-') return IPAddress.TryParse(end, out var last) && address.Equals(last);
+        bool ipv4 = address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork;
+        if (end.SequenceEqual(ipv4 ? "32" : "128")) return true;
+        return IPAddress.TryParse(end, out var mask) && mask.AddressFamily == address.AddressFamily &&
+            (ipv4 || mask.ScopeId == 0) && mask.GetAddressBytes().All(part => part == byte.MaxValue);
     }
 
     static void RecoverFirewallRule(FirewallRuleFingerprint expected)
@@ -615,12 +645,11 @@ internal sealed partial class SystemProxyLease : IDisposable
                     if (found) return false;
                     found = true;
                     int protocol = rule.Protocol;
-                    if (protocol != expected.Protocol || (bool)rule.EdgeTraversal) continue;
-                    string remotePorts = rule.RemotePorts;
-                    if (!string.IsNullOrEmpty(remotePorts) && remotePorts != "*") continue;
+                    if (protocol != expected.Protocol) continue; // 其他协议的端口属性可能不可读。
                     owned = MatchesFirewallRule(expected, new FirewallRuleFingerprint(name, (string)rule.ApplicationName,
                         (string)rule.LocalAddresses, (string)rule.RemoteAddresses, (string)rule.LocalPorts,
-                        protocol, (int)rule.Direction, (int)rule.Action, (int)rule.Profiles, (bool)rule.Enabled));
+                        protocol, (int)rule.Direction, (int)rule.Action, (int)rule.Profiles, (bool)rule.Enabled),
+                        (string)rule.RemotePorts, (bool)rule.EdgeTraversal);
                 }
                 finally { Marshal.FinalReleaseComObject(item); }
             }
