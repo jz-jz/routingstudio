@@ -470,9 +470,12 @@ internal sealed class DesktopUpdate : IAsyncDisposable
                 if (transaction != 0) { WindowsUpdatePackage.EndTransaction(false); WindowsUpdatePackage.Close(transaction); transaction = 0; }
                 if (renamed && plan != null)
                 {
-                    string failed = Path.Combine(plan.Stage, "failed-payload");
+                    // 暂存目录可能在其他磁盘；目录交换必须留在目标程序的同级目录。
+                    string failed = Path.Combine(Directory.GetParent(plan.Target)!.FullName,
+                        ".routingstudio-update-" + plan.Nonce[..16] + ".new");
                     Directory.Move(plan.Target, failed);
-                    Directory.Move(plan.Backup, plan.Target);
+                    try { Directory.Move(plan.Backup, plan.Target); }
+                    catch { Directory.Move(failed, plan.Target); throw; }
                     plan.Backup = null;
                 }
                 if (plan != null)
@@ -557,7 +560,8 @@ internal sealed class DesktopUpdate : IAsyncDisposable
                     UpdateFiles.WritePlan(plan);
                     return false;
                 }
-                string displaced = Path.Combine(plan.Stage, "interrupted-payload-" + Guid.NewGuid().ToString("N"));
+                string displaced = Path.Combine(Directory.GetParent(plan.Target)!.FullName,
+                    ".routingstudio-update-" + plan.Nonce[..16] + ".new");
                 Directory.Move(plan.Target, displaced);
                 try { Directory.Move(plan.Backup, plan.Target); }
                 catch { Directory.Move(displaced, plan.Target); throw; }
