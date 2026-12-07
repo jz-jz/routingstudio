@@ -23,13 +23,17 @@ internal static class DesktopUpdateLifecycleTest
 
     private static int PrepareHelper(string target, string package, int applicationPid)
     {
+        Console.Error.WriteLine("UPDATE prepare: opening application and protecting stage");
         using var application = Process.GetProcessById(applicationPid);
         string stage = UpdateFiles.NewStage(target);
+        Console.WriteLine(stage);
+        Console.Error.WriteLine("UPDATE prepare: extracting package");
         string payload = Directory.CreateDirectory(Path.Combine(stage, "payload")).FullName;
         Version version = DesktopUpdate.ParseVersion(Path.GetFileName(package).Split('-')[1]);
         var files = WindowsUpdatePackage.Extract(package, payload, version, CancellationToken.None);
         string name = Path.GetFileName(package);
         File.Copy(package, Path.Combine(stage, name));
+        Console.Error.WriteLine("UPDATE prepare: verifying version and installation state");
         var plan = new DesktopUpdatePlan
         {
             Target = target, Stage = stage, Files = files, Version = version.ToString(3),
@@ -41,6 +45,7 @@ internal static class DesktopUpdateLifecycleTest
             Installed = WindowsUpdatePackage.IsInstalled(target)
         };
         UpdateFiles.WritePlan(plan);
+        Console.Error.WriteLine("UPDATE prepare: starting helper");
         using var helper = Start(Path.Combine(payload, "bridge", "RoutingBridge.exe"), "--apply-update", Path.Combine(stage, "plan.json"));
         var clock = Stopwatch.StartNew();
         while (clock.Elapsed < TimeSpan.FromSeconds(8))
@@ -49,7 +54,7 @@ internal static class DesktopUpdateLifecycleTest
             if (DesktopUpdate.HelperAcknowledged(UpdateFiles.ReadPlan(stage), stage, plan.Nonce,
                 helper.Id, helper.StartTime.ToUniversalTime().Ticks))
             {
-                Console.WriteLine(stage);
+                Console.Error.WriteLine("UPDATE prepare: helper acknowledged");
                 return 0;
             }
             Thread.Sleep(50);
@@ -66,6 +71,7 @@ internal static class DesktopUpdateLifecycleTest
         string target = Directory.CreateDirectory(Path.Combine(scenario, "app")).FullName;
         string updateStage = null;
         Process old = null;
+        Process worker = null;
         try
         {
             if (installed) WindowsUpdatePackage.Install(baseline, target);
@@ -88,11 +94,10 @@ internal static class DesktopUpdateLifecycleTest
             File.WriteAllText(Path.Combine(target, "user-preserve.txt"), "保留用户内容", new UTF8Encoding(false));
             old = Start(Path.Combine(target, "RoutingStudio.exe"));
             await WaitWindow(old);
-            using var worker = StartWorker(target, package, old.Id);
-            string line = await worker.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(30));
-            await worker.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10));
-            if (worker.ExitCode != 0 || string.IsNullOrEmpty(line)) throw new IOException("更新准备工作进程失败。");
-            updateStage = line;
+            worker = StartWorker(target, package, old.Id);
+            updateStage = await worker.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(10));
+            await worker.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(30));
+            if (worker.ExitCode != 0 || string.IsNullOrEmpty(updateStage)) throw new IOException("更新准备工作进程失败。");
             var armed = UpdateFiles.ReadPlan(updateStage);
             using var helper = Process.GetProcessById(armed.HelperPid);
             // 助手由工作进程启动，须在其退出前持有句柄，才能可靠读取退出码。
@@ -132,6 +137,25 @@ internal static class DesktopUpdateLifecycleTest
         }
         finally
         {
+            if (worker != null)
+            {
+                if (!worker.HasExited) { worker.Kill(true); worker.WaitForExit(10000); }
+                worker.Dispose();
+            }
+            if (updateStage != null && File.Exists(Path.Combine(updateStage, "plan.json")))
+            {
+                var pending = UpdateFiles.ReadPlan(updateStage);
+                if (old is { HasExited: false } && pending.Phase == "armed")
+                {
+                    // 旧窗口尚在时助手不具备替换条件；先终止本轮助手，再关闭旧窗口，避免清理竞态。
+                    foreach (var helper in TargetProcesses(Path.Combine(updateStage, "payload", "bridge"), "RoutingBridge"))
+                        using (helper)
+                        {
+                            if (!helper.HasExited) helper.Kill(true);
+                            if (!helper.WaitForExit(10000)) throw new IOException("本轮准备助手未退出，保留验收目录。");
+                        }
+                }
+            }
             foreach (var process in TargetProcesses(target, "RoutingStudio"))
                 using (process)
                 {
@@ -142,10 +166,13 @@ internal static class DesktopUpdateLifecycleTest
             old?.Dispose();
             if (updateStage != null && Directory.Exists(updateStage))
             {
-                var plan = UpdateFiles.ReadPlan(updateStage);
-                if (UpdateFiles.ProcessAlive(plan.HelperPid, plan.HelperStarted))
-                    throw new IOException("更新助手仍活跃，保留事务供恢复。");
-                if (plan.Backup != null && Directory.Exists(plan.Backup)) UpdateFiles.Recycle(plan.Backup);
+                if (File.Exists(Path.Combine(updateStage, "plan.json")))
+                {
+                    var plan = UpdateFiles.ReadPlan(updateStage);
+                    if (UpdateFiles.ProcessAlive(plan.HelperPid, plan.HelperStarted))
+                        throw new IOException("更新助手仍活跃，保留事务供恢复。");
+                    if (plan.Backup != null && Directory.Exists(plan.Backup)) UpdateFiles.Recycle(plan.Backup);
+                }
                 UpdateFiles.Recycle(updateStage);
             }
             if (installed)
@@ -171,7 +198,7 @@ internal static class DesktopUpdateLifecycleTest
         foreach (string argument in new[] { "worker", target, package, pid.ToString() })
             start.ArgumentList.Add(argument);
         var process = Process.Start(start) ?? throw new IOException("无法启动更新准备验收。");
-        _ = process.StandardError.BaseStream.CopyToAsync(Stream.Null);
+        _ = process.StandardError.BaseStream.CopyToAsync(Console.OpenStandardError());
         return process;
     }
 
