@@ -15,6 +15,7 @@ internal sealed record ProxyRequest(string Host, int Port, string Process, int E
 {
     internal string DialHost => OriginalAddress?.ToString() ?? Host;
     internal string[] ProcessAncestors { get; init; } = [];
+    internal bool AllowProxyDomainResolution { get; init; }
 }
 internal sealed record ProxyStreamEvent(Guid Id, ProxyRequest Request, long Uploaded, long Downloaded,
     bool Closed, string Problem);
@@ -566,18 +567,9 @@ internal sealed class NativeProxyListener : IAsyncDisposable
     }
 
 
-    internal static bool IsHttpProxyPrefix(ReadOnlySpan<byte> prefix)
-    {
-        int end = prefix.IndexOf("\r\n"u8);
-        var line = end < 0 ? prefix : prefix[..end];
-        if (line.StartsWith("CONNECT "u8)) return true;
-        int space = line.IndexOf((byte)' ');
-        return space > 0 && line.Length >= space + 8 &&
-            Encoding.ASCII.GetString(line.Slice(space + 1, 7)).Equals("http://", StringComparison.OrdinalIgnoreCase);
-    }
-
-    internal static bool IsExplicitProxyPrefix(ReadOnlySpan<byte> prefix, bool knownProxyEndpoint = false) =>
-        prefix.StartsWith("CONNECT "u8) || knownProxyEndpoint && IsHttpProxyPrefix(prefix) ||
+    // 绝对地址 HTTP 也可发给普通源站；不能仅凭请求格式改变其原始目标。
+    internal static bool IsExplicitProxyPrefix(ReadOnlySpan<byte> prefix) =>
+        prefix.StartsWith("CONNECT "u8) ||
         prefix.Length >= 2 && prefix[0] == 5 && prefix[1] != 0 &&
             prefix.Length >= 2 + prefix[1];
 

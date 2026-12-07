@@ -104,18 +104,6 @@ internal sealed partial class SystemProxyLease : IDisposable
         }
     }
 
-    // 在本应用接管系统代理前只读记录旧入口，不读取 PAC 脚本，不保留认证字段。
-    internal static IEnumerable<string> ConfiguredProxyServers()
-    {
-        var current = ReadSettings();
-        if ((current.Flags & Manual) != 0 && !string.IsNullOrWhiteSpace(current.Server)) yield return current.Server;
-        foreach (string name in new[] { "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY" })
-        {
-            if (Environment.GetEnvironmentVariable(name) is { Length: > 0 } process) yield return process;
-            if (Environment.GetEnvironmentVariable(name, EnvironmentVariableTarget.User) is { Length: > 0 } user) yield return user;
-        }
-    }
-
     // 只发布加密的待登记记录，等同用户的独立监护进程就绪；不读写 WinINet。
     internal static SystemProxyLease Prepare(string recoveryDirectory, Func<Guid, Process> startWatchdog,
         CancellationToken cancellation = default)

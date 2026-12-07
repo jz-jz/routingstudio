@@ -385,18 +385,17 @@ internal static class NativeRoutingPlanTest
 
     static async Task ApplicationProxyAsync(CancellationToken token)
     {
-        Check(NativeProxyListener.IsHttpProxyPrefix("CONNECT application.invalid:443 HTTP/1.1\r\n"u8) &&
-            NativeProxyListener.IsHttpProxyPrefix("GET HTTP://application.invalid/"u8) &&
-            !NativeProxyListener.IsHttpProxyPrefix("GET /path HTTP/1.1\r\nHost: application.invalid\r\n"u8),
-            "proxy classification distinguishes CONNECT and absolute URLs from an ordinary website request");
+        Check(NativeProxyListener.IsExplicitProxyPrefix("CONNECT application.invalid:443 HTTP/1.1\r\n"u8) &&
+            !NativeProxyListener.IsExplicitProxyPrefix("GET HTTP://application.invalid/"u8) &&
+            !NativeProxyListener.IsExplicitProxyPrefix("GET /path HTTP/1.1\r\nHost: application.invalid\r\n"u8),
+            "TUN proxy classification distinguishes a tunnel request from an ordinary website request");
         Check(NativeProxyListener.IsExplicitProxyPrefix(new byte[] { 5, 1, 0 }) &&
             !NativeProxyListener.IsExplicitProxyPrefix(new byte[] { 5 }) &&
             !NativeProxyListener.IsExplicitProxyPrefix(new byte[] { 5, 0 }) &&
             !NativeProxyListener.IsExplicitProxyPrefix(new byte[] { 5, 10, 1 }),
             "SOCKS classification requires a complete nonempty method table");
-        Check(!NativeProxyListener.IsExplicitProxyPrefix("GET http://application.invalid/ HTTP/1.1\r\n"u8) &&
-            NativeProxyListener.IsExplicitProxyPrefix("GET http://application.invalid/ HTTP/1.1\r\n"u8, knownProxyEndpoint: true),
-            "absolute HTTP requires a configured proxy endpoint before changing the original target");
+        Check(!NativeProxyListener.IsExplicitProxyPrefix("GET http://application.invalid/ HTTP/1.1\r\n"u8),
+            "absolute HTTP never changes a TUN connection's original destination");
         using var upstream = Server();
         using var downstream = Server();
         int port = ProxyEngine.AvailablePorts(1, new HashSet<int>())[0];
@@ -473,7 +472,8 @@ internal static class NativeRoutingPlanTest
             await relay.WaitAsync(token);
         }
         var plan = NativeRoutingPlan.Parse(config);
-        var ipv6 = source with { Host = "application.invalid", Port = 443, OriginalAddress = IPAddress.IPv6Loopback };
+        var ipv6 = source with { Host = "application.invalid", Port = 443, OriginalAddress = IPAddress.IPv6Loopback,
+            AllowProxyDomainResolution = true };
         var decision = await plan.SelectAsync(ipv6, token);
         Check(decision.Outlet == "A", "IPv6 socket with known website domain still matches the application proxy");
         var connecting = plan.ConnectAsync(decision, ipv6, token);
@@ -487,6 +487,8 @@ internal static class NativeRoutingPlanTest
         }
         Check((await plan.SelectAsync(ipv6 with { Host = "::1" }, token)).Outlet == "REJECT",
             "literal IPv6 target remains blocked");
+        Check((await plan.SelectAsync(ipv6 with { AllowProxyDomainResolution = false }, token)).Outlet == "REJECT",
+            "plain HTTP host cannot replace an IPv6 original destination");
         Check((await plan.SelectAsync(ipv6 with { ProcessAncestors = [] }, token)).Outlet == "REJECT",
             "unrelated worker does not inherit another application's rule");
         var blocked = JsonNode.Parse(config).AsObject();

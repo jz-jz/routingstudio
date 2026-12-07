@@ -288,7 +288,7 @@ internal sealed class NativeRoutingPlan
                     EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13
                 }, cancellation).ConfigureAwait(false);
             }
-            // IPv6 已禁用时，已识别的域名可经 IPv4 代理交由上游解析；本地不拨 IPv6。
+            // IPv6 已禁用时，仅 TLS SNI 的域名可经 IPv4 代理解析；普通 HTTP 保留原始目标。
             var peer = target.OriginalAddress == null || BlocksIpv6(target.DialHost) && CanProxyDomain(target, node.Type)
                 ? target : target with { Host = target.DialHost };
             if (node.Type == "http") await ConnectHttp(stream, node, peer, cancellation).ConfigureAwait(false);
@@ -304,7 +304,7 @@ internal sealed class NativeRoutingPlan
     }
 
     private static bool CanProxyDomain(ProxyRequest target, string type) =>
-        type is "http" or "socks5" && !IPAddress.TryParse(target.Host, out _);
+        target.AllowProxyDomainResolution && (type is "http" or "socks5") && !IPAddress.TryParse(target.Host, out _);
 
     private static async Task ConnectHttp(Stream stream, Node node, ProxyRequest target, CancellationToken cancellation)
     {
