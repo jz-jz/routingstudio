@@ -58,8 +58,9 @@ class _RoutingStudioState extends State<RoutingStudio> {
           final activeAccount = ((accounts?['gateways'] as List?) ?? const [])
               .cast<Json>()
               .any(
-                (gateway) =>
+                (gateway) => gateway['checkingServer'] == true ||
                     switch ((gateway['connection'] as Json?)?['status']) {
+                      'armed' ||
                       'connecting' ||
                       'waitingOtp' ||
                       'authenticated' ||

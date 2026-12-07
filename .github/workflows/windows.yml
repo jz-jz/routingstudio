@@ -11,6 +11,10 @@ on:
         description: Version tag selected for manual publishing from main
         type: string
         default: ''
+      draft_only:
+        description: Keep the release private until locally signed Android APKs are verified
+        type: boolean
+        default: false
 
 jobs:
   check:
@@ -255,4 +259,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.release_tag }}
-        run: .\.github\workflows\scripts\Publish-WindowsRelease.ps1 -Tag $env:RELEASE_TAG
+          DRAFT_ONLY: ${{ inputs.draft_only }}
+        run: .\.github\workflows\scripts\Publish-WindowsRelease.ps1 -Tag $env:RELEASE_TAG -DraftOnly:($env:DRAFT_ONLY -eq 'true')
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: Windows-MSI
+          path: |
+            build/release/windows/*.msi
+            build/release/windows/*.sha256
+          if-no-files-found: error

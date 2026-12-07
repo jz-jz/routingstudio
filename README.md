@@ -1,8 +1,8 @@
 # RoutingStudio
 
-**Windows 图形化分流工作台。** 当前开发分支默认使用「系统分流 · TUN」接入流量，也保留手工配置本地代理的高级模式。
+**Windows 与 Android 图形化分流工作台。** 当前开发分支默认使用「系统分流 · TUN」接入流量，也保留手工配置本地代理的高级模式。
 
-[下载 Windows 版](https://github.com/jz-jz/routingstudio/releases/latest) · [快速开始](#快速开始) · [参与开发](CONTRIBUTING.md) · [MIT 许可](LICENSE)
+[下载安装包](https://github.com/jz-jz/routingstudio/releases/latest) · [快速开始](#快速开始) · [参与开发](CONTRIBUTING.md) · [MIT 许可](LICENSE)
 
 ![RoutingStudio 分流规则工作台：规则列表旁显示所选规则的匹配条件和出口](docs/images/windows-rules.png)
 
@@ -20,7 +20,7 @@
 - **IPv4 出口与 IPv6 请求**：导入配置关闭 IPv6 时，内置 DNS 对 AAAA 返回空回答；已有 IPv6 连接中从 TLS SNI 识别出的域名可通过 IPv4 HTTP/SOCKS5 代理交由上游解析，仍执行原始地址的拒绝规则。普通 HTTP、无域名的 IPv6 目标和本地 IPv6 拨号仍受限制，不自动开启系统 IPv6 或改走其他出口。
 - **出口 IP 对照**：在「代理地址」检测所选入口与本机当前网络的出口。检测会访问 `https://api.ipify.org/`，该网站会看到请求的公网 IP。命中 `DIRECT` 时 IP 可能相同，检测入口不能证明浏览器已接入。
 
-Windows 发布目标为 **x64**，安装包不包含订阅或用户配置。系统分流使用自研核心，协议范围和 UniVPN 兼容边界见下文；系统接入须通过启动时的真实双向自检。已发布版本的验证结果以对应发行说明和提交的 CI 为准。Android 界面已有中文排版修复，VPN 核心仍为历史实现，本轮不发布 APK，开发说明见下文。
+Windows 发布目标为 **x64**，安装包不包含订阅或用户配置。系统分流使用自研核心，协议范围和 UniVPN 兼容边界见下文；系统接入须通过启动时的真实双向自检。已发布版本的验证结果以对应发行说明和提交的 CI 为准。Android 使用自研 Kotlin 转发实现，面向 ARM64 与 x86_64 分别构建 APK；具体能力与验收边界见下文。
 
 ## 快速开始
 
@@ -53,7 +53,7 @@ Windows 发布目标为 **x64**，安装包不包含订阅或用户配置。系�
 
 ### 导入 UniVPN 网关
 
-进入「配置 → UniVPN 站点与账号」，点击「导入站点账号」后自动打开已保存站点，也可随时点击「查看已保存站点」。列表显示网关、端口和用户名，可复制或补填用户名。用户名优先取 `[GLOBAL]` 下的非空 `UserName`，否则取 `ProfileUser`；两者都没有时明确显示未填写。手动补填保存在本工作区，后续检测未提供用户名时继续保留。补填后可选择「连接网关」，密码和验证码仅用于本次认证，不修改原 UniVPN 文件。认证成功表示网关隧道已建立，系统流量是否接入以独立状态为准。
+进入「配置 → UniVPN 站点与账号」，点击「导入站点账号」后自动打开已保存站点，也可随时点击「查看已保存站点」。列表显示网关、端口和用户名，可复制或补填用户名。用户名优先取 `[GLOBAL]` 下的非空 `UserName`，否则取 `ProfileUser`；两者都没有时明确显示未填写。手动补填保存在本工作区，后续检测未提供用户名时继续保留。补填后可选择「手动连接」或「按需连接」。手动连接保持到主动断开；按需模式先待命，命中该出口的应用流量才触发认证，五分钟无实际流量后断开并继续待命。认证失败暂停，不自动反复尝试。密码和验证码仅用于当前运行会话；关闭按需、停止代理或退出时清除，不写入配置。支持 Legacy HTTPS 登录与 v1 双 TLS 通道的 IPv4 路径。私有 CA 网关可先检查证书，核对完整 SHA-256 指纹后仅固定该站点证书；默认仍使用系统 TLS 校验。证书过期、指纹变化或两条通道身份不同都会拒绝，不能用关闭全局证书验证处理。认证成功表示网关隧道已建立，系统流量是否接入以独立状态为准。
 
 「连接」提供实时连接、连接记录和运行日志三个视图。连接结束后从实时视图移除；短连接和拒绝结果仍保留在记录中。运行日志保留诊断摘要，不写入原始订阅 URL、认证内容或本机文件路径，也不自动落盘。没有本工作台流量时，不能将外部 UniVPN 或 Clash 的连接显示成这里的连接。
 
@@ -89,94 +89,20 @@ CI 用 `.\tool\Build-WindowsBundle.ps1 -BuildNativeTests` 构建托盘、窗口�
 
 发布构建临时用 `package:` URI 标记 Flutter 生成的注册文件，避免把构建机用户名写进 AOT；构建退出后恢复原配置。若 MSBuild 报路径过长，对唯一源码目录使用临时盘符映射。测试快照来自隔离回环联调；运行中的工作区、测试日志和本地订阅不得进入版本库。
 
-### Android 开发检查
+### Android 构建与验收
 
-Android 界面使用 Flutter 官方中文本地化与系统无衬线字体，中文正文取消拉丁字距，统一字号、字重与行高；长网关和端口分别显示。界面不会额外打包整套中文字体。排版回归覆盖 320–480dp、最高两倍系统字号及键盘展开后的表单滚动。以下为当前 Flutter 组件按 Roboto／Noto 中文字体离屏渲染的演示工作区，不代表真机或 VPN 流量验收；旧版 APK 不包含本轮界面修改。
+Android 界面使用 Flutter 官方中文本地化与系统无衬线字体，统一中文字号、字重和行高，不额外打包整套字体。排版回归覆盖 320–480dp、最高两倍系统字号及键盘展开后的表单滚动。以下为 Flutter 组件离屏渲染的演示工作区，不能代替真机或 VPN 流量验收。
 
 <p>
   <img src="docs/images/android-home.png" alt="安卓首页：中文字体、连接状态与配置入口" width="270" />
   <img src="docs/images/android-account.png" alt="安卓账号页：网关、端口和用户名分行显示" width="270" />
 </p>
 
-本轮不发布 Android APK。历史 APK、对应源码锁定资料和私有许可审查稿仅作维护输入，不随本轮发布，也不能用作当前版本验收证据。开发版已连接 Flutter 文件选择、按应用授权范围及原生 VPN 前台服务。选择 Clash YAML 后离线检查语法、支持的设置、分流规则是否存在及 DNS 是否开启，并预览可选代理出口数量；取消或检查失败不覆盖原配置，只有确认才保存。不显示节点认证信息，也不启动 VPN 或下载远程资源。规则和节点的完整检查仍在启动时进行。Android 同一用户下只能有一个活动的系统 VPN；不要在使用 UniVPN 或其他 VPN 的设备上启动此原型。手机端不会读取 UniVPN 凭据，也未接入 UniVPN 协议。用本地 Kotlin 编译器、JDK 17 或以上版本，以及 Android SDK 的 `android.jar` 运行会话检查：
+Android 新构建使用 Kotlin 与 Android 原生 API，通过 `VpnService` 和系统 TCP 栈转发，不链接旧 Go、Mihomo 或 EasyTier 核心。支持 `DIRECT`、`REJECT`、HTTP/HTTPS CONNECT、SOCKS5，以及应用包名、域名、网段和端口规则；未命中规则默认拒绝。仅支持 TCP 和内建 DNS；普通 UDP、QUIC、ICMP、IP 分片及配置中未实现的功能会明确拒绝，不静默改成直连。不能把它理解为完整 Clash 协议兼容。
 
-```powershell
-.\tool\Test-AndroidTunnel.ps1 -KotlinHome $kotlinHome -JavaHome $jdkHome -AndroidJar $androidJar
-```
+「应用范围」决定哪些应用进入 VPN，规则决定进入后使用哪个出口。选择应用、导入配置、确认预览后再连接；应用外流量保持 Android 原有路径。RoutingStudio 自身 UID 仅用于受控的 TUN 回程；公网出口套接字必须经过 `protect()`。启动必须完成 TUN 双向随机挑战，才能显示已连接；监听成功不能代替该检查。Android 同一用户只允许一个活动系统 VPN，启动时遵循系统授权流程。
 
-会话只接收用户选中的应用，不允许选中 RoutingStudio 自身或共享 UID 应用。核心借用系统分配的 TUN 文件描述符；若核心需要拥有描述符，必须先复制。出站套接字必须先通过 VPN 排除回调；失败后不得继续拨号。核心停止时须停止使用 TUN 和会话回调，随后会话关闭原始描述符。授权撤销、启动失败和断开重连均需在隔离设备上验证，不能由编译通过代替。
-
-候选核心兼容一部分 Clash 配置：节点、策略组、规则、子规则、Hosts 和 DNS。它拒绝其他顶层字段，禁止配置打开监听端口；没有匹配规则的流量默认拒绝，无法归属到所选应用的连接不进入规则引擎。Android 需配置一个位于 TUN 网段内的虚拟 DNS 地址。核心使用进程级状态，前台服务运行在专用 `:vpn` 进程；停止后退出该进程，下次连接不会复用旧核心。没有充分设备验证前，不开启 Always-on VPN、开机自启动或后台自动重连。服务仅接收显式选择的应用范围，导入配置保存在应用私有且不参与备份的目录。
-
-Android 上的 EasyTier 节点仅用于出站；带监听、映射监听、共享本地网段或启用本机作为出口的配置会被拒绝。
-
-在 `android/engines/mihomo` 使用 Go 1.27.4 验证候选核心。生成本地开发 AAR 时需 Android SDK、NDK 28 与 JDK，并提前安装固定版本的 `gomobile` 和 `gobind`。产物存入仓库忽略的 `build`，不提交、不上传：
-
-```powershell
-go mod verify
-go test -tags 'cmfa,with_gvisor' -mod=readonly ./...
-go install golang.org/x/mobile/cmd/gomobile@v0.0.0-20261117202452-47699113848a golang.org/x/mobile/cmd/gobind@v0.0.0-20261117202452-47699113848a
-New-Item -ItemType Directory -Force ../../../build | Out-Null
-gomobile bind '-target=android/arm64,android/amd64' -androidapi 29 -tags 'cmfa,with_gvisor' -javapkg com.routingstudio.engine -o ../../../build/routingstudio-mihomo-dev.aar .
-```
-
-从仓库根运行 `tool/Test-AndroidMihomoBinding.ps1` 可以复核 AAR 的两种 ABI，并用生成的绑定、API 36 的 `android.jar`、Flutter Android embedding 和 AndroidX `lifecycle-common-jvm` 编译 Kotlin 服务与 Activity。`debug` 和 `profile` 变体使用上述开发 AAR；`release` 要求一个独立的精简绑定，不回退到开发 AAR：
-
-```powershell
-.\tool\Build-AndroidReleaseCore.ps1 -EasyTierRebuild $rebuiltEasyTierGo
-```
-
-该脚本通过工作区内临时 Go 模块源构建，只纳入列明的路由核心源码，避免 gomobile 把本机绝对路径写入 Go 构建元数据；临时源码归档和 AAR 都不上传。构建标识依赖源码文件的字节哈希，因此应从 Git 干净检出，不要手动转换路由核心文件的换行。从仓库根分别构建两个独立安装包，不需要额外的 ZIP：
-
-```powershell
-flutter pub get --enforce-lockfile
-.\tool\Build-AndroidApks.ps1 -Gradle $gradleExecutable -NoticesFile $noticesFile -NoticesSha256 $noticesSha256
-```
-
-使用 Flutter 3.44.6、Gradle 9.1.0、JDK 17、Android SDK Platform 36、Build Tools 36.0.0 和 NDK 28.2.13676358。`$gradleExecutable` 指向经过校验的 Gradle 发行版中的 `bin/gradle.bat`；发行版校验值见 `android/gradle/wrapper/gradle-wrapper.properties`。打包脚本仅在编译期间给生成的 Dart 注册文件分配 `package:` URI，以免 AOT 库携带开发机用户名；完成或失败后恢复生成配置。不要与 `flutter pub get` 或其他 Flutter 构建并行运行。APK 版本从 `pubspec.yaml` 读取，不使用 `local.properties` 中可能过期的版本。
-
-`$noticesFile` 指向该版审核后的 UTF-8 第三方声明文本，`$noticesSha256` 是审查记录中的 SHA-256。打包脚本只把该文件加入 APK 资源；两个 APK 中均应包含 `assets/routingstudio-licenses/THIRD-PARTY-NOTICES.txt`。Android 首页右上角「开源许可」可离线查看该文件和 Flutter 依赖许可，不需要开启或断开 VPN。正式包还须符合[贡献指南](CONTRIBUTING.md#发版)中的对应源码声明格式。校验不能代替许可、归属声明和对应源码的审查。
-
-未来 Android 发布需要包含对应 Android 源码的新标签；既有的 Windows 标签不补传 APK。
-
-Gradle 输出未签名包，不配置发布私钥，也不使用调试密钥代签。完成许可和设备验收后，维护者在受控环境使用同一正式密钥签名，只暂存 `RoutingStudio-<版本>-Android-arm64-v8a.apk`、`RoutingStudio-<版本>-Android-x86_64.apk` 及各自的 `.sha256` 文件。用户只下载与设备匹配的一个 APK：ARM64 手机通常选 `arm64-v8a`；`x86_64` 用于对应设备或模拟器。
-
-在 Windows PowerShell 7 的受控签名进程中使用 `tool/Stage-AndroidRelease.ps1`。`-UnsignedDirectory` 指向 Gradle 的 `build/app/outputs/apk/release`，传入已审阅的两个未签名 APK 的 SHA-256、同一份声明的 `-NoticesSha256`、预先固定的签名证书指纹、密钥库、别名及工具路径。密码从该进程的 `ROUTINGSTUDIO_ANDROID_STORE_PASSWORD` 和可选的 `ROUTINGSTUDIO_ANDROID_KEY_PASSWORD` 注入，不写入命令或仓库。脚本从 `pubspec.yaml` 读取版本；只有两个 APK 均通过验证，才会创建新的 `-OutputDirectory`。失败时不要发布 `.android-release-unverified-*` 暂存目录。此步骤不上传文件。
-
-维护者可在签名前运行 `tool/Test-AndroidReleaseStaging.ps1`，用同一组未签名 APK、`-NoticesSha256` 和 Android 工具复测成功、拒绝错误输入及不覆盖已有目录。测试自己生成一次性证书，所有产物仅留在忽略的 `build` 目录，不使用正式私钥。
-
-可单独运行 `tool/Verify-AndroidRelease.ps1` 复核签名后的暂存目录。`-VersionName` 和 `-VersionCode` 传入 `pubspec.yaml` 的版本和基础构建号；脚本分别校验 `arm64-v8a`（基础值加 2000）和 `x86_64`（基础值加 4000）。还须传入预先固定的签名证书指纹、`-NoticesSha256`、Build Tools 目录、NDK `llvm-readelf.exe` 和 `go.exe` 路径。检查覆盖 APK 哈希、声明文件、实际架构、AOT 与 Go 库、16 KiB ZIP/ELF 对齐、核心调试符号、本机模块路径和合并清单。APK 各条目的文件名和解压内容（含 Flutter 的压缩许可清单）若包含 Windows 用户目录，校验会失败；错误只报告条目序号，不打印匹配内容。可用 `tool/Test-AndroidPayloadPrivacy.ps1` 复核该检测规则；这不取代其他隐私检查。只做本地联调时，通用包仍可用 `-ApkName` 单独验证。通过脚本只代表包结构和签名符合要求，不代表真机网络或许可已验收。
-
-发布校验会从两个 APK 的原生库读取 Go 构建信息，重新计算当前路由核心源码包的 `h1:` 校验和，并核对目标架构、构建参数、`go.mod` 替换和 `go.sum` 哈希。需要交付审查证据时，可传入新建的 `-CoreInventoryPath`（必须在发布目录之外）：清单记录每个 APK 和核心库的 SHA-256、源码文件哈希及实际链接的 Go 模块。它只覆盖 Go 路由核心，不是完整 APK 的依赖清单。
-
-为该版本的 Go 源码生成索引时，将上述 APK 清单传给 `tool/Export-AndroidGoSourceIndex.ps1`，指定 `-CoreInventoryPath`、尚不存在的 `-OutputPath` 和 `-Go`。脚本按 Go 源码锁核对所有匹配模块，输出精确版本、校验和、Go 代理取源地址及 EasyTier 重建入口；缓存备齐时可加 `-Offline`。索引不打包上传源码压缩包，也不能替代发布者提供对应源码和构建脚本。
-
-`$rebuiltEasyTierGo` 指向重建文件目录。以 `core.autocrlf=false` 克隆 [EasyTier 上游仓库](https://github.com/EasyTier/EasyTier)，检出 `android/engines/mihomo/easytier-release.json` 的 `sourceCommit`，并从 [crates.io](https://crates.io/api/v1/crates/hickory-proto/0.25.2/download) 取得 `hickory-proto-0.25.2.crate`。在 Windows PowerShell 7 中从干净源码生成发布输入：
-
-```powershell
-.\tool\Rebuild-AndroidEasyTier.ps1 -EasyTierSource $cleanEasyTierCheckout -OutputDirectory $rebuiltEasyTierGo `
-  -HickorySourceArchive $hickoryCrate -WasmOpt $wasmOpt -Protoc $protoc -ProtocGenGo $protocGenGo
-```
-
-使用 Rust 1.95.0 的 `wasm32-wasip1` 目标、Binaryen 131、`protoc` 35.1 和 `protoc-gen-go` 1.36.11。参数传入已核对的可执行文件；Go 1.27.4 和 `gofmt` 在 `PATH`。缓存已备齐时可用 `-Offline`，并用 `-CargoTargetDirectory` 复用 Cargo 构建缓存。脚本核对两份补丁、原始和修订后的 `Cargo.lock` 及 Hickory 源码包，再在独立目录应用补丁，不改上游源码。输出目录必须尚不存在；只导出锁中指定的七个文件。WASM 或完整 Go 模块校验和不匹配时停止，不回退到上游预编译文件。开发 AAR 和正式构建不能互换。
-
-#### 本地替换并重新链接 EasyTier
-
-要测试自己的 EasyTier 改动，在独立的 EasyTier 源码检出中修改。只改 Go 代码时，可将原发布重建的七个文件放到该检出的 `easytier-go` 对应位置；若改了 Rust 核心或协议定义，先提交到自己的本地检出，再按其 `easytier-go/README.md` 中的生成步骤重新生成 WASM 和绑定。不要改 RoutingStudio 的发布锁来替代此流程。
-
-```powershell
-.\tool\Build-AndroidRelinkCore.ps1 -EasyTierModule $customEasyTierGo -OutputDirectory $newOutputDirectory
-```
-
-脚本在 `build` 下创建临时构建模块，只输出面向本机测试的 `routingstudio-mihomo-dev.aar`。在干净的 RoutingStudio 工作区，把该文件复制到 `build/routingstudio-mihomo-dev.aar`，然后在隔离设备上运行 `flutter run --debug`。不要覆盖正在使用的开发核心；本地重链接产物的 Go 构建元数据含有替换模块的绝对路径，不要上传。Release 构建仍读取独立的 `routingstudio-mihomo-release.aar`，发布校验拒绝使用本地模块替换。此流程不需要正式签名密钥。
-
-Mihomo 采用 GPL‑3.0；候选 AAR 未加入 Windows MSI 或公开 Release。不能把包含该核心的 APK 当作仅 MIT 的产物发布。Android 的 `go.mod` 固定 `go-lzo` 到[上游明确声明 GPL‑2.0‑or‑later 的提交](https://github.com/rasky/go-lzo/commit/ad21c35a111113348567708a4db74f998be1a4c3)；该提交只改动 README，不改变压缩实现。发布前还需核对 EasyTier 重建依赖、Flutter/Android 依赖及其他非 Go 资产，并确认组合产物的许可、声明与对应源码交付；内核通过校验不等于完成这些事项。
-
-**隔离模拟器流量检查：**用 `tool/New-AndroidTrafficProbes.ps1` 构建两个测试 APK，只安装到专用 Android SDK 模拟器。使用独立 ADB 端口和目标序列号运行 `tool/Test-AndroidTraffic.ps1`，先检查 `baseline`。在 RoutingStudio 导入 `tool/test/android-traffic-probe.yml` 并只选择 `Probe selected`，授权连接后检查 `connected`，断开后检查 `disconnected`。再把 `Probe selected` 和 `Probe excluded` 都加入范围，重新连接一次后运行 `dual-outbound`：两个应用访问同一域名和端口时应分别走两个 SOCKS5 出口，访问无匹配规则的地址时应被拒绝。测试后端和两个转发器只绑定本机回环；测试 APK 与本地调试签名不用于发布。这验证的是单个系统 VPN 会话里的多出口分流，不是两个系统 VPN 同时接管系统流量。
-
-在 Android 上，「应用范围」决定哪些应用的流量进入 RoutingStudio；YAML 中的 `rules` 决定进来后去哪个出口。导入配置并选择应用后，在 VPN 停止时打开「添加分流规则」，选一个应用或填写域名（含子域名），再从现有节点、策略组、直连和拒绝中选择出口。两项都填时必须同时匹配；不选单个应用时，规则仍只对「应用范围」中的应用生效。保存会把规则添加在应用私有配置的最前面，不改原 YAML，不启动 VPN。可重新导入原配置恢复规则；使用 YAML 锚点共享的规则列表仍需手动编辑。
-
-手写 `PROCESS-NAME` 时使用应用包名，不用桌面图标显示名。要让两个应用访问同一个网站时选不同出口，可以在已有配置中按应用和域名组合匹配，出口名称必须与 `proxies` 或 `proxy-groups` 中的名称一致：
+导入配置只接受当前支持的字段和出口协议，失败或取消不会覆盖原配置，不下载远程资源。使用 `PROCESS-NAME` 时填写 Android 包名。两个应用访问同一个网站但走不同出口时，可以按应用与域名组合：
 
 ```yaml
 rules:
@@ -185,11 +111,25 @@ rules:
   - MATCH,REJECT
 ```
 
-上面是规则片段，不是可直接导入的完整配置；完整文件仍需已审阅的节点和启用的 `dns`。将具体规则放在兜底规则前，并在「应用范围」勾选两个应用。
+上面仅为规则片段；完整配置还需要对应的 HTTP/HTTPS/SOCKS5 节点和内建 DNS。`proxy-groups`、远程提供器及其他节点协议目前未实现，导入时拒绝。不要直接把桌面配置视为 Android 可用配置。
 
-**Android 导入 UniVPN 账号：**在「UniVPN 账号 → 选择 INI 文件」选择你导出的站点文件。应用预览网关、端口和配置中记录的用户名，字段优先级与 Windows 相同。没有用户名时可手动补填；点击「保存到本机」才写入应用私有存储。此功能不使用 UniVPN SDK，不会导入或保存密码、令牌、证书，也不会读取另一个应用的私有数据、修改原文件或现有 VPN。
+Android 的「UniVPN 账号 → 选择 INI 文件」可预览站点与用户名并保存到应用私有存储，不读取另一个应用的私有数据，不导入密码。**Android 尚未实现 UniVPN 直连。**账号导入不会增加可用 VPN 出口，不能当作认证成功。
 
-**Android 尚未实现 UniVPN 直连。**账号导入不等于通过网关认证，也不会增加分流出口。
+构建使用 Flutter 3.44.6、Gradle 9.1.0、JDK 17、Android SDK 36、Build Tools 36.0.0 与 NDK 28.2.13676358。Gradle 的版本和校验值固定在 `android/gradle/wrapper/gradle-wrapper.properties`；APK 版本从 `pubspec.yaml` 读取。无需 Go、gomobile 或第三方代理 AAR。
+
+```powershell
+flutter pub get --enforce-lockfile
+.\tool\Test-AndroidTunnel.ps1 -KotlinHome $kotlinHome -JavaHome $jdkHome -AndroidJar $androidJar
+.\tool\Build-AndroidApks.ps1 -Gradle $gradleExecutable -NoticesFile $noticesFile -NoticesSha256 $noticesSha256
+```
+
+`.github/workflows/android-release.yml` 在 GitHub 托管 Android 模拟器上验证实际应用流量、按应用和目标分流、直连与代理出口、TLS 拒绝、未选应用、拒绝规则及停止恢复。只有真实 TUN 验收通过才上传两种架构的未签名构建资产。本机不运行模拟器、不切换网络。最终验证结果以对应提交的 Actions 记录为准。
+
+Gradle 只输出未签名 APK。正式密钥保留在本机受保护目录，不能上传到 GitHub runner。维护者在本机签名并运行 `tool/Stage-AndroidRelease.ps1`、`tool/Verify-AndroidRelease.ps1`；检查签名、版本、ABI、16 KiB 对齐、许可和隐私后，发布原始 APK 及 `.sha256`。用户只下载对应架构的一个 APK，ARM64 手机通常选择 `arm64-v8a`。
+
+联合发版从 `main` 手动运行 `Release`，选择 `Combined` 并输入版本标签。Android 流量验收与 Windows 安装卸载验收通过后，Windows 资产进入私有草稿；本机签名 Android APK，核对 `tool/Verify-CombinedRelease.ps1` 要求的六项资产及源码提交后才公开。Release 不上传 ZIP，不将旧包改名为新版本。
+
+Android 的旧 Go 核心与旧版许可锁仅用于历史版本维护；旧标签仍保留对应源码。新包不会链接这些核心，不能用历史 APK 作为新版本验收证据。
 
 ## 卸载与维护
 

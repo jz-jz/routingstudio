@@ -1,6 +1,7 @@
 #Requires -Version 7.0
 param(
-    [Parameter(Mandatory)][ValidatePattern('\Av\d+\.\d+\.\d+\z')][string] $Tag
+    [Parameter(Mandatory)][ValidatePattern('\Av\d+\.\d+\.\d+\z')][string] $Tag,
+    [switch] $DraftOnly
 )
 
 $ErrorActionPreference = 'Stop'
@@ -23,11 +24,11 @@ $apiHeaders = @{
     'X-GitHub-Api-Version' = '2022-11-28'
 }
 $notes = @(
-    'Windows x64 MSI 与 SHA-256。包含自研 HTTP/SOCKS5 分流和 Wintun TUN 接入，随包提供官方 Wintun 和 WinDivert 组件。安装器自身未签名。本次不含 Android APK；安卓中文排版修改包含在源码中。'
+    'Windows x64 MSI 与 SHA-256。包含自研 HTTP/SOCKS5 分流和 Wintun TUN 接入，随包提供官方 Wintun 和 WinDivert 组件。安装器自身未签名。联合发行须在本机完成 Android APK 签名、上传及六项资产校验后公开。'
     'MIT 仅适用于 RoutingStudio 自有源码。WinDivert 2.2.2-A 按 LGPLv3 分发，其 DLL、SYS、原许可和取源重链接说明随 MSI 提供；不附上游 ZIP。'
     "完整应用对应源码及构建脚本：https://github.com/$env:GITHUB_REPOSITORY/tree/$commit"
     "WinDivert 对应源码及重链接说明：https://github.com/$env:GITHUB_REPOSITORY/blob/$commit/licenses/WinDivert-2.2.2-SOURCE.md"
-    'UniVPN 为 v1 IPv4 兼容路径，真实企业网关仍需用户验收。'
+    'UniVPN 支持 Legacy 与 v1 IPv4 协议路径，提供手动与按需连接；兼容性以本次发行记录的实际验收范围为准。'
 ) -join [char]10
 $checksumName = "$($plan.WindowsInstaller).sha256"
 
@@ -194,6 +195,10 @@ try {
         $latestAssets.Count -ne $plan.WindowsAssets.Count -or
         @($plan.WindowsAssets | Where-Object { $assets[$_].id -ne $latestAssets[$_].id }).Count) {
         throw 'The draft, assets or source tag changed during verification.'
+    }
+    if ($DraftOnly) {
+        Write-Output "Verified private draft $($draft.html_url) from $commit; awaiting locally signed Android APKs and combined verification."
+        return
     }
     $published = Read-GitHubJson @('--method', 'PATCH', "$apiRepo/releases/$id", '-F', 'draft=false')
     if ($published.draft -or $published.tag_name -cne $Tag -or $published.id -ne $id) {

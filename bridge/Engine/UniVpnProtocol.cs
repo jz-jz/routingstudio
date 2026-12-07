@@ -12,11 +12,11 @@ using System.Threading.Tasks;
 namespace RoutingStudio
 {
     internal sealed record UniVpnConnectionOptions(
-        string Host, int Port, string Username, string AuthDomain, string TlsServerName);
+        string Host, int Port, string Username, string AuthDomain, string TlsServerName, string CertificateSha256 = null);
 
     internal sealed record UniVpnLease(IPAddress Address, IPAddress[] DnsServers);
 
-    // 仅实现公开记录的 v1 子集；报文字段依据以下文档独立编码。
+    // 公开协议字段由项目独立编码；旧版网关在 FirstConnect 后改走 HTTPS 登录。
     // https://github.com/Bruce-lhq/univpn-connect/blob/main/docs/protocol.md
     // https://github.com/Bruce-lhq/univpn-connect/blob/main/native/openconnect/patches/0003-univpn-align-child-TLS-protocol-and-document-validat.patch
     // https://github.com/howtomakeaname/univpn-cli/blob/main/docs/protocol.md
@@ -31,32 +31,16 @@ namespace RoutingStudio
         private static readonly UTF8Encoding Utf8 = new(false, true);
 
         internal readonly record struct Frame(byte Command, byte[] Payload);
-        internal sealed record AddressAssignment(IPAddress Address, int PrefixLength, IPNetwork[] Routes);
+        internal enum Generation { V1, Legacy }
+        internal sealed record AddressAssignment(IPAddress Address, int PrefixLength, IPNetwork[] Routes,
+            IPAddress[] DnsServers = null);
 
         internal static async Task<byte[]> AuthenticateAsync(
             Stream control, UniVpnConnectionOptions options, string password,
-            Func<CancellationToken, Task<string>> requestOtp, CancellationToken cancellation)
+            Func<CancellationToken, Task<string>> requestOtp, CancellationToken cancellation, bool helloChecked = false)
         {
-            byte[] hello = BuildHello(options.AuthDomain);
-            try
-            {
-                await control.WriteAsync(hello, cancellation).ConfigureAwait(false);
-            }
-            finally
-            {
-                CryptographicOperations.ZeroMemory(hello);
-            }
-
-            byte[] reply = await ReadReplyAsync(control, Hello, cancellation).ConfigureAwait(false);
-            try
-            {
-                if (reply.Length != 4 || BinaryPrimitives.ReadUInt32BigEndian(reply) != 0)
-                    throw new NotSupportedException("网关未接受 UniVPN v1 握手。");
-            }
-            finally
-            {
-                CryptographicOperations.ZeroMemory(reply);
-            }
+            if (!helloChecked && await CheckHelloAsync(control, options.AuthDomain, cancellation).ConfigureAwait(false) != Generation.V1)
+                throw new NotSupportedException("此网关要求 UniVPN 旧版 HTTPS 登录。");
 
             byte[] credentials = BuildAuth(options, password);
             password = null;
@@ -71,6 +55,51 @@ namespace RoutingStudio
             otp = null;
             await WriteAndClearAsync(control, Otp, answer, cancellation).ConfigureAwait(false);
             return await ReadAuthAsync(control, false, cancellation).ConfigureAwait(false);
+        }
+
+        // 无账号的版本探测只发送 FirstConnect，不能发出密码或创建已认证会话。
+        internal static async Task<Generation> CheckHelloAsync(Stream control, string domain, CancellationToken cancellation)
+        {
+            byte[] hello = BuildHello(domain);
+            try
+            {
+                await control.WriteAsync(hello, cancellation).ConfigureAwait(false);
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(hello);
+            }
+
+            byte[] header = new byte[8];
+            await control.ReadExactlyAsync(header, cancellation).ConfigureAwait(false);
+            if (BinaryPrimitives.ReadUInt32BigEndian(header) == 0xfefcefbe &&
+                BinaryPrimitives.ReadUInt32BigEndian(header.AsSpan(4)) == Magic)
+            {
+                await control.ReadExactlyAsync(header, cancellation).ConfigureAwait(false);
+                int size = BinaryPrimitives.ReadUInt16BigEndian(header.AsSpan(6));
+                if (BinaryPrimitives.ReadUInt16BigEndian(header.AsSpan(4)) != 0x1d || size is < 4 or > 4096)
+                    throw new InvalidDataException("UniVPN 旧版握手响应无效。");
+                byte[] legacy = new byte[size];
+                try { await control.ReadExactlyAsync(legacy, cancellation).ConfigureAwait(false); }
+                finally { CryptographicOperations.ZeroMemory(legacy); }
+                return Generation.Legacy;
+            }
+            if (BinaryPrimitives.ReadUInt32BigEndian(header) != Magic || header[4] != 1 || header[5] != Hello ||
+                BinaryPrimitives.ReadUInt16BigEndian(header.AsSpan(6)) != 4)
+                throw new InvalidDataException("UniVPN 握手帧头或协议版本无效。");
+            byte[] reply = new byte[4];
+            try
+            {
+                await control.ReadExactlyAsync(reply, cancellation).ConfigureAwait(false);
+                if (BinaryPrimitives.ReadUInt32BigEndian(reply) != 0)
+                    throw new NotSupportedException("网关未接受 UniVPN v1 握手。");
+                return Generation.V1;
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(reply);
+            }
+
         }
 
         internal static async Task<AddressAssignment> RequestAddressAsync(

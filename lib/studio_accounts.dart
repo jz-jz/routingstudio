@@ -1,6 +1,14 @@
 part of 'studio.dart';
 
 const _uniVpnSavedStatus = '网关未连接';
+typedef _UniVpnConnect =
+    Future<String?> Function(
+      int index,
+      String secret,
+      String domain,
+      String tlsName,
+      bool onDemand,
+    );
 
 class _UniVpnSettings extends StatelessWidget {
   const _UniVpnSettings({
@@ -108,6 +116,8 @@ class _SavedUniVpnSites extends StatefulWidget {
     required this.copy,
     required this.saveUsername,
     this.readGateways,
+    this.inspect,
+    this.trust,
     this.connect,
     this.disconnect,
     this.submitOtp,
@@ -115,13 +125,9 @@ class _SavedUniVpnSites extends StatefulWidget {
   });
 
   final List<Json> Function()? readGateways;
-  final Future<String?> Function(
-    int index,
-    String secret,
-    String domain,
-    String tlsName,
-  )?
-  connect;
+  final Future<String?> Function(int index)? inspect;
+  final Future<String?> Function(int index, String sha256)? trust;
+  final _UniVpnConnect? connect;
   final Future<String?> Function(int index)? disconnect;
   final Future<String?> Function(int index, String code)? submitOtp;
   final bool systemCaptureActive;
@@ -200,7 +206,7 @@ class _SavedUniVpnSitesState extends State<_SavedUniVpnSites> {
                   : '系统流量接入：未启用。认证成功只表示网关隧道已建立。',
             ),
             const SizedBox(height: 6),
-            const Text('只保存网关、端口和用户名。连接前请补填用户名，密码仅用于本次认证。'),
+            const Text('连接需要用户名。密码不保存，只在本次手动或按需连接中使用。'),
             for (final (index, gateway) in _gateways.indexed) ...[
               const Divider(),
               _SavedUniVpnGateway(
@@ -217,6 +223,8 @@ class _SavedUniVpnSitesState extends State<_SavedUniVpnSites> {
                 edit: widget.saveUsername == null
                     ? null
                     : () => _edit(index, gateway),
+                inspect: widget.inspect,
+                trust: widget.trust,
                 connect: widget.connect,
                 disconnect: widget.disconnect,
                 submitOtp: widget.submitOtp,
@@ -243,6 +251,8 @@ class _SavedUniVpnGateway extends StatefulWidget {
     required this.snapshotVersion,
     required this.copy,
     this.edit,
+    this.inspect,
+    this.trust,
     this.connect,
     this.disconnect,
     this.submitOtp,
@@ -253,7 +263,9 @@ class _SavedUniVpnGateway extends StatefulWidget {
   final int snapshotVersion;
   final Future<void> Function(String, String) copy;
   final VoidCallback? edit;
-  final Future<String?> Function(int, String, String, String)? connect;
+  final Future<String?> Function(int index)? inspect;
+  final Future<String?> Function(int index, String sha256)? trust;
+  final _UniVpnConnect? connect;
   final Future<String?> Function(int)? disconnect;
   final Future<String?> Function(int, String)? submitOtp;
 
@@ -267,6 +279,9 @@ class _SavedUniVpnGatewayState extends State<_SavedUniVpnGateway> {
   final _tlsName = TextEditingController();
   final _otp = TextEditingController();
   bool _showCredentials = false;
+  bool _onDemand = false;
+  bool _showIdentity = false;
+  bool _confirmingTrust = false;
   String? _pendingStatus;
   bool _awaitingSnapshot = false;
   String? _error;
@@ -275,6 +290,24 @@ class _SavedUniVpnGatewayState extends State<_SavedUniVpnGateway> {
   String? get _status => _connection?['status'] as String?;
   bool get _authenticated => _connection?['authenticated'] == true;
   bool get _needsOtp => _connection?['needsOtp'] == true;
+  bool get _onDemandActive =>
+      _status == 'armed' || _connection?['onDemand'] == true;
+  bool get _checkingServer => widget.gateway['checkingServer'] == true;
+  Json? get _identity => widget.gateway['serverIdentity'] as Json?;
+  String? get _fingerprint => _identity?['certificateSha256'] as String?;
+  String? get _pin => widget.gateway['certificateSha256'] as String?;
+  bool get _certificateNeedsTrust {
+    final fingerprint = _fingerprint;
+    final pin = _pin;
+    if (fingerprint == null) return false;
+    if (pin == null) return _identity?['certificateTrusted'] != true;
+    return pin.toUpperCase() != fingerprint.toUpperCase();
+  }
+
+  bool get _canTrustCertificate =>
+      _certificateNeedsTrust &&
+      _identity?['error'] == null &&
+      _identity?['protocol'] != null;
   bool get _canStart =>
       !_authenticated &&
       !_needsOtp &&
@@ -294,7 +327,8 @@ class _SavedUniVpnGatewayState extends State<_SavedUniVpnGateway> {
       _awaitingSnapshot = false;
     }
     if (!_needsOtp && _otp.text.isNotEmpty) _otp.clear();
-    if (!_canStart && _showCredentials) {
+    if ((!_canStart || _checkingServer || _certificateNeedsTrust) &&
+        _showCredentials) {
       _secret.clear();
       _showCredentials = false;
     }
@@ -317,6 +351,7 @@ class _SavedUniVpnGatewayState extends State<_SavedUniVpnGateway> {
     _tlsName.text = host;
     setState(() {
       _showCredentials = true;
+      _onDemand = false;
       _error = null;
     });
   }
@@ -330,7 +365,13 @@ class _SavedUniVpnGatewayState extends State<_SavedUniVpnGateway> {
   }
 
   void _connect() {
-    if (_pendingStatus != null || !_canStart || !_showCredentials) return;
+    if (_pendingStatus != null ||
+        !_canStart ||
+        !_showCredentials ||
+        _checkingServer ||
+        _certificateNeedsTrust) {
+      return;
+    }
     final domain = _domain.text.trim();
     final tlsName = _tlsName.text.trim();
     if (_secret.text.isEmpty || domain.isEmpty || tlsName.isEmpty) {
@@ -342,12 +383,72 @@ class _SavedUniVpnGatewayState extends State<_SavedUniVpnGateway> {
       return;
     }
     final secret = _secret.text;
+    final onDemand = _onDemand;
     _secret.clear();
     _showCredentials = false;
     _run(
-      'connecting',
-      () => widget.connect!(widget.index, secret, domain, tlsName),
+      onDemand ? 'arming' : 'connecting',
+      () => widget.connect!(widget.index, secret, domain, tlsName, onDemand),
     );
+  }
+
+  void _inspectCertificate() {
+    if (_pendingStatus != null || _checkingServer || !_canStart) return;
+    _showIdentity = true;
+    _run('inspectingCertificate', () => widget.inspect!(widget.index));
+  }
+
+  Future<void> _confirmTrust(String fingerprint) async {
+    if (_confirmingTrust ||
+        _pendingStatus != null ||
+        _checkingServer ||
+        !_canStart) {
+      return;
+    }
+    _confirmingTrust = true;
+    try {
+      final host = widget.gateway['host'] as String;
+      final port = widget.gateway['port'] as int;
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+          scrollable: true,
+          title: const Text('确认信任此证书？'),
+          content: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text('仅为 $host:$port 固定此证书。请先通过可信渠道核对 SHA-256 指纹。'),
+              const SizedBox(height: 8),
+              SelectableText(fingerprint),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: const Text('确认信任'),
+            ),
+          ],
+        ),
+      );
+      if (!mounted || confirmed != true) return;
+      if (_fingerprint != fingerprint ||
+          !_canTrustCertificate ||
+          _checkingServer ||
+          !_canStart) {
+        setState(() => _error = '证书或连接状态已变化，请重新检查。');
+        return;
+      }
+      await _run(
+        'trustingCertificate',
+        () => widget.trust!(widget.index, fingerprint),
+      );
+    } finally {
+      _confirmingTrust = false;
+    }
   }
 
   void _submitOtp() {
@@ -375,7 +476,10 @@ class _SavedUniVpnGatewayState extends State<_SavedUniVpnGateway> {
       _error = error;
       // 命令已受理时，等下一次快照再恢复操作，避免旧状态重复提交。
       _awaitingSnapshot = error == null;
-      if (error != null) _pendingStatus = null;
+      if (error != null) {
+        if (pendingStatus == 'inspectingCertificate') _showIdentity = false;
+        _pendingStatus = null;
+      }
     });
   }
 
@@ -390,6 +494,52 @@ class _SavedUniVpnGatewayState extends State<_SavedUniVpnGateway> {
         ),
     ],
   );
+
+  Widget _certificateDetails(Json identity) {
+    final fingerprint = _fingerprint;
+    final protocol = switch (identity['protocol']) {
+      'legacy' => '旧版',
+      'v1' => 'v1',
+      _ => null,
+    };
+    return _Panel(
+      padding: const EdgeInsets.all(10),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          if (fingerprint != null) ...[
+            if (identity['subject'] case final String subject)
+              SelectableText('证书主体：$subject'),
+            if (identity['issuer'] case final String issuer)
+              SelectableText('签发者：$issuer'),
+            if (identity['validFrom'] case final String validFrom)
+              SelectableText('生效时间：$validFrom'),
+            if (identity['validTo'] case final String validTo)
+              SelectableText('到期时间：$validTo'),
+            if (identity['tlsServerName'] case final String tlsName)
+              SelectableText('TLS 服务名：$tlsName'),
+            if (protocol != null) Text('UniVPN 协议：$protocol'),
+            _field('SHA-256 指纹', fingerprint),
+            if (_pin case final String pin when _certificateNeedsTrust)
+              _field('原固定指纹', pin),
+          ],
+          if (identity['error'] case final String error)
+            _Notice(error, warning: true),
+          if (fingerprint != null &&
+              _canTrustCertificate &&
+              _canStart &&
+              widget.trust != null)
+            Align(
+              alignment: Alignment.centerLeft,
+              child: OutlinedButton(
+                onPressed: () => _confirmTrust(fingerprint),
+                child: const Text('信任此证书…'),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
 
   Widget _privateField({
     required Key key,
@@ -417,15 +567,21 @@ class _SavedUniVpnGatewayState extends State<_SavedUniVpnGateway> {
     final host = widget.gateway['host'] as String;
     final username = widget.gateway['username'] as String?;
     final hasUsername = username?.trim().isNotEmpty ?? false;
-    final pending = _pendingStatus != null;
+    final pending = _pendingStatus != null || _checkingServer;
     final address = _connection?['virtualAddress'] as String?;
-    final status = switch (_pendingStatus ?? _status) {
+    final status = switch (_pendingStatus ??
+        (_checkingServer ? 'inspectingCertificate' : _status)) {
       null || 'disconnected' => _uniVpnSavedStatus,
+      'arming' => '正在启用按需连接…',
+      'armed' => '按需待命 · 命中流量后连接',
       'connecting' => '正在认证网关…',
       'waitingOtp' => '网关需要验证码',
       'disconnecting' => '正在断开网关…',
       'authenticated' when _authenticated => '已认证 · 网关隧道已建立',
+      'failed' when _onDemandActive => '按需连接已暂停',
       'failed' => '网关连接失败',
+      'inspectingCertificate' => '正在检查服务器证书…',
+      'trustingCertificate' => '正在保存证书指纹…',
       _ => '正在等待网关状态…',
     };
     final error =
@@ -444,7 +600,46 @@ class _SavedUniVpnGatewayState extends State<_SavedUniVpnGateway> {
         Semantics(liveRegion: true, child: Text(status)),
         if (_authenticated && !pending && address != null)
           Text('隧道虚拟地址：$address'),
+        if (_status == 'failed' && !pending && !_showCredentials)
+          const Text('失败后不会自动重试，可手动重新连接或启用按需。'),
+        if (!_showCredentials && !pending) ...[
+          if (_certificateNeedsTrust)
+            Text(
+              _pin == null ? '服务器证书未受信，请核对指纹。' : '服务器证书与已固定的指纹不同。',
+              style: const TextStyle(color: caution),
+            )
+          else if (_pin != null)
+            const Text('已固定此站点的证书指纹。')
+          else if (_identity?['certificateTrusted'] == true)
+            const Text('服务器证书受系统信任。'),
+          if (_identity case final Json identity when _showIdentity) ...[
+            const SizedBox(height: 8),
+            _certificateDetails(identity),
+          ],
+        ],
         if (_showCredentials) ...[
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 8,
+            children: [
+              ChoiceChip(
+                label: const Text('手动连接'),
+                selected: !_onDemand,
+                onSelected: (_) => setState(() => _onDemand = false),
+              ),
+              ChoiceChip(
+                label: const Text('按需连接'),
+                selected: _onDemand,
+                onSelected: (_) => setState(() => _onDemand = true),
+              ),
+            ],
+          ),
+          if (_onDemand)
+            const Text(
+              '命中此出口时才连接。5 分钟无实际流量会断开并继续待命。'
+              '关闭按需、停止代理或退出程序会清除本次凭据。',
+              style: TextStyle(color: gray),
+            ),
           const SizedBox(height: 8),
           _privateField(
             key: ValueKey('univpn-secret-${widget.index}'),
@@ -495,7 +690,10 @@ class _SavedUniVpnGatewayState extends State<_SavedUniVpnGateway> {
                 onPressed: _cancelCredentials,
                 child: const Text('取消'),
               ),
-              FilledButton(onPressed: _connect, child: const Text('开始认证')),
+              FilledButton(
+                onPressed: _connect,
+                child: Text(_onDemand ? '启用按需' : '开始认证'),
+              ),
             ] else ...[
               TextButton(
                 key: ValueKey('edit-univpn-${widget.index}'),
@@ -504,23 +702,32 @@ class _SavedUniVpnGatewayState extends State<_SavedUniVpnGateway> {
               ),
               if (_canStart && !pending && widget.connect != null)
                 FilledButton(
-                  onPressed: hasUsername ? _openCredentials : null,
+                  onPressed: hasUsername && !_certificateNeedsTrust
+                      ? _openCredentials
+                      : null,
                   child: const Text('连接网关'),
+                ),
+              if (_canStart && widget.inspect != null)
+                OutlinedButton.icon(
+                  onPressed: pending ? null : _inspectCertificate,
+                  icon: const Icon(Icons.verified_user_outlined, size: 17),
+                  label: const Text('检查服务器证书'),
                 ),
               if (_needsOtp && !pending && widget.submitOtp != null)
                 FilledButton(onPressed: _submitOtp, child: const Text('提交验证码')),
-              if (!_canStart && widget.disconnect != null)
+              if ((!_canStart || _onDemandActive) && widget.disconnect != null)
                 OutlinedButton(
                   onPressed: pending || _status == 'disconnecting'
                       ? null
                       : () {
+                          _secret.clear();
                           _otp.clear();
                           _run(
                             'disconnecting',
                             () => widget.disconnect!(widget.index),
                           );
                         },
-                  child: const Text('断开网关'),
+                  child: Text(_onDemandActive ? '关闭按需' : '断开网关'),
                 ),
             ],
           ],

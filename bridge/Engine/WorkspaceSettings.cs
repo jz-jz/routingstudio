@@ -103,14 +103,7 @@ namespace RoutingStudio
 
         internal void SaveUniVpn(UniVpnGateway[] gateways, bool autoImport, bool preserveMissingUsername = true)
         {
-            if (preserveMissingUsername)
-                gateways = gateways.Select(gateway =>
-                {
-                    if (gateway.Username != null)
-                        return gateway;
-                    var previous = UniVpnGateways.Where(saved => saved.Host == gateway.Host && saved.Port == gateway.Port).ToArray();
-                    return previous.Length == 1 ? gateway with { Username = previous[0].Username } : gateway;
-                }).ToArray();
+            gateways = MergeUniVpn(gateways, preserveMissingUsername);
             if (UniVpnAutoImport == autoImport && UniVpnGateways.SequenceEqual(gateways))
                 return;
             SettingsData updated = data.Copy();
@@ -118,6 +111,17 @@ namespace RoutingStudio
             updated.UniVpnGateways = gateways;
             Save(updated);
         }
+
+        internal UniVpnGateway[] MergeUniVpn(UniVpnGateway[] gateways, bool preserveMissingUsername = true) =>
+            gateways.Select(gateway =>
+            {
+                var previous = UniVpnGateways.Where(saved => saved.Host == gateway.Host && saved.Port == gateway.Port).ToArray();
+                return previous.Length == 1 ? gateway with
+                {
+                    Username = preserveMissingUsername && gateway.Username == null ? previous[0].Username : gateway.Username,
+                    CertificateSha256 = gateway.CertificateSha256 ?? previous[0].CertificateSha256
+                } : gateway;
+            }).ToArray();
 
         internal bool IsSettingsFile(string file) { return string.Equals(path, file, StringComparison.OrdinalIgnoreCase); }
         internal int GetPort(string application)

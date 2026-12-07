@@ -19,18 +19,19 @@
 
 ## 发版
 
-维护者在 PR 合并、验收完成且对应提交的 `main` CI 通过后，在 **Actions → Release → Run workflow** 选择 `main` 和 **Windows**，输入与 `pubspec.yaml` 一致的 `vMAJOR.MINOR.PATCH`。推送标签不会启动发版。工作流核对提交仍在 `main` 历史中、该 SHA 的主分支 CI 已通过，已有同名标签必须指向该提交。随后在同一 SHA 上重新构建并验证，创建标签和 Windows 草稿，回下载复核后才公开。手工上传的附件只有 `.msi` 和 `.msi.sha256`；Android 源码是否存在不改变本轮发布范围。
+维护者在 PR 合并、真实流量验收完成且对应提交的 `main` CI 通过后，在 **Actions → Release → Run workflow** 选择 `main` 和 **Combined**，输入与 `pubspec.yaml` 一致的 `vMAJOR.MINOR.PATCH`。推送标签不会启动发版。
 
-若上传或草稿验证中断，应重跑原 Release run，保留原 SHA。只有本流程登记的同提交草稿可续跑：已有 MSI 按登记散列验证并重新试装，只补缺失附件；标签冲突、已公开版本、其他草稿和不一致附件一律停止。工作流不移动标签、不替换附件。
+联合工作流先在 GitHub 托管模拟器构建并验证 Android TCP 流量，再在一次性 Windows runner 验证 TUN、应用与安装卸载。Windows 脚本核对该 SHA 的主分支 CI、版本和标签，创建私有草稿并回下载复核 MSI。此时不能公开：还需在本机签名两个 APK，核对下面的六项资产并完成最终校验。签名密钥和密码不上传到 runner；构建产物不提交到 Git。
 
-PR、合并后的 `main` CI 和发布均在 GitHub 托管的一次性 Windows 环境运行分析、Flutter 测试、原生托盘与窗口测试和 MSI 检查。检查覆盖每用户安装、开始菜单快捷方式、实际程序启动和唤回、桥接进程，以及卸载移除程序并保留工作区。个人电脑只做免安装验收或解包检查，不执行安装或卸载。上述检查不代替真实代理连接测试。
+若 Windows 草稿步骤中断，应重跑原 Release run，保留原 SHA。只有登记的同提交草稿可续跑，只补缺失附件；标签冲突、已公开版本或不一致附件一律停止，不移动标签、不替换附件。APK 已上传后，直接重新核对完整草稿，不重跑只检查 Windows 两项资产的步骤。
 
-历史 Android 核心仅保留手动触发的对应源码维护工作流，可从固定公开源码重建旧版 EasyTier WASI 和双架构 AAR。新版 PR 不自动重建该第三方核心，也不把维护结果视为新版 APK 或 UniVPN 真机验收。
+个人电脑只做手动代理回环、免安装验收或解包检查，不执行 TUN、驱动、安装卸载或模拟器测试。协议回环不能代替真实网关认证；尚未通过真实验收的能力必须写清，不能在验收失败时合并并发正式版本。
 
-本轮不发布 Android APK。历史 APK、源码锁定资料和私有许可审查稿只作维护输入，不加入本轮 Git 树或附件。未来联合发布需使用另行准备的新标签和独立草稿，从该标签的干净检出完成 [Android 发布检查](README.md#android-开发检查)和设备验收，并完成以下源码与许可检查：
+Android 构建与 [发布检查](README.md#android-构建与验收)使用当前自研 Kotlin 核心，不重建历史 Go 业务核心。发布前还应完成：
 
-1. 在发布说明中为 APK 标出**对应源码**入口，指向本次发布的固定标签，而不是 `main`。该入口须提供与 APK 匹配的项目源码、构建和安装说明、最终许可声明，以及锁定的第三方源码位置与校验信息（包括 EasyTier 的 WASI 重建输入）。用于打包的声明须与发布版本一致；仅有依赖列表、哈希或上游项目首页不算完成。
-2. 不用 GitHub 登录、开发机私有缓存或发布私钥，从公开入口获取源码，核对所用输入并验证能构建和安装自有签名的版本。发布者须保持对应源码可获取；第三方地址失效时须提供匹配内容的公开替代入口。另行核对组合 APK 的许可、归属声明及重链接要求，不用 MIT 概括整个 APK。
+1. 为 APK 提供与本版固定标签一致的对应源码、构建与安装说明、第三方许可声明。不能仅链接 `main` 或依赖首页。
+2. 从公开源码和锁定输入能够构建自有签名版本；本机私有缓存、GitHub 登录和正式密钥不是编译所需输入。保持旧版本对应源码与许可入口可获取。
+3. 只上传 Windows MSI、ARM64 APK、x86_64 APK 及各自的 SHA-256 文件，不上传 ZIP、调试 APK、旧包改名、原始配置或签名输入。
 
 已审核的 APK 内置声明用 UTF-8（无 BOM）保存，前两行如下，将 `<版本>` 替换为不含 `v` 的发布版本号：
 
@@ -47,7 +48,7 @@ Corresponding Source: https://github.com/jz-jz/routingstudio/tree/v<版本>
 .\tool\Verify-CombinedRelease.ps1 -Directory $downloadDirectory -Tag $releaseTag `
   -WindowsSha256 $reviewedMsi -Arm64Sha256 $reviewedArm64 -X64Sha256 $reviewedX64 `
   -AndroidSignerSha256 $pinnedReleaseCertificate -NoticesSha256 $reviewedNotices `
-  -BuildTools $androidBuildTools -ReadElf $readElf -Go $go
+  -BuildTools $androidBuildTools -ReadElf $readElf
 ```
 
-哈希从已审阅的本地构建记录取值，签名指纹从审批过的正式证书记录取值，不从待验证的下载反推。校验通过后，维护者在草稿页面核对标签、发布说明及附件未变化，再手动发布。旧标签不补传新版 APK，二进制不提交到 Git 树。
+哈希从已审阅的本地构建记录取值，签名指纹从本机正式签名证书记录取值，不从待验证的下载反推。校验通过后，维护者在草稿页面核对标签、发布说明及附件未变化，再手动发布。旧标签不补传新版 APK，二进制不提交到 Git 树。

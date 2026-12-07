@@ -1,0 +1,350 @@
+name: Android first-party APK and TUN
+
+on:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          persist-credentials: false
+
+      - name: Prepare Android and Flutter build tools
+        run: |
+          set -euo pipefail
+          mkdir -p build/android-ci
+          {
+            echo "ANDROID_WORK=$GITHUB_WORKSPACE/build/android-ci"
+            echo "ANDROID_USER_HOME=$GITHUB_WORKSPACE/build/android-ci/android-user"
+            echo "FLUTTER_ROOT=$GITHUB_WORKSPACE/build/android-ci/flutter"
+            echo "GRADLE_USER_HOME=$GITHUB_WORKSPACE/build/android-ci/gradle-home"
+            echo "PUB_CACHE=$GITHUB_WORKSPACE/build/android-ci/pub-cache"
+            echo "JAVA_HOME=$JAVA_HOME_17_X64"
+          } >> "$GITHUB_ENV"
+          {
+            echo "$JAVA_HOME_17_X64/bin"
+            echo "$GITHUB_WORKSPACE/build/android-ci/flutter/bin"
+          } >> "$GITHUB_PATH"
+          export JAVA_HOME="$JAVA_HOME_17_X64"
+          "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-36" "build-tools;36.0.0" "ndk;28.2.13676358" \
+            "emulator" "system-images;android-35;google_apis;x86_64"
+          archive="$GITHUB_WORKSPACE/build/android-ci/flutter.tar.xz"
+          trap 'rm -f -- "$archive"' EXIT
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+            --retry 2 --max-time 360 --output "$archive" \
+            https://storage.googleapis.com/flutter_infra_release/releases/stable/linux/flutter_linux_3.44.6-stable.tar.xz
+          printf 'a6320fd72e9a2690c08e2a6a70874a30cb120dee7c78f49d2c628bd7c9e20525  %s\n' "$archive" | sha256sum --check
+          tar -xJf "$archive" -C build/android-ci
+
+      - name: Build debug and unsigned release APKs
+        run: |
+          set -euo pipefail
+          flutter pub get --enforce-lockfile
+          flutter precache --android
+          wrapper="$FLUTTER_ROOT/bin/cache/artifacts/gradle_wrapper"
+          mkdir -p "$ANDROID_WORK/wrapper/gradle/wrapper" "$ANDROID_WORK/notices/routingstudio-licenses"
+          cp "$wrapper/gradlew" "$ANDROID_WORK/wrapper/"
+          chmod +x "$ANDROID_WORK/wrapper/gradlew"
+          cp "$wrapper/gradle/wrapper/gradle-wrapper.jar" "$ANDROID_WORK/wrapper/gradle/wrapper/"
+          cp android/gradle/wrapper/gradle-wrapper.properties "$ANDROID_WORK/wrapper/gradle/wrapper/"
+          if test -e android/local.properties; then
+            echo 'Unexpected pre-existing android/local.properties' >&2
+            exit 1
+          fi
+          trap 'rm -f -- "$GITHUB_WORKSPACE/android/local.properties"' EXIT
+          printf 'sdk.dir=%s\nflutter.sdk=%s\n' "$ANDROID_HOME" "$FLUTTER_ROOT" > android/local.properties
+
+          sdk="$ANDROID_HOME/build-tools/36.0.0"
+          tls="$ANDROID_WORK/tls"
+          mkdir -p "$tls/res/raw" "$tls/res/xml"
+          ca="$tls/res/raw/routingstudio_ci_ca.crt"
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=RoutingStudio-CI-CA \
+            -addext 'basicConstraints=critical,CA:TRUE' -addext 'keyUsage=critical,keyCertSign,cRLSign' \
+            -keyout "$tls/ca.key" -out "$ca" 2>/dev/null
+          for name in trusted wrong-host; do
+            ip=10.0.2.2
+            if [[ "$name" == wrong-host ]]; then ip=10.0.2.3; fi
+            openssl req -new -newkey rsa:2048 -nodes -subj "/CN=$ip" \
+              -keyout "$tls/$name.key" -out "$tls/$name.csr" 2>/dev/null
+            openssl x509 -req -days 1 -in "$tls/$name.csr" -CA "$ca" -CAkey "$tls/ca.key" \
+              -CAcreateserial -CAserial "$tls/ca.srl" -out "$tls/$name.crt" \
+              -extfile <(printf 'subjectAltName=IP:%s\nextendedKeyUsage=serverAuth\n' "$ip") 2>/dev/null
+          done
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=RoutingStudio-Untrusted-CI \
+            -addext 'subjectAltName=IP:10.0.2.2' \
+            -keyout "$tls/untrusted.key" -out "$tls/untrusted.crt" 2>/dev/null
+          cat > "$tls/AndroidManifest.xml" <<'XML'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <application android:networkSecurityConfig="@xml/routingstudio_ci_tls" />
+          </manifest>
+          XML
+          cat > "$tls/res/xml/routingstudio_ci_tls.xml" <<'XML'
+          <network-security-config>
+            <debug-overrides><trust-anchors><certificates src="@raw/routingstudio_ci_ca"/></trust-anchors></debug-overrides>
+          </network-security-config>
+          XML
+
+          version="$(sed -nE 's/^version: ([0-9]+\.[0-9]+\.[0-9]+)\+.*/\1/p' pubspec.yaml)"
+          test -n "$version"
+          {
+            printf 'RoutingStudio %s Android - Third-Party Notices\n' "$version"
+            printf 'Corresponding Source: https://github.com/jz-jz/routingstudio/tree/v%s\n\n' "$version"
+            printf 'Flutter framework license follows. Flutter and Dart asset dependency notices are also bundled in flutter_assets/NOTICES.Z.\n\n'
+            cat "$FLUTTER_ROOT/LICENSE"
+          } > "$ANDROID_WORK/notices/routingstudio-licenses/THIRD-PARTY-NOTICES.txt"
+          gradle="$ANDROID_WORK/wrapper/gradlew"
+          "$gradle" -p android --no-daemon --console=plain --project-cache-dir "$ANDROID_WORK/project-cache" \
+            -Ptarget-platform=android-x64 "-Proutingstudio-ci-tls-fixture=$tls" :app:assembleDebug
+          "$gradle" -p android --no-daemon --console=plain --project-cache-dir "$ANDROID_WORK/project-cache" \
+            -Ptarget-platform=android-arm64,android-x64 -Psplit-per-abi=true \
+            "-Proutingstudio-release-notice-assets=$ANDROID_WORK/notices" :app:assembleRelease
+
+          release="$ANDROID_WORK/unsigned"
+          mkdir "$release"
+          for abi in arm64-v8a x86_64; do
+            apk="build/app/outputs/apk/release/app-$abi-release-unsigned.apk"
+            "$sdk/zipalign" -c -P 16 4 "$apk"
+            if "$sdk/apksigner" verify "$apk" >/dev/null 2>&1; then
+              echo 'Expected an unsigned release APK' >&2
+              exit 1
+            fi
+            "$sdk/aapt2" dump badging "$apk" | awk -v abi="$abi" '
+              /^package: name=\047com.routingstudio.routing_studio\047 / { pkg = 1 }
+              /^native-code: / { native = ($0 == "native-code: \047" abi "\047") }
+              /^application-debuggable/ { debug = 1 }
+              END { exit !(pkg && native && !debug) }
+            '
+            python3 - "$apk" "$abi" <<'PY'
+          import pathlib
+          import sys
+          import zipfile
+
+          apk, abi = sys.argv[1:]
+          with zipfile.ZipFile(apk) as archive:
+              names = archive.namelist()
+              libraries = sorted(name for name in names if name.startswith("lib/") and name.endswith(".so"))
+              assert libraries == [f"lib/{abi}/libapp.so", f"lib/{abi}/libflutter.so"], libraries
+              for entry in ["classes.dex", "assets/flutter_assets/NOTICES.Z",
+                            "assets/routingstudio-licenses/THIRD-PARTY-NOTICES.txt"]:
+                  assert names.count(entry) == 1 and archive.getinfo(entry).file_size > 0, entry
+              assert not any(pathlib.PurePosixPath(name).suffix.lower() in {".key", ".crt", ".pem", ".jks", ".p12"}
+                             or "routingstudio_ci_" in name for name in names)
+          PY
+            cp "$apk" "$release/"
+          done
+          (
+            cd "$release"
+            sha256sum -- *.apk > SHA256SUMS
+            sha256sum "$ANDROID_WORK/notices/routingstudio-licenses/THIRD-PARTY-NOTICES.txt" | cut -d' ' -f1 > NOTICES.sha256
+          )
+
+      - name: Exercise real TCP traffic through Android VpnService
+        run: |
+          set -euo pipefail
+          cd "$ANDROID_WORK"
+          sdk="$ANDROID_HOME/build-tools/36.0.0"
+          android_jar="$ANDROID_HOME/platforms/android-36/android.jar"
+          export ANDROID_AVD_HOME="$ANDROID_WORK/avd"
+          mkdir -p "$ANDROID_AVD_HOME" classes dex
+          debug_key="$ANDROID_USER_HOME/debug.keystore"
+          test -s "$debug_key"
+          javac --release 17 -cp "$android_jar" -d classes \
+            "$GITHUB_WORKSPACE/tool/test/AndroidHostedVpnTest.java" "$GITHUB_WORKSPACE/tool/test/AndroidTrafficProbe.java"
+          jar --create --file tests.jar -C classes .
+          "$sdk/d8" --lib "$android_jar" --min-api 29 --output dex tests.jar
+          make_test_apk() {
+            local package="$1" declaration="$2" manifest="$ANDROID_WORK/AndroidManifest.xml"
+            printf '<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="%s">\n<uses-sdk android:minSdkVersion="29" android:targetSdkVersion="35"/><uses-permission android:name="android.permission.INTERNET"/>%s</manifest>\n' \
+              "$package" "$declaration" > "$manifest"
+            "$sdk/aapt2" link -I "$android_jar" --manifest "$manifest" -o "$package.unsigned.apk"
+            zip -jq "$package.unsigned.apk" dex/classes.dex
+            "$sdk/apksigner" sign --ks "$debug_key" --ks-pass pass:android --out "$package.apk" "$package.unsigned.apk"
+          }
+          make_test_apk com.routingstudio.testprobe.instrumentation \
+            '<application/><instrumentation android:name="com.routingstudio.testprobe.AndroidHostedVpnTest" android:targetPackage="com.routingstudio.routing_studio"/>'
+          launcher='<application><activity android:name="com.routingstudio.testprobe.AndroidTrafficProbe" android:exported="true"><intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter></activity></application>'
+          make_test_apk com.routingstudio.testprobe.selected "$launcher"
+          make_test_apk com.routingstudio.testprobe.alternate "$launcher"
+          make_test_apk com.routingstudio.testprobe.excluded "$launcher"
+
+          cat > peers.py <<'PY'
+          import base64
+          import ipaddress
+          import socketserver
+          import ssl
+          import threading
+
+          class Peer(socketserver.StreamRequestHandler):
+              timeout = 9
+
+              def handle(self):
+                  kind = self.server.kind
+                  if kind in ("http", "https"):
+                      request = self.rfile.readline(512)
+                      reject = request == b"CONNECT 10.0.2.2:17286 HTTP/1.1\r\n"
+                      v6 = request.startswith(b"CONNECT [") and request.endswith(b"]:18289 HTTP/1.1\r\n")
+                      if kind == "http":
+                          if v6:
+                              assert ipaddress.IPv6Address(request.split(b"[", 1)[1].split(b"]", 1)[0].decode()) == ipaddress.IPv6Address("2001:db8::42")
+                          else:
+                              assert reject or request == b"CONNECT routingstudio-probe.test:18281 HTTP/1.1\r\n"
+                      else:
+                          assert request == b"CONNECT routingstudio-probe.test:18283 HTTP/1.1\r\n"
+                      headers = []
+                      for _ in range(15):
+                          header = self.rfile.readline(512)
+                          if header == b"\r\n":
+                              break
+                          assert header
+                          headers.append(header)
+                      else:
+                          raise AssertionError("No end of CONNECT headers")
+                      if kind == "http":
+                          assert b"Proxy-Authorization: Basic " + base64.b64encode(b"fixture:fixture-token") + b"\r\n" in headers
+                      if reject:
+                          print("connect-rejected", flush=True)
+                          self.wfile.write(b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n")
+                          return
+                      if v6:
+                          kind = "http-v6"
+                      self.wfile.write(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                  if kind == "socks5":
+                      assert self.rfile.read(3) == b"\x05\x01\x02"
+                      self.wfile.write(b"\x05\x02")
+                      assert self.rfile.read(2) == b"\x01\x07"
+                      assert self.rfile.read(8) == b"fixture\x0d"
+                      assert self.rfile.read(13) == b"fixture-token"
+                      self.wfile.write(b"\x01\x00")
+                      assert self.rfile.read(5) == b"\x05\x01\x00\x03\x18"
+                      assert self.rfile.read(24) == b"routingstudio-probe.test"
+                      assert int.from_bytes(self.rfile.read(2), "big") in {18281, 18282}
+                      self.wfile.write(b"\x05\x00\x00\x01\x7f\x00\x00\x01\x00\x00")
+                  challenge = self.rfile.read(32)
+                  assert len(challenge) == 32 and all(c in b"0123456789abcdef" for c in challenge)
+                  print(kind, challenge.decode("ascii"), flush=True)
+                  self.wfile.write(challenge)
+
+          class Server(socketserver.ThreadingTCPServer):
+              allow_reuse_address = True
+              daemon_threads = True
+
+          class UdpPeer(socketserver.BaseRequestHandler):
+              def handle(self):
+                  challenge, socket = self.request
+                  assert len(challenge) == 32 and all(c in b"0123456789abcdef" for c in challenge)
+                  print("udp", challenge.decode("ascii"), flush=True)
+                  socket.sendto(challenge, self.client_address)
+
+          servers = []
+          for port, kind in [(17280, "direct"), (17281, "http"), (17282, "socks5"),
+                             (17283, "https"), (17284, "untrusted"), (17285, "unselected"),
+                             (17286, "fallback-direct"), (17287, "wrong-host")]:
+              server = Server(("127.0.0.1", port), Peer)
+              server.kind = kind
+              if kind in ("https", "untrusted", "wrong-host"):
+                  context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+                  if kind == "https":
+                      context.load_cert_chain("tls/trusted.crt", "tls/trusted.key")
+                  elif kind == "wrong-host":
+                      context.load_cert_chain("tls/wrong-host.crt", "tls/wrong-host.key")
+                  else:
+                      context.load_cert_chain("tls/untrusted.crt", "tls/untrusted.key")
+                  def get_request(server=server, context=context, kind=kind):
+                      connection, address = server.socket.accept()
+                      connection.settimeout(8)
+                      try:
+                          return context.wrap_socket(connection, server_side=True), address
+                      except OSError:
+                          connection.close()
+                          print(kind + "-handshake-rejected", flush=True)
+                          raise
+                  server.get_request = get_request
+              servers.append(server)
+              threading.Thread(target=server.serve_forever, daemon=True).start()
+          udp = socketserver.UDPServer(("127.0.0.1", 17288), UdpPeer)
+          threading.Thread(target=udp.serve_forever, daemon=True).start()
+          print("ready", flush=True)
+          threading.Event().wait()
+          PY
+
+          peer_pid=
+          emulator_pid=
+          cleanup() {
+            if [[ -n "$emulator_pid" ]]; then
+              adb -s emulator-5554 emu kill >/dev/null 2>&1 || kill "$emulator_pid" 2>/dev/null || true
+              wait "$emulator_pid" || true
+            fi
+            if [[ -n "$peer_pid" ]]; then
+              kill "$peer_pid" 2>/dev/null || true
+              wait "$peer_pid" || true
+            fi
+          }
+          trap cleanup EXIT
+          sudo chmod a+rw /dev/kvm
+          echo no | "$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager" create avd -n routingstudio-ci \
+            -k 'system-images;android-35;google_apis;x86_64' --force
+          "$ANDROID_HOME/emulator/emulator" -avd routingstudio-ci -port 5554 -no-window -no-audio \
+            -no-boot-anim -no-snapshot -gpu swiftshader_indirect > emulator.log 2>&1 &
+          emulator_pid=$!
+          adb=(adb -s emulator-5554)
+          timeout 120 "${adb[@]}" wait-for-device
+          boot_deadline=$((SECONDS + 150))
+          until [[ "$(timeout 5 "${adb[@]}" shell getprop sys.boot_completed | tr -d '\r')" == 1 ]]; do
+            if (( SECONDS >= boot_deadline )); then
+              cat emulator.log >&2
+              exit 1
+            fi
+            sleep 2
+          done
+          test "$("${adb[@]}" shell getprop ro.kernel.qemu | tr -d '\r')" = 1
+          "${adb[@]}" shell settings put global private_dns_mode off
+          "${adb[@]}" shell input keyevent 82
+          "${adb[@]}" install -t "$GITHUB_WORKSPACE/build/app/outputs/apk/debug/app-debug.apk"
+          for apk in com.routingstudio.testprobe.{instrumentation,selected,alternate,excluded}.apk; do
+            "${adb[@]}" install "$apk"
+          done
+          "${adb[@]}" shell cmd appops set com.routingstudio.routing_studio ACTIVATE_VPN allow
+          python3 -u peers.py > peer-events 2> peer-errors &
+          peer_pid=$!
+          timeout 10 bash -c 'until grep -q "^ready$" peer-events; do sleep 0.2; done'
+          if ! timeout 130 "${adb[@]}" shell am instrument -w \
+            com.routingstudio.testprobe.instrumentation/com.routingstudio.testprobe.AndroidHostedVpnTest | tee instrumentation.txt ||
+            ! grep -q '^INSTRUMENTATION_RESULT: routingstudio_hosted_vpn=passed' instrumentation.txt ||
+            ! grep -q '^INSTRUMENTATION_CODE: -1' instrumentation.txt; then
+            cat peer-errors >&2
+            "${adb[@]}" logcat -d -s RoutingStudioVpn AndroidRuntime RoutingTrafficProbe
+            exit 1
+          fi
+          python3 - <<'PY'
+          import re
+
+          cases = dict(re.findall(r"vpn_case=(\S+) ([a-f0-9]{32})", open("instrumentation.txt").read()))
+          events = open("peer-events").read().splitlines()
+          expected = {"baseline": "direct", "direct": "direct", "http": "http", "https": "https", "ipv6": "http-v6",
+                      "socks5": "socks5", "alternate-owner": "socks5", "unselected": "unselected",
+                      "unselected-udp": "udp", "disconnected": "unselected"}
+          rejected = {"blocked", "blocked-udp", "untrusted-https", "wrong-https-host", "proxy-rejected"}
+          assert set(cases) == set(expected) | rejected, cases
+          for case, peer in expected.items():
+              assert events.count(f"{peer} {cases[case]}") == 1, (case, events)
+          for case in rejected:
+              assert not any(event.endswith(cases[case]) for event in events), (case, events)
+          assert {"untrusted-handshake-rejected", "wrong-host-handshake-rejected", "connect-rejected"} <= set(events), events
+          PY
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: Android-unsigned-APKs
+          path: build/android-ci/unsigned/
+          if-no-files-found: error

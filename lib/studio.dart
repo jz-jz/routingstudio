@@ -2,7 +2,6 @@ import 'dart:math' as math;
 
 import 'package:file_selector_platform_interface/file_selector_platform_interface.dart';
 import 'package:file_selector_windows/file_selector_windows.dart';
-import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -65,6 +64,8 @@ class Studio extends StatefulWidget {
 class _StudioState extends State<Studio> {
   int selected = 0;
   bool onlyFailures = false;
+  bool _validationRequested = false;
+  ({int? page, String message})? _actionIssue;
   _ConnectionMode connectionMode = _ConnectionMode.records;
   final connectionSearch = TextEditingController();
   final logSearch = TextEditingController();
@@ -82,6 +83,16 @@ class _StudioState extends State<Studio> {
   bool get editable => canChange && data['profile'] != null && !rulesBlocked;
 
   @override
+  void didUpdateWidget(covariant Studio oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (_validationRequested &&
+        oldWidget.snapshot['busy'] == true &&
+        data['busy'] != true) {
+      _finishValidation();
+    }
+  }
+
+  @override
   void dispose() {
     connectionSearch.dispose();
     logSearch.dispose();
@@ -95,14 +106,41 @@ class _StudioState extends State<Studio> {
     {'recoveryIssue': final String _} => '网络恢复待确认',
     {'busy': true, 'status': final String status} => status,
     {'running': true, 'capture': {'active': true}} => '系统分流中',
+    {'running': true, 'capture': {'mode': 'tun'}} => '系统接入待确认',
     {'running': true} => '本地入口已运行',
     _ when rulesBlocked => '规则待恢复',
+    {'issue': final String _} => '配置待修复',
     {'canStart': true} => '代理已停止',
     _ => '待配置',
   };
   String get setupHint => data['profile'] == null
       ? '导入订阅或本地配置，确认节点和规则后再连接。'
       : '使用 RoutingStudio 自研核心，原始配置保持不变。';
+
+  String? get _runtimeIssue {
+    final message = data['message'] as String?;
+    final profileIssue = data['issue'] as String?;
+    final rulesIssue = data['rulesRestoreIssue'] as String?;
+    return widget.platformNotice ??
+        (data['recoveryIssue'] as String?) ??
+        (widget.page != 0 ? rulesIssue : null) ??
+        (widget.page != 3 ? profileIssue : null) ??
+        (_actionIssue?.page == null ? _actionIssue?.message : null) ??
+        (data['warning'] == true &&
+                message != null &&
+                message.isNotEmpty &&
+                message != rulesIssue &&
+                message != profileIssue &&
+                message != _actionIssue?.message
+            ? message
+            : null);
+  }
+
+  String? _pageIssue(int page) =>
+      _actionIssue?.page == page &&
+          _actionIssue?.message != widget.platformNotice
+      ? _actionIssue?.message
+      : null;
 
   @override
   Widget build(BuildContext context) => LayoutBuilder(
@@ -124,6 +162,7 @@ class _StudioState extends State<Studio> {
                 narrow: narrow,
                 running: running,
                 status: runtimeStatus,
+                issue: _runtimeIssue,
                 profile: data['profile'] as String?,
                 addresses: running && !narrow && widget.page != 1
                     ? () => widget.onNavigate(1)
@@ -131,11 +170,6 @@ class _StudioState extends State<Studio> {
                 action: _runtimeAction(),
               ),
               if (running && pendingChanges) _applyBar(padding),
-              if (checkingExit && widget.page == 1)
-                Padding(
-                  padding: EdgeInsets.fromLTRB(padding, 8, padding, 0),
-                  child: const _Notice('正在检测出口 IP…'),
-                ),
               if (widget.page == 2)
                 Padding(
                   padding: EdgeInsets.fromLTRB(padding, 12, padding, 0),
@@ -167,35 +201,14 @@ class _StudioState extends State<Studio> {
                     child: Center(
                       child: ConstrainedBox(
                         constraints: const BoxConstraints(maxWidth: 1120),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.stretch,
-                          children: [
-                            if (widget.platformNotice case final notice?)
-                              Padding(
-                                padding: const EdgeInsets.only(bottom: 16),
-                                child: _Notice(notice, warning: true),
-                              )
-                            else if (data['warning'] == true &&
-                                (data['message'] as String?)?.isNotEmpty ==
-                                    true &&
-                                !(widget.page == 0 &&
-                                    rulesBlocked &&
-                                    data['message'] ==
-                                        data['rulesRestoreIssue']))
-                              Padding(
-                                padding: const EdgeInsets.only(bottom: 16),
-                                child: _Notice(
-                                  data['message'] as String,
-                                  warning: true,
-                                ),
-                              ),
-                            switch (widget.page) {
-                              0 => _rules(narrow),
-                              1 => _addresses(),
-                              2 => _connections(),
-                              _ => _configuration(narrow),
-                            },
-                          ],
+                        child: SizedBox(
+                          width: double.infinity,
+                          child: switch (widget.page) {
+                            0 => _rules(narrow),
+                            1 => _addresses(),
+                            2 => _connections(),
+                            _ => _configuration(narrow),
+                          },
                         ),
                       ),
                     ),
@@ -227,12 +240,7 @@ class _StudioState extends State<Studio> {
 
   Widget _runtimeAction() {
     if (data['recoveryIssue'] != null) {
-      return OutlinedButton.icon(
-        key: const ValueKey('runtime'),
-        onPressed: null,
-        icon: const Icon(Icons.restore_rounded),
-        label: const Text('网络恢复待确认'),
-      );
+      return const SizedBox.shrink();
     }
     final busy = data['busy'] == true;
     final canStart = data['canStart'] == true;
@@ -368,16 +376,15 @@ class _StudioState extends State<Studio> {
           ),
         ),
         const SizedBox(height: 14),
-        if (data['rulesRestoreIssue'] case final String issue) ...[
+        if ((data['rulesRestoreIssue'] as String? ?? _pageIssue(0))
+            case final String issue)
           _Notice(issue, warning: true),
-          const SizedBox(height: 10),
-        ],
-        _RoutingFeedback(
-          data: data,
-          onConnections: () => _viewConnections(),
-          onAddresses: () => widget.onNavigate(1),
-          copy: _copy,
-        ),
+        if (running)
+          _RoutingFeedback(
+            data: data,
+            onConnections: () => _viewConnections(),
+            copy: _copy,
+          ),
         if (data['profile'] != null) ...[
           const SizedBox(height: 7),
           Wrap(
@@ -418,7 +425,14 @@ class _StudioState extends State<Studio> {
             ],
           ),
         ],
-        const SizedBox(height: 17),
+        if (data['profile'] != null && !rulesBlocked)
+          _HelpDetails(
+            title: '如何检查规则生效',
+            message: (data['capture'] as Json?)?['mode'] == 'manual'
+                ? '在应用中填入代理地址，再访问目标并核对命中记录。'
+                : '启动系统分流 → 在目标应用访问 → 到「连接」核对命中规则。',
+          ),
+        const SizedBox(height: 14),
         if (clash != null && rules.isEmpty) ...[
           _clashRuleSummary(clash),
           const SizedBox(height: 12),
@@ -629,12 +643,7 @@ class _StudioState extends State<Studio> {
   Widget _addresses() => Column(
     crossAxisAlignment: CrossAxisAlignment.stretch,
     children: [
-      _Section(
-        title: '代理地址',
-        caption: running
-            ? '复制当前地址，填入目标应用的 HTTP 或 SOCKS5 代理设置。'
-            : '代理未运行。启动后才能在目标应用中使用这些本机地址。',
-      ),
+      _Section(title: '代理地址', caption: '用于应用的 HTTP 或 SOCKS5 代理设置。'),
       const SizedBox(height: 13),
       _LocalNetworkPanel(
         data: data['network'] as Json?,
@@ -642,15 +651,22 @@ class _StudioState extends State<Studio> {
             ? () => _perform('checkNetwork')
             : null,
       ),
-      const SizedBox(height: 10),
-      _Notice(
-        '${(data['capture'] as Json?)?['mode'] == 'manual' ? '当前仅本地入口模式，目标应用需填写代理地址。' : '系统分流是否接入，请查看顶部状态和「配置」。'}'
-        '本页检测所选入口的出口；目标应用实际使用的规则和出口可在「连接」核对。'
-        '选中 DIRECT（直连）时，出口 IP 也可能与本机相同。检测不会修改网络设置。\n'
-        '$_exitCheckDisclosure',
+      _HelpDetails(
+        title: '出口检测与第三方服务',
+        message:
+            '本页检测所选入口的出口；目标应用实际使用的规则和出口可在「连接」核对。'
+            '选中 DIRECT（直连）时，出口 IP 也可能与本机相同。检测不会修改网络设置。\n'
+            '$_exitCheckDisclosure',
       ),
-      const SizedBox(height: 10),
-      if (data['exitCheck'] case final Json result) ...[
+      const SizedBox(height: 6),
+      if (_pageIssue(1) case final String issue) ...[
+        _Notice(issue, warning: true),
+        const SizedBox(height: 8),
+      ],
+      if (checkingExit) ...[
+        const _ExitCheckProgress(),
+        const SizedBox(height: 8),
+      ] else if (data['exitCheck'] case final Json result) ...[
         _ExitCheckResult(result),
         const SizedBox(height: 8),
       ],
@@ -821,8 +837,6 @@ class _StudioState extends State<Studio> {
           ),
         ),
         const SizedBox(height: 13),
-        const Text('核对访问目标、命中规则与实际出口。出现记录才说明该流量进入了代理核心。'),
-        const SizedBox(height: 10),
         TextField(
           key: const ValueKey('connection-search'),
           controller: connectionSearch,
@@ -839,9 +853,11 @@ class _StudioState extends State<Studio> {
             title: all.isNotEmpty ? '没有符合筛选的连接' : '尚无连接记录',
             description: all.isNotEmpty
                 ? '可修改搜索内容或关闭「仅拦截/失败」。'
-                : data['running'] == true
+                : !running
+                ? '启动代理后，从目标应用发起连接。$_connectionScope'
+                : (data['capture'] as Json?)?['mode'] == 'manual'
                 ? '把本机代理地址填入目标应用后，再从该应用发起连接。$_connectionScope'
-                : '启动代理并给目标应用配置代理地址后，再发起连接。$_connectionScope',
+                : '在目标应用重新发起连接，然后返回查看命中记录。$_connectionScope',
             action: switch ((all.isNotEmpty, data['running'] == true)) {
               (true, _) => TextButton(
                 onPressed: () => setState(() {
@@ -925,16 +941,19 @@ class _StudioState extends State<Studio> {
       Icons.description_outlined,
       'Clash 配置',
       data['profile'] as String? ?? '尚未导入',
-      data['issue'] as String? ?? '读取本地配置，不改动原文件。',
+      null,
       Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
+          if (data['issue'] case final String issue) ...[
+            _Notice(issue, warning: true),
+            const SizedBox(height: 8),
+          ],
           if (clash != null) ...[
             Text(
               '订阅来源：${clash['subscriptionName'] ?? '未关联，仅导入本地配置'}',
               style: const TextStyle(fontWeight: FontWeight.w600),
             ),
-            const Text('只记录 Clash 订阅名称，不刷新原订阅。'),
             if ((clash['proxyProviderNames'] as List).isNotEmpty)
               Text(
                 'YAML 节点提供器：${(clash['proxyProviderNames'] as List).join('、')}',
@@ -946,25 +965,18 @@ class _StudioState extends State<Studio> {
             const Divider(),
           ],
           if (ready) ...[
-            _Notice(
-              detected == null
+            if (detected?['issue'] case final String issue) ...[
+              _Notice(issue, warning: true),
+              const SizedBox(height: 8),
+            ],
+            _HelpDetails(
+              title: '本机配置检测说明',
+              message: detected == null
                   ? '未在 Clash Verge Rev 默认目录检测到当前配置，可以手动选择文件。'
                   : detected['generated'] == true
-                  ? '已检测到 Clash Verge Rev 当前生效的合并配置。'
-                  : '已检测到 Clash Verge Rev 当前选中的原始配置，不包含合并覆写。',
+                  ? '检测到 Clash Verge Rev 当前生效的合并配置。导入不修改原文件，也不刷新原订阅。'
+                  : '检测到 Clash Verge Rev 当前选中的原始配置，不包含合并覆写。导入不修改原文件，也不刷新原订阅。',
             ),
-            if (detected?['issue'] case final String issue) ...[
-              const SizedBox(height: 6),
-              _Notice(issue, warning: true),
-            ],
-            if (running) ...[
-              const SizedBox(height: 6),
-              const Text(
-                '导入后点击「保存并应用」即可生效，当前代理继续运行。',
-                style: TextStyle(color: gray),
-              ),
-            ],
-            const SizedBox(height: 10),
           ],
           Wrap(
             spacing: 6,
@@ -1047,10 +1059,8 @@ class _StudioState extends State<Studio> {
           'receivedPackets': final int received,
           'returnedPackets': final int returned,
         } =>
-          '系统分流中 · 网卡已接收 $received 包、返回 $returned 包（含启动自检）。具体应用与命中规则见连接记录。',
-        {'active': true} => '系统流量已进入本应用，按当前生效的规则选择出口。',
-        {'mode': 'tun'} => '启动后接入系统与应用流量，需要 Windows 管理员授权。停止时恢复本应用接管的网络设置。',
-        _ => '本地监听和系统接入是两个状态；当前尚未确认系统流量进入本应用。',
+          '网卡已接收 $received 包、返回 $returned 包（含启动自检）。',
+        _ => null,
       },
       Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1072,6 +1082,12 @@ class _StudioState extends State<Studio> {
                 : (mode) => _perform('setCaptureMode', {'value': mode}),
           ),
           const SizedBox(height: 8),
+          const _HelpDetails(
+            title: '接入方式说明',
+            message:
+                '系统分流需要 Windows 管理员授权，停止时恢复本应用接管的网络设置。'
+                '仅本地入口需要在目标应用中填写代理地址。',
+          ),
           TextButton(
             onPressed: () => widget.onNavigate(2),
             child: const Text('查看实际连接与命中'),
@@ -1084,7 +1100,7 @@ class _StudioState extends State<Studio> {
       children: [
         _Section(
           title: '工作区配置',
-          caption: setupHint,
+          caption: data['profile'] == null ? setupHint : '管理配置、出口和流量接入。',
           action: OutlinedButton(
             onPressed: ready && data['canStart'] == true && !widget.working
                 ? () => _perform('validate')
@@ -1093,6 +1109,11 @@ class _StudioState extends State<Studio> {
           ),
         ),
         const SizedBox(height: 13),
+        if (_pageIssue(3) case final String issue
+            when issue != data['issue']) ...[
+          _Notice(issue, warning: true),
+          const SizedBox(height: 8),
+        ],
         if (policyGroups.isNotEmpty) ...[
           _setting(
             Icons.alt_route_rounded,
@@ -1100,7 +1121,7 @@ class _StudioState extends State<Studio> {
             running
                 ? (pendingChanges ? '待应用选择' : '当前选中的出口')
                 : (policySelectionDirty ? '待保存选择' : '已选出口 · 启动后生效'),
-            running ? '切换后点击「保存并应用」，新连接使用更新后的选择，代理继续运行。' : '选择后可先保存，启动代理时生效。',
+            null,
             Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
@@ -1108,6 +1129,12 @@ class _StudioState extends State<Studio> {
                   if (index > 0) const SizedBox(height: 12),
                   _policyGroup(group),
                 ],
+                _HelpDetails(
+                  title: '出口选择说明',
+                  message: running
+                      ? '切换后点击「保存并应用」，新连接使用更新后的选择，代理继续运行。'
+                      : '选择后可先保存，启动代理时生效。',
+                ),
                 if (!running && policySelectionDirty) ...[
                   const SizedBox(height: 12),
                   Align(
@@ -1150,17 +1177,6 @@ class _StudioState extends State<Studio> {
               Expanded(flex: 4, child: coreCard),
             ],
           ),
-        if (data['validated'] == true && data['busy'] != true) ...[
-          const SizedBox(height: 12),
-          const _Notice('配置校验通过。'),
-        ],
-        if (!kIsWeb && defaultTargetPlatform == TargetPlatform.windows) ...[
-          const SizedBox(height: 12),
-          const _Notice(
-            '最小化或关闭窗口会继续在托盘运行。双击托盘图标或再次打开程序可恢复；'
-            '需要完全退出时，使用右上角「窗口菜单 → 退出程序」或托盘右键菜单。',
-          ),
-        ],
       ],
     );
   }
@@ -1227,7 +1243,7 @@ class _StudioState extends State<Studio> {
     IconData icon,
     String title,
     String value,
-    String detail,
+    String? detail,
     Widget actions,
   ) => _Panel(
     padding: const EdgeInsets.all(19),
@@ -1245,8 +1261,10 @@ class _StudioState extends State<Studio> {
           message: value,
           child: Text(value, maxLines: 1, overflow: TextOverflow.ellipsis),
         ),
-        const SizedBox(height: 4),
-        Text(detail, style: const TextStyle(color: gray)),
+        if (detail != null) ...[
+          const SizedBox(height: 4),
+          Text(detail, style: const TextStyle(color: gray)),
+        ],
         const SizedBox(height: 15),
         actions,
       ],
@@ -1254,27 +1272,65 @@ class _StudioState extends State<Studio> {
   );
 
   Future<void> _perform(String command, [Json args = const {}]) async {
+    final page = switch (command) {
+      'start' || 'stop' || 'apply' || 'cancel' => null,
+      'checkNetwork' || 'checkExit' => 1,
+      _ => widget.page,
+    };
+    if (_actionIssue != null) setState(() => _actionIssue = null);
+    if (command == 'validate') _validationRequested = true;
     final error = await widget.command(command, args);
     if (!mounted) return;
-    if (error == null && command == 'confirmClashImport') {
+    if (error != null) {
+      if (command == 'validate') _validationRequested = false;
+      setState(() => _actionIssue = (page: page, message: error));
+      return;
+    }
+    if (command == 'confirmClashImport') {
       widget.onNavigate(0);
     }
-    final feedback =
-        error ??
-        switch (command) {
-          'saveRules' when data['dirty'] != true => '规则已保存。',
-          'exportRules' => '脚本已导出。',
-          'confirmClashImport' =>
-            running ? '已导入 Clash 配置。点击「保存并应用」后生效。' : '已导入 Clash 配置，未自动启动代理。',
-          _ => null,
-        };
+    if (!const {
+      'validate',
+      'saveRules',
+      'exportRules',
+      'confirmClashImport',
+    }.contains(command))
+      return;
+    // 命令回包后，等父组件先提交快照再判断操作结果。
+    await WidgetsBinding.instance.endOfFrame;
+    if (!mounted) return;
+    if (command == 'validate') {
+      if (_validationRequested && data['busy'] != true) _finishValidation();
+      return;
+    }
+    if (data['warning'] == true) return;
+    final feedback = switch (command) {
+      'saveRules' when data['dirty'] != true => '规则已保存。',
+      'exportRules' => '脚本已导出。',
+      'confirmClashImport' => '已导入 Clash 配置。',
+      _ => null,
+    };
     if (feedback != null) _toast(feedback);
   }
 
+  void _finishValidation() {
+    _validationRequested = false;
+    if (data['validated'] == true && data['warning'] != true) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _toast('配置校验通过。');
+      });
+      WidgetsBinding.instance.ensureVisualUpdate();
+    }
+  }
+
   void _toast(String text) => ScaffoldMessenger.of(context)
-    ..hideCurrentSnackBar()
+    ..removeCurrentSnackBar()
     ..showSnackBar(
-      SnackBar(content: Text(text), behavior: SnackBarBehavior.floating),
+      SnackBar(
+        content: Text(text),
+        behavior: SnackBarBehavior.floating,
+        duration: const Duration(seconds: 2),
+      ),
     );
 
   Future<void> _copy(String address) => _copyText(address, '已复制 $address');
@@ -1305,13 +1361,23 @@ class _StudioState extends State<Studio> {
       systemCaptureActive:
           data['capture'] is Json &&
           (data['capture'] as Json)['active'] == true,
+      inspect: canChange
+          ? (index) => widget.command('inspectUniVpn', {'index': index})
+          : null,
+      trust: canChange
+          ? (index, sha256) => widget.command('trustUniVpnCertificate', {
+              'index': index,
+              'sha256': sha256,
+            })
+          : null,
       connect: canChange
-          ? (index, secret, domain, tlsName) =>
+          ? (index, secret, domain, tlsName, onDemand) =>
                 widget.command('connectUniVpn', {
                   'index': index,
                   'secret': secret,
                   'domain': domain,
                   'tlsName': tlsName,
+                  'onDemand': onDemand,
                 })
           : null,
       disconnect: (index) =>
@@ -1402,7 +1468,7 @@ class _StudioState extends State<Studio> {
     if (error == null) {
       setState(() => selected = destination);
     } else {
-      _toast(error);
+      setState(() => _actionIssue = (page: 0, message: error));
     }
   }
 

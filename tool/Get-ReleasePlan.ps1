@@ -13,8 +13,8 @@ $build = $declaration[0].Groups[2].Value
 $hasAndroid = $Platform -eq 'Combined'
 if ($hasAndroid -and (
     !(Test-Path -LiteralPath (Join-Path $root 'android/app/build.gradle.kts') -PathType Leaf) -or
-    !(Test-Path -LiteralPath (Join-Path $root 'android/engines/mihomo/go.mod') -PathType Leaf))) {
-    throw 'A combined release requires both the Android app and core source.'
+    !(Test-Path -LiteralPath (Join-Path $root 'android/app/src/main/kotlin/com/routingstudio/routing_studio/AndroidNativeVpnEngine.kt') -PathType Leaf))) {
+    throw 'A combined release requires the Android app and first-party core source.'
 }
 if ($hasAndroid -and (!$build -or [long]$build -gt 2099996000)) {
     throw 'The Android release requires a build number within the split APK limits.'

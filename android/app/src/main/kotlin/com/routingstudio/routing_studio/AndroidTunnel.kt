@@ -2,28 +2,31 @@ package com.routingstudio.routing_studio
 
 import android.content.pm.PackageManager
 import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.VpnService
 import android.os.ParcelFileDescriptor
 import android.os.Process
 import android.system.OsConstants
 import java.io.Closeable
+import java.io.FileDescriptor
+import java.io.IOException
 import java.net.Inet4Address
 import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.net.Socket
 
-internal data class AndroidTunAddress(val address: InetAddress, val prefixLength: Int) {
-    val cidr: String
-        get() = "${address.hostAddress}/$prefixLength"
-}
+internal data class AndroidTunAddress(val address: InetAddress, val prefixLength: Int)
 
 internal data class AndroidTunEndpoint(
-    val borrowedFd: Int,
+    val descriptor: FileDescriptor,
     val ipv4: AndroidTunAddress,
     val ipv6: AndroidTunAddress,
     val dns: InetAddress,
     val mtu: Int,
-    val protectSocket: (Int) -> Unit,
+    val prepareSocket: (Socket) -> Unit,
+    val resolve: (String) -> Array<InetAddress>,
     val connectionOwner: (Int, InetSocketAddress, InetSocketAddress) -> String?,
 )
 
@@ -45,19 +48,28 @@ internal class AndroidTunnel(private val service: VpnService) : Closeable {
         engine: AndroidVpnEngine,
     ) {
         val apps = TunnelApps(packageNames, Process.myUid(), ::installedApp)
+        val network = checkNotNull(connectivity.activeNetwork) { "没有可用的底层网络。" }
+        val capabilities = checkNotNull(connectivity.getNetworkCapabilities(network))
+        check(!capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) { "不能使用另一个 VPN 作为出口。" }
+        val link = checkNotNull(connectivity.getLinkProperties(network)) { "无法读取底层网络配置。" }
+        check(link.privateDnsServerName == null) { "Android 严格私人 DNS 与内建域名分流不兼容。" }
         session.start(
-            openDevice = { establish(apps, ipv4, ipv6, dns, mtu) },
+            openDevice = { establish(apps, ipv4, ipv6, dns, mtu, network) },
             startEngine = { device ->
                 engine.start(
                     AndroidTunEndpoint(
-                        borrowedFd = device.fd,
+                        descriptor = device.fileDescriptor,
                         ipv4 = ipv4,
                         ipv6 = ipv6,
                         dns = dns,
                         mtu = mtu,
-                        protectSocket = { fd ->
-                            check(service.protect(fd)) { "Android 拒绝将核心套接字排除出 VPN。" }
+                        prepareSocket = { socket ->
+                            socket.bind(InetSocketAddress(0))
+                            network.bindSocket(socket)
+                            // 绑定底层网络会改写 fwmark；protect 放在最后，且必须先于 connect。
+                            if (!service.protect(socket)) throw IOException("Android 拒绝保护出口套接字。")
                         },
+                        resolve = network::getAllByName,
                         connectionOwner = { protocol, source, target ->
                             connectionOwner(apps, protocol, source, target)
                         },
@@ -75,6 +87,7 @@ internal class AndroidTunnel(private val service: VpnService) : Closeable {
         ipv6: AndroidTunAddress,
         dns: InetAddress,
         mtu: Int,
+        network: Network,
     ): ParcelFileDescriptor {
         require(ipv4.address is Inet4Address && ipv6.address is Inet6Address)
         require(mtu >= 1280) { "IPv6 VPN 的 MTU 不得低于 1280。" }
@@ -87,8 +100,11 @@ internal class AndroidTunnel(private val service: VpnService) : Closeable {
             .addRoute("0.0.0.0", 0)
             .addRoute("::", 0)
             .addDnsServer(dns)
+            .setUnderlyingNetworks(arrayOf(network))
 
         apps.packageNames.forEach(builder::addAllowedApplication)
+        // TCP listener 的回包也要回到 TUN；仅对真实出口套接字调用 protect。
+        builder.addAllowedApplication(service.packageName)
         return checkNotNull(builder.establish()) { "Android 未建立 VPN，授权可能已撤回。" }
     }
 

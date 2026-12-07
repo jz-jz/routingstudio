@@ -20,27 +20,32 @@ void main() {
   );
   tearDown(() => messenger.setMockMethodCallHandler(chrome, null));
 
-  for (final checkingNetwork in [true, false]) {
-    testWidgets(checkingNetwork ? '代理停止时仍更新本机网络检测' : '代理停止时仍更新 UniVPN 认证', (
-      tester,
-    ) async {
+  for (final (kind, description) in [
+    ('network', '本机网络检测'),
+    ('certificate', 'UniVPN 证书检查'),
+    ('authentication', 'UniVPN 认证'),
+  ]) {
+    testWidgets('代理停止时仍更新$description', (tester) async {
       final snapshot =
           jsonDecode(
                 File('test/fixtures/preview-empty.json').readAsStringSync(),
               )
               as Json;
-      snapshot['checkingExit'] = checkingNetwork;
+      snapshot['checkingExit'] = kind == 'network';
       final account = <String, dynamic>{
         'host': 'vpn.example.com',
         'port': 443,
         'username': 'fixture-user',
-        'connection': {'status': 'connecting', 'authenticated': false},
+        'checkingServer': kind == 'certificate',
+        'connection': kind == 'authentication'
+            ? {'status': 'connecting', 'authenticated': false}
+            : null,
       };
       snapshot['uniVpn'] = {
         'found': true,
         'available': 1,
         'autoImport': false,
-        'gateways': checkingNetwork ? [] : [account],
+        'gateways': kind == 'network' ? [] : [account],
       };
       var reads = 0;
       await tester.pumpWidget(
@@ -59,6 +64,7 @@ void main() {
       expect(reads, greaterThan(initial));
 
       snapshot['checkingExit'] = false;
+      account['checkingServer'] = false;
       account['connection'] = {'status': 'failed', 'authenticated': false};
       await tester.pump(const Duration(milliseconds: 500));
       await tester.pump();

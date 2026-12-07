@@ -20,16 +20,13 @@ class _LocalNetworkPanel extends StatelessWidget {
         children: [
           const Text('本机网络', style: TextStyle(fontWeight: FontWeight.w700)),
           const SizedBox(height: 8),
-          if (addresses.isEmpty)
-            Text(data?['issue'] as String? ?? '尚未取得活动网络接口地址，可点击重新检测。')
+          if (data?['issue'] case final String issue)
+            _Notice(issue, warning: true)
+          else if (addresses.isEmpty)
+            const Text('尚未取得活动网络接口地址。')
           else
             for (final address in addresses)
               SelectableText('${address['name']}：${address['address']}'),
-          const SizedBox(height: 6),
-          const Text(
-            '以上是本机网络接口地址。公网出口通过下方检测单独查询，不要求先启动代理。',
-            style: TextStyle(color: gray, fontSize: 12),
-          ),
           const SizedBox(height: 8),
           Align(
             alignment: Alignment.centerLeft,
@@ -60,121 +57,82 @@ class _RoutingFeedback extends StatelessWidget {
   const _RoutingFeedback({
     required this.data,
     required this.onConnections,
-    required this.onAddresses,
     required this.copy,
   });
   final Json data;
   final VoidCallback onConnections;
-  final VoidCallback onAddresses;
   final Future<void> Function(String) copy;
 
   @override
   Widget build(BuildContext context) {
-    final running = data['running'] == true;
     final capture = data['capture'] as Json?;
-    final systemMode = capture?['mode'] != 'manual';
-    final systemActive = capture?['active'] == true;
+    final localOnly = capture?['mode'] == 'manual';
     final records = (data['records'] as List? ?? const []).cast<Json>();
     final verified = records
         .where(
           (record) => (record['matchedRule'] as String?)?.isNotEmpty == true,
         )
         .toList();
-    final forwarded = verified.where((record) => record['problem'] == null);
+    final forwarded = verified
+        .where((record) => record['problem'] == null)
+        .length;
     final rejected = verified
         .where((record) => record['problem'] == '规则拒绝连接')
         .length;
-    final blocked = data['rulesRestoreIssue'] != null;
-    final recoveryIssue = data['recoveryIssue'] as String?;
-    final title = recoveryIssue != null
-        ? '网络恢复待确认'
-        : blocked
-        ? '先恢复已保存的规则'
-        : !running
-        ? data['profile'] == null
-              ? '先导入配置，再选择应用或网站'
-              : data['dirty'] == true
-              ? '规则有修改，点击「保存并启动」'
-              : '规则已准备，点击「启动代理」'
-        : verified.isEmpty
-        ? '代理已启动，等待应用流量'
-        : forwarded.isEmpty
+    final summary = verified.isEmpty
+        ? '等待应用流量'
+        : forwarded == 0
         ? rejected == verified.length
               ? '已命中拒绝规则'
               : '已命中规则，出口连接失败'
         : '已观察到规则命中';
-    final description =
-        recoveryIssue ??
-        (blocked
-            ? '规则文件未能恢复，代理暂时不能启动。点击「重新打开规则」选择正确的规则文件。'
-            : !running
-            ? systemMode
-                  ? '选择应用或添加网站 → 启动系统分流 → 在目标应用访问 → 查看命中记录。'
-                  : '选择应用或添加网站 → 启动代理 → 在应用中填入代理地址 → 访问后查看命中记录。'
-            : verified.isEmpty
-            ? systemMode
-                  ? systemActive
-                        ? '请在目标应用重新发起连接，再查看实际应用、出口和命中规则。'
-                        : '系统流量接入尚未确认，请在「配置」查看状态，或在「连接」查看运行日志。'
-                  : '先把本地代理地址填入目标应用，再访问网站。默认浏览器不会自动接入。'
-            : '本次会话 ${verified.length} 条匹配 · ${forwarded.length} 条已转发 · $rejected 条规则拒绝。'
-                  '走 DIRECT（直连）时，即使已转发也可能显示本机 IP。');
     final addresses = (data['addresses'] as List? ?? const []).cast<Json>();
     final defaultAddress = addresses
         .where((address) => address['key'] == null)
         .firstOrNull;
     final activePort = defaultAddress?['activePort'] as int?;
-    return _Panel(
-      padding: const EdgeInsets.all(16),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            children: [
-              Icon(
-                running && forwarded.isNotEmpty
-                    ? Icons.verified_outlined
-                    : Icons.route_outlined,
-                color: running && forwarded.isNotEmpty ? green : accent,
-              ),
-              const SizedBox(width: 10),
-              Expanded(
-                child: Text(
-                  title,
-                  style: const TextStyle(fontWeight: FontWeight.w700),
-                ),
-              ),
-            ],
+    return Wrap(
+      crossAxisAlignment: WrapCrossAlignment.center,
+      spacing: 8,
+      children: [
+        if (verified.isEmpty)
+          Text(summary, style: const TextStyle(color: gray))
+        else
+          Tooltip(
+            message:
+                '${verified.length} 条匹配 · $forwarded 条已转发 · $rejected 条规则拒绝。'
+                '走 DIRECT（直连）时，即使已转发也可能显示本机 IP。',
+            child: Text(summary, style: const TextStyle(color: gray)),
           ),
-          const SizedBox(height: 8),
-          Text(description, style: const TextStyle(color: gray)),
-          if (running) ...[
-            const SizedBox(height: 10),
-            Wrap(
-              spacing: 8,
-              runSpacing: 4,
-              children: [
-                if (!systemMode && activePort != null && activePort != 0)
-                  OutlinedButton.icon(
-                    onPressed: () => copy('127.0.0.1:$activePort'),
-                    icon: const Icon(Icons.copy_rounded, size: 16),
-                    label: const Text('复制默认代理地址'),
-                  ),
-                TextButton(
-                  onPressed: onAddresses,
-                  child: const Text('查看代理地址和出口 IP'),
-                ),
-                FilledButton.tonal(
-                  onPressed: onConnections,
-                  child: const Text('检查规则生效'),
-                ),
-              ],
-            ),
-          ],
-        ],
-      ),
+        TextButton(onPressed: onConnections, child: const Text('检查规则生效')),
+        if (localOnly && activePort != null && activePort != 0)
+          TextButton.icon(
+            onPressed: () => copy('127.0.0.1:$activePort'),
+            icon: const Icon(Icons.copy_rounded, size: 16),
+            label: const Text('复制默认代理地址'),
+          ),
+      ],
     );
   }
+}
+
+class _ExitCheckProgress extends StatelessWidget {
+  const _ExitCheckProgress();
+
+  @override
+  Widget build(BuildContext context) => Semantics(
+    liveRegion: true,
+    child: const Padding(
+      padding: EdgeInsets.symmetric(vertical: 6),
+      child: Row(
+        children: [
+          Icon(Icons.hourglass_top_rounded, size: 16, color: accent),
+          SizedBox(width: 9),
+          Expanded(child: Text('正在检测出口 IP…')),
+        ],
+      ),
+    ),
+  );
 }
 
 class _ExitCheckResult extends StatelessWidget {

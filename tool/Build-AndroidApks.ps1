@@ -2,7 +2,6 @@ param(
     [Parameter(Mandatory)][string] $Gradle,
     [Parameter(Mandatory)][string] $NoticesFile,
     [Parameter(Mandatory)][ValidatePattern('^[a-fA-F0-9]{64}$')][string] $NoticesSha256,
-    [string] $CoreArchive,
     [string] $GradleInitScript,
     [switch] $Offline
 )
@@ -20,12 +19,13 @@ $noticeBytes = [IO.File]::ReadAllBytes($notices.FullName)
 if ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($noticeBytes)) -ine $NoticesSha256) {
     throw 'Android notices do not match the reviewed SHA-256.'
 }
-$noticeAssets = Join-Path $repo "build/android-notice-assets/$([Guid]::NewGuid().ToString('N'))"
+$temporary = Join-Path $repo "build/.tmp/android-build-$([Guid]::NewGuid().ToString('N'))"
+$noticeAssets = Join-Path $temporary 'assets'
 
 $arguments = @('--no-daemon', '--console=plain', '--no-watch-fs', '--max-workers=2',
+    '--project-cache-dir', (Join-Path $temporary 'project-cache'),
     '-Ptarget-platform=android-arm64,android-x64', '-Psplit-per-abi=true',
     "-Proutingstudio-release-notice-assets=$noticeAssets")
-if ($CoreArchive) { $arguments += "-Proutingstudio-release-core=$((Resolve-Path -LiteralPath $CoreArchive).Path)" }
 if ($GradleInitScript) { $arguments += @('--init-script', (Resolve-Path -LiteralPath $GradleInitScript).Path) }
 if ($Offline) { $arguments += '--offline' }
 Push-Location (Join-Path $repo 'android')
@@ -38,5 +38,5 @@ try {
     }
 } finally {
     Pop-Location
-    & (Join-Path $PSScriptRoot 'Recycle-BuildStage.ps1') -Path $noticeAssets
+    & (Join-Path $PSScriptRoot 'Recycle-BuildStage.ps1') -Path $temporary
 }

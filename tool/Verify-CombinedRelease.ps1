@@ -7,8 +7,7 @@ param(
     [Parameter(Mandatory)][ValidatePattern('^[a-fA-F0-9]{64}$')][string] $AndroidSignerSha256,
     [Parameter(Mandatory)][ValidatePattern('^[a-fA-F0-9]{64}$')][string] $NoticesSha256,
     [Parameter(Mandatory)][string] $BuildTools,
-    [Parameter(Mandatory)][string] $ReadElf,
-    [Parameter(Mandatory)][string] $Go
+    [Parameter(Mandatory)][string] $ReadElf
 )
 
 $ErrorActionPreference = 'Stop'
@@ -49,7 +48,7 @@ try {
     & (Join-Path $PSScriptRoot 'Verify-WindowsRelease.ps1') -Directory $windows -InstallerName $plan.WindowsInstaller
     & (Join-Path $PSScriptRoot 'Verify-AndroidRelease.ps1') -Directory $android -VersionName $plan.Version `
         -VersionCode $plan.Build -SignerSha256 $AndroidSignerSha256 -NoticesSha256 $NoticesSha256 `
-        -BuildTools $BuildTools -ReadElf $ReadElf -Go $Go -RejectTestSigner -RequirePublicationNotices
+        -BuildTools $BuildTools -ReadElf $ReadElf -RejectTestSigner -RequirePublicationNotices
     Write-Output "Verified the six reviewed draft assets for $Tag. No release was published."
 } finally {
     & (Join-Path $PSScriptRoot 'Recycle-BuildStage.ps1') -Path $staging

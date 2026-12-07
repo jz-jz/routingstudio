@@ -26,6 +26,8 @@ internal sealed class DesktopWorkspace
     private const string RecoveryMessage = "网络接管资源的恢复尚未确认。请重新打开应用完成安全恢复后再启动代理。";
     private readonly WorkspaceSettings settings;
     private readonly UniVpnCoordinator uniVpn = new();
+    private readonly Dictionary<(string Host, int Port), UniVpnServerIdentity> uniVpnServers = new();
+    private readonly HashSet<(string Host, int Port)> uniVpnServerChecks = new();
     private readonly string workspaceId;
     private readonly string recoveryDirectory;
     private readonly CancellationTokenSource shutdown = new();
@@ -107,6 +109,7 @@ internal sealed class DesktopWorkspace
     internal UniVpnConnectionState UniVpnState(UniVpnGateway gateway) => uniVpn.GetState(gateway);
     internal void SaveUniVpn(UniVpnGateway[] gateways, bool autoImport)
     {
+        gateways = settings.MergeUniVpn(gateways);
         if (Running && !UniVpnGateways.SequenceEqual(gateways))
             throw new InvalidDataException("请先停止代理再更换 UniVPN 账号列表；运行中的规则可以直接热更新。");
         if (uniVpn.HasSessions && !UniVpnGateways.SequenceEqual(gateways))
@@ -122,11 +125,44 @@ internal sealed class DesktopWorkspace
     private UniVpnGateway SavedUniVpn(int index) => index >= 0 && index < UniVpnGateways.Length
         ? UniVpnGateways[index] : throw new InvalidDataException("该 UniVPN 站点已不存在，请重新打开列表。");
 
-    internal void ConnectUniVpn(int index, string secret, string domain, string tlsName)
+    internal void ConnectUniVpn(int index, string secret, string domain, string tlsName, bool onDemand = false)
     {
         UniVpnGateway gateway = SavedUniVpn(index);
         uniVpn.Connect(gateway, secret, string.IsNullOrWhiteSpace(domain) ? gateway.Host : domain.Trim(),
-            string.IsNullOrWhiteSpace(tlsName) ? gateway.Host : tlsName.Trim());
+            string.IsNullOrWhiteSpace(tlsName) ? gateway.Host : tlsName.Trim(), onDemand);
+    }
+
+    internal UniVpnServerIdentity UniVpnServer(UniVpnGateway gateway) => uniVpnServers.GetValueOrDefault((gateway.Host, gateway.Port));
+    internal bool UniVpnCheckingServer(UniVpnGateway gateway) => uniVpnServerChecks.Contains((gateway.Host, gateway.Port));
+
+    internal async Task InspectUniVpn(int index)
+    {
+        UniVpnGateway gateway = SavedUniVpn(index);
+        var key = (gateway.Host, gateway.Port);
+        if (!uniVpnServerChecks.Add(key)) return;
+        try { uniVpnServers[key] = await UniVpnServerProbe.InspectAsync(gateway, shutdown.Token); }
+        catch (OperationCanceledException) when (shutdown.IsCancellationRequested) { }
+        finally
+        {
+            uniVpnServerChecks.Remove(key);
+            Changed?.Invoke();
+        }
+    }
+
+    internal void TrustUniVpnCertificate(int index, string sha256)
+    {
+        UniVpnGateway gateway = SavedUniVpn(index);
+        if (uniVpn.GetState(gateway).status is "armed" or "connecting" or "waitingOtp" or "authenticated" or "disconnecting")
+            throw new InvalidDataException("请先断开此 UniVPN 账号，再确认网关证书。");
+        UniVpnServerIdentity identity = UniVpnServer(gateway);
+        if (identity == null || identity.error != null || identity.protocol == null || sha256 != identity.certificateSha256 ||
+            DateTime.UtcNow < DateTime.Parse(identity.validFrom, null, System.Globalization.DateTimeStyles.RoundtripKind) ||
+            DateTime.UtcNow > DateTime.Parse(identity.validTo, null, System.Globalization.DateTimeStyles.RoundtripKind))
+            throw new InvalidDataException("请重新检查网关，并确认当前有效证书的完整 SHA-256 指纹。");
+        var gateways = UniVpnGateways.ToArray();
+        gateways[index] = gateway with { CertificateSha256 = sha256 };
+        settings.SaveUniVpn(gateways, UniVpnAutoImport);
+        Profile?.SetUniVpn(gateways);
     }
 
     internal void SubmitUniVpnOtp(int index, string code) => uniVpn.SubmitOtp(SavedUniVpn(index), code);
@@ -140,7 +176,7 @@ internal sealed class DesktopWorkspace
         var gateways = UniVpnGateways.ToArray();
         if (index < 0 || index >= gateways.Length)
             throw new InvalidDataException("该 UniVPN 站点已不存在，请重新打开列表。");
-        if (uniVpn.GetState(gateways[index]).status is "connecting" or "waitingOtp" or "authenticated" or "disconnecting")
+        if (uniVpn.GetState(gateways[index]).status is "armed" or "connecting" or "waitingOtp" or "authenticated" or "disconnecting")
             throw new InvalidDataException("请先断开此 UniVPN 账号，再修改用户名。");
         gateways[index] = gateways[index] with { Username = username.Length == 0 ? null : username };
         settings.SaveUniVpn(gateways, UniVpnAutoImport, false);

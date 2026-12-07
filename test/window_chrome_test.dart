@@ -117,6 +117,15 @@ void main() {
     await tester.sendKeyEvent(LogicalKeyboardKey.enter);
     await tester.pumpAndSettle();
     expect(find.text('退出程序'), findsOneWidget);
+    expect(find.text('最大化窗口'), findsOneWidget);
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pumpAndSettle();
+    expect(find.text('退出程序'), findsNothing);
+    expect(calls, ['isMaximized']);
+    // 关闭菜单后焦点返回触发按钮，可再次用键盘打开。
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pumpAndSettle();
+    expect(find.text('退出程序'), findsOneWidget);
     await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
     await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
     await tester.sendKeyEvent(LogicalKeyboardKey.enter);
@@ -124,6 +133,28 @@ void main() {
     expect(calls.last, 'exit');
     expect(tester.takeException(), isNull);
   }, variant: windows);
+
+  testWidgets(
+    'window menu follows native restore state and can hide to tray',
+    (tester) async {
+      await showStudio(tester, const Size(900, 640));
+      await tester.tap(find.byTooltip('窗口菜单'));
+      await tester.pumpAndSettle();
+      await notifyMaximized(tester, true);
+      expect(find.widgetWithText(MenuItemButton, '还原窗口'), findsOneWidget);
+      await tester.tap(find.widgetWithText(MenuItemButton, '还原窗口'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('窗口菜单'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(MenuItemButton, '最小化到托盘'));
+      await tester.pumpAndSettle();
+
+      expect(calls, ['isMaximized', 'toggleMaximize', 'minimize']);
+      expect(find.text('退出程序'), findsNothing);
+      expect(tester.takeException(), isNull);
+    },
+    variant: windows,
+  );
 
   testWidgets('Windows drag regions leave navigation interactive', (
     tester,
