@@ -17,6 +17,7 @@ import java.util.Arrays;
 public final class AndroidTrafficProbe extends Activity {
     private static final String TAG = "RoutingTrafficProbe";
     private static final String EMULATOR_HOST = "10.0.2.2";
+    private static final String IPV6_TEST_HOST = "2001:db8::42";
     private static final String TEST_DOMAIN = "routingstudio-probe.test";
     private static final int TIMEOUT_MS = 3500;
 
@@ -28,7 +29,7 @@ public final class AndroidTrafficProbe extends Activity {
         int port = getIntent().getIntExtra("port", 0);
         if (!"ranchu".equals(android.os.Build.HARDWARE) ||
                 nonce == null || !nonce.matches("[A-Za-z0-9_-]{1,32}") ||
-                (!"tcp".equals(mode) && !"domain".equals(mode) && !"udp".equals(mode)) ||
+                (!"tcp".equals(mode) && !"domain".equals(mode) && !"udp".equals(mode) && !"ipv6".equals(mode)) ||
                 port < 1024 || port > 65535) {
             finish();
             return;
@@ -39,7 +40,11 @@ public final class AndroidTrafficProbe extends Activity {
     private void probe(String mode, String nonce, int port) {
         byte[] challenge = nonce.getBytes(StandardCharsets.US_ASCII);
         try {
-            InetAddress address = InetAddress.getByName("domain".equals(mode) ? TEST_DOMAIN : EMULATOR_HOST);
+            InetAddress address = InetAddress.getByName(switch (mode) {
+                case "domain" -> TEST_DOMAIN;
+                case "ipv6" -> IPV6_TEST_HOST;
+                default -> EMULATOR_HOST;
+            });
             if ("domain".equals(mode) && !address.getHostAddress().startsWith("198.18.")) {
                 Log.i(TAG, nonce + " NOT_FAKE_IP");
                 return;

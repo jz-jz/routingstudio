@@ -15,19 +15,24 @@ internal class VpnProfileStore(context: Context) {
 
     fun previewImport(source: InputStream): ImportPreview {
         val data = readProfile(source)
-        val outlets = MihomoVpnEngine.quickRuleOutlets(data)
-        return ImportPreview(data, outlets.count { it != "DIRECT" && it != "REJECT" })
+        val parsed = AndroidRoutingProfile.parse(data)
+        return ImportPreview(data, parsed.proxies.size)
     }
 
     fun confirmImport(preview: ImportPreview) = write(preview.data)
 
     data class ImportPreview(val data: ByteArray, val outlets: Int)
 
-    fun quickRuleOutlets(): List<String> = MihomoVpnEngine.quickRuleOutlets(read())
+    fun quickRuleOutlets(): List<String> = AndroidRoutingProfile.parse(read()).outlets
 
     fun prependQuickRule(app: String, domain: String, outlet: String) {
         val previous = read()
-        val updated = MihomoVpnEngine.prependQuickRule(previous, app, domain, outlet)
+        val parsed = AndroidRoutingProfile.parse(previous)
+        val updated = try {
+            parsed.prepend(app, domain, outlet)
+        } catch (failure: IllegalArgumentException) {
+            throw QuickRuleRejected(failure)
+        }
         if (!previous.contentEquals(updated)) write(updated)
     }
 
@@ -60,3 +65,5 @@ internal class VpnProfileStore(context: Context) {
         }
     }
 }
+
+internal class QuickRuleRejected(cause: IllegalArgumentException) : Exception(cause)

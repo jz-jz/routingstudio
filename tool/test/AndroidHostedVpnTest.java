@@ -1,0 +1,187 @@
+package com.routingstudio.testprobe;
+
+import android.app.Activity;
+import android.app.Instrumentation;
+import android.content.Context;
+import android.content.Intent;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.Parcel;
+import android.os.ParcelFileDescriptor;
+import android.os.ResultReceiver;
+import android.os.SystemClock;
+
+import java.io.File;
+import java.io.FileOutputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.UUID;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
+
+public final class AndroidHostedVpnTest extends Instrumentation {
+    private static final String APP = "com.routingstudio.routing_studio";
+    private static final String SELECTED = "com.routingstudio.testprobe.selected";
+    private static final String ALTERNATE = "com.routingstudio.testprobe.alternate";
+    private static final String EXCLUDED = "com.routingstudio.testprobe.excluded";
+    private final LinkedBlockingQueue<String> status = new LinkedBlockingQueue<>();
+
+    @Override
+    public void onCreate(Bundle arguments) {
+        super.onCreate(arguments);
+        start();
+    }
+
+    @Override
+    public void onStart() {
+        Bundle result = new Bundle();
+        try {
+            Context context = getTargetContext();
+            Intent launcher = context.getPackageManager().getLaunchIntentForPackage(APP);
+            if (launcher == null) throw new AssertionError("No production launcher");
+            launcher.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivitySync(launcher);
+            try (FileOutputStream profile = new FileOutputStream(new File(
+                    context.getNoBackupFilesDir(), "routing-vpn-profile.yml"))) {
+                profile.write(PROFILE.getBytes(StandardCharsets.UTF_8));
+            }
+
+            probe("baseline", SELECTED, "tcp", 17280, true);
+            ResultReceiver receiver = new ResultReceiver(new Handler(Looper.getMainLooper())) {
+                @Override
+                protected void onReceiveResult(int resultCode, Bundle data) {
+                    status.add(data.getString("state"));
+                }
+            };
+            // 独立 VPN 进程没有 instrumentation 的类加载器，只传系统 ResultReceiver 的 Binder 代理。
+            Parcel parcel = Parcel.obtain();
+            ResultReceiver remoteReceiver;
+            try {
+                receiver.writeToParcel(parcel, 0);
+                parcel.setDataPosition(0);
+                remoteReceiver = ResultReceiver.CREATOR.createFromParcel(parcel);
+            } finally {
+                parcel.recycle();
+            }
+            context.startForegroundService(service("START")
+                    .putStringArrayListExtra("packages", new ArrayList<>(List.of(SELECTED, ALTERNATE)))
+                    .putExtra("status", remoteReceiver));
+            expectState("connected");
+            probe("direct", SELECTED, "tcp", 17280, true);
+            probe("http", SELECTED, "domain", 18281, true);
+            probe("alternate-owner", ALTERNATE, "domain", 18281, true);
+            probe("socks5", SELECTED, "domain", 18282, true);
+            probe("https", SELECTED, "domain", 18283, true);
+            probe("untrusted-https", SELECTED, "domain", 18284, false);
+            probe("wrong-https-host", SELECTED, "domain", 18287, false);
+            probe("ipv6", SELECTED, "ipv6", 18289, true);
+            probe("proxy-rejected", SELECTED, "tcp", 17286, false);
+            probe("blocked", SELECTED, "tcp", 17285, false);
+            probe("unselected", EXCLUDED, "tcp", 17285, true);
+            probe("blocked-udp", SELECTED, "udp", 17288, false);
+            probe("unselected-udp", EXCLUDED, "udp", 17288, true);
+            context.startService(service("STOP"));
+            expectState("stopped");
+            probe("disconnected", SELECTED, "tcp", 17285, true);
+            result.putString("routingstudio_hosted_vpn", "passed");
+            finish(Activity.RESULT_OK, result);
+        } catch (Exception | AssertionError failure) {
+            result.putString("routingstudio_hosted_vpn", failure.toString());
+            finish(Activity.RESULT_CANCELED, result);
+        }
+    }
+
+    private void expectState(String expected) throws InterruptedException {
+        for (int i = 0; i < 4; ++i) {
+            String actual = status.poll(12, TimeUnit.SECONDS);
+            if (expected.equals(actual)) return;
+            if (!"starting".equals(actual) && !"stopping".equals(actual)) {
+                throw new AssertionError("Expected " + expected + " but got " + actual);
+            }
+        }
+        throw new AssertionError("No " + expected + " status");
+    }
+
+    private Intent service(String action) {
+        return new Intent(APP + ".vpn." + action).setClassName(APP, APP + ".RoutingVpnService");
+    }
+
+    private void probe(String name, String app, String mode, int port, boolean success) throws Exception {
+        String challenge = UUID.randomUUID().toString().replace("-", "");
+        String start = shell("am start -W -n " + app + "/com.routingstudio.testprobe.AndroidTrafficProbe"
+                + " --es mode " + mode + " --ei port " + port + " --es nonce " + challenge);
+        if (start.contains("Error") || start.contains("Exception")) throw new AssertionError(start);
+        long until = SystemClock.elapsedRealtime() + 8_000;
+        while (SystemClock.elapsedRealtime() < until) {
+            String logs = shell("logcat -d -s RoutingTrafficProbe:I '*:S'");
+            for (String line : logs.split("\n")) {
+                int index = line.indexOf(challenge);
+                if (index < 0) continue;
+                String outcome = line.substring(index + challenge.length()).trim();
+                if (success ? outcome.equals("ECHO") : outcome.startsWith("IO_")) {
+                    sendStatus(0, message("vpn_case", name + " " + challenge));
+                    return;
+                }
+                throw new AssertionError(name + ": " + outcome);
+            }
+            SystemClock.sleep(100);
+        }
+        throw new AssertionError(name + ": no result from separate app UID");
+    }
+
+    private String shell(String command) {
+        try (ParcelFileDescriptor.AutoCloseInputStream input = new ParcelFileDescriptor.AutoCloseInputStream(
+                getUiAutomation().executeShellCommand(command))) {
+            return new String(input.readAllBytes(), StandardCharsets.UTF_8);
+        } catch (java.io.IOException failure) {
+            throw new AssertionError(failure);
+        }
+    }
+
+    private static Bundle message(String key, String value) {
+        Bundle result = new Bundle();
+        result.putString(key, value);
+        return result;
+    }
+
+    private static final String PROFILE = """
+            proxies:
+              - name: HostedHttp
+                type: http
+                server: 10.0.2.2
+                port: 17281
+                username: fixture
+                password: fixture-token
+              - name: HostedSocks
+                type: socks5
+                server: 10.0.2.2
+                port: 17282
+                username: fixture
+                password: fixture-token
+              - name: HostedHttps
+                type: https
+                server: 10.0.2.2
+                port: 17283
+              - name: UntrustedHttps
+                type: https
+                server: 10.0.2.2
+                port: 17284
+              - name: WrongHostHttps
+                type: https
+                server: 10.0.2.2
+                port: 17287
+            rules:
+              - 'AND,((PROCESS-NAME,com.routingstudio.testprobe.selected),(IP-CIDR,10.0.2.2/32,no-resolve),(DST-PORT,17280)),DIRECT'
+              - 'AND,((PROCESS-NAME,com.routingstudio.testprobe.selected),(DOMAIN,routingstudio-probe.test),(DST-PORT,18281)),HostedHttp'
+              - 'AND,((PROCESS-NAME,com.routingstudio.testprobe.alternate),(DOMAIN,routingstudio-probe.test),(DST-PORT,18281)),HostedSocks'
+              - 'AND,((DOMAIN,routingstudio-probe.test),(DST-PORT,18282)),HostedSocks'
+              - 'AND,((DOMAIN,routingstudio-probe.test),(DST-PORT,18283)),HostedHttps'
+              - 'AND,((DOMAIN,routingstudio-probe.test),(DST-PORT,18284)),UntrustedHttps'
+              - 'AND,((DOMAIN,routingstudio-probe.test),(DST-PORT,18287)),WrongHostHttps'
+              - 'AND,((IP-CIDR6,2001:db8::42/128,no-resolve),(DST-PORT,18289)),HostedHttp'
+              - 'AND,((IP-CIDR,10.0.2.2/32,no-resolve),(DST-PORT,17286)),HostedHttp'
+              - MATCH,REJECT
+            """;
+}

@@ -21,6 +21,7 @@ internal static class DesktopLifecycleTest
         SynchronizationContext.SetSynchronizationContext(context);
         try
         {
+            VerifyUniVpnImportPreservesTrust();
             VerifyStartupCancellation(context, deadline.Token);
             VerifyUnpublishedPacketCancellation(context, deadline.Token);
             VerifyStop(context, null, deadline.Token);
@@ -29,6 +30,21 @@ internal static class DesktopLifecycleTest
         }
         finally { SynchronizationContext.SetSynchronizationContext(previous); }
     });
+
+    private static void VerifyUniVpnImportPreservesTrust()
+    {
+        string path = Path.Combine(AppContext.BaseDirectory, "univpn-import-settings.json");
+        string pin = new string('A', 64);
+        var saved = new WorkspaceSettings(path, false);
+        saved.SaveUniVpn([new("vpn.example.com", 443, "fixture-user", pin)], true);
+        // 再次自动发现只提供站点，不能抹掉已核对的证书或手填用户名。
+        saved.SaveUniVpn([new("vpn.example.com", 443)], true);
+        var reopened = new WorkspaceSettings(path);
+        Check(reopened.UniVpnGateways is [{ Username: "fixture-user" }] &&
+            reopened.UniVpnGateways[0].CertificateSha256 == pin, "重复导入保留账号与该站点的证书固定");
+        reopened.SaveUniVpn([new("other.example.com", 443, "fixture-user")], true);
+        Check(reopened.UniVpnGateways[0].CertificateSha256 == null, "证书固定不能继承到另一个网关");
+    }
 
     private static void VerifyStartupCancellation(LoopContext context, CancellationToken cancellation)
     {

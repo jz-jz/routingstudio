@@ -5,6 +5,8 @@ fun main() {
     testTunnelSession()
     testVpnServiceLifecycle()
     testUniVpnSite()
+    checkAndroidTunPacketsAndDns()
+    checkAndroidProxyRejection()
 }
 
 private fun testTunnelScope() {

@@ -155,6 +155,7 @@ class _RuntimeBar extends StatelessWidget {
     required this.action,
     this.profile,
     this.addresses,
+    this.issue,
   });
   final bool narrow;
   final bool running;
@@ -162,6 +163,7 @@ class _RuntimeBar extends StatelessWidget {
   final String? profile;
   final Widget action;
   final VoidCallback? addresses;
+  final String? issue;
 
   @override
   Widget build(BuildContext context) {
@@ -170,7 +172,7 @@ class _RuntimeBar extends StatelessWidget {
       width: 7,
       height: 7,
       decoration: BoxDecoration(
-        color: running ? green : gray,
+        color: issue != null ? caution : (running ? green : gray),
         shape: BoxShape.circle,
       ),
     );
@@ -178,10 +180,10 @@ class _RuntimeBar extends StatelessWidget {
       liveRegion: true,
       child: Text(
         status,
-        maxLines: 1,
+        maxLines: 2,
         overflow: TextOverflow.ellipsis,
         style: TextStyle(
-          color: running ? green : ink,
+          color: issue != null ? caution : (running ? green : ink),
           fontWeight: FontWeight.w700,
         ),
       ),
@@ -196,8 +198,11 @@ class _RuntimeBar extends StatelessWidget {
           horizontal: narrow ? 17 : 34,
           vertical: 7,
         ),
-        child: stacked
-            ? Column(
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            if (stacked)
+              Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
                   Row(
@@ -211,7 +216,8 @@ class _RuntimeBar extends StatelessWidget {
                   Align(alignment: Alignment.centerRight, child: action),
                 ],
               )
-            : Row(
+            else
+              Row(
                 children: [
                   indicator,
                   const SizedBox(width: 8),
@@ -251,6 +257,12 @@ class _RuntimeBar extends StatelessWidget {
                   action,
                 ],
               ),
+            if (issue case final message?) ...[
+              const SizedBox(height: 6),
+              _Notice(message, warning: true),
+            ],
+          ],
+        ),
       ),
     );
   }
@@ -558,7 +570,9 @@ class _Notice extends StatelessWidget {
         child: Row(
           children: [
             Icon(
-              warning ? Icons.info_outline_rounded : Icons.info_outline_rounded,
+              warning
+                  ? Icons.error_outline_rounded
+                  : Icons.info_outline_rounded,
               size: 17,
               color: warning ? caution : accent,
             ),
@@ -573,6 +587,30 @@ class _Notice extends StatelessWidget {
         ),
       ),
     ),
+  );
+}
+
+class _HelpDetails extends StatelessWidget {
+  const _HelpDetails({required this.title, required this.message});
+  final String title;
+  final String message;
+
+  @override
+  Widget build(BuildContext context) => ExpansionTile(
+    key: PageStorageKey(title),
+    tilePadding: EdgeInsets.zero,
+    childrenPadding: const EdgeInsets.only(left: 32, bottom: 8),
+    controlAffinity: ListTileControlAffinity.leading,
+    expandedCrossAxisAlignment: CrossAxisAlignment.stretch,
+    minTileHeight: 36,
+    shape: const Border(),
+    collapsedShape: const Border(),
+    iconColor: accent,
+    collapsedIconColor: gray,
+    title: Text(title, style: const TextStyle(fontSize: 13, color: gray)),
+    children: [
+      Text(message, style: const TextStyle(fontSize: 13, color: gray)),
+    ],
   );
 }
 

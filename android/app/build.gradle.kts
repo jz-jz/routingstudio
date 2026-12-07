@@ -9,7 +9,7 @@ val appVersion = Regex("""(?m)^version:[ \t]*(\d+\.\d+\.\d+)\+(\d+)[ \t]*\r?$"""
     .find(providers.fileContents(rootProject.layout.projectDirectory.file("../pubspec.yaml")).asText.get())
     ?: error("Expected a version and build number in pubspec.yaml.")
 val releaseNoticeAssets = providers.gradleProperty("routingstudio-release-notice-assets")
-val releaseCorePath = providers.gradleProperty("routingstudio-release-core")
+val debugTlsFixture = providers.gradleProperty("routingstudio-ci-tls-fixture")
 
 android {
     namespace = "com.routingstudio.routing_studio"
@@ -32,10 +32,15 @@ android {
         }
     }
 
-    sourceSets.getByName("main").java.srcDir(rootProject.file("engines/mihomo/android"))
-
     packaging {
         jniLibs.useLegacyPackaging = true
+    }
+
+    debugTlsFixture.orNull?.let { location ->
+        sourceSets.getByName("debug").apply {
+            manifest.srcFile(rootProject.file("$location/AndroidManifest.xml"))
+            res.srcDir(rootProject.file("$location/res"))
+        }
     }
 }
 
@@ -51,21 +56,6 @@ kotlin {
     compilerOptions {
         jvmTarget = org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17
     }
-}
-
-fun routingCore(variant: String) = files(providers.provider {
-    val path = if (variant == "release") releaseCorePath.orNull else null
-    rootProject.file(path ?: "../build/routingstudio-mihomo-$variant.aar").also { artifact ->
-        check(artifact.isFile) {
-            "Missing ${artifact.name}. Build the matching Android core first (see README)."
-        }
-    }
-})
-
-dependencies {
-    debugImplementation(routingCore("dev"))
-    add("profileImplementation", routingCore("dev"))
-    releaseImplementation(routingCore("release"))
 }
 
 flutter {

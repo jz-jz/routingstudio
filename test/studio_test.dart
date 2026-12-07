@@ -109,6 +109,31 @@ void main() {
     await tester.pumpAndSettle();
   }
 
+  testWidgets(
+    'captures the desktop window menu offscreen',
+    (tester) async {
+      const channel = MethodChannel('routingstudio/window_chrome');
+      final messenger = tester.binding.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(
+        channel,
+        (call) async => call.method == 'isMaximized' ? true : null,
+      );
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      final oldDisableShadows = debugDisableShadows;
+      if (previews != null) debugDisableShadows = false;
+      try {
+        await show(tester, sample('ready'));
+        await tester.tap(find.byTooltip('窗口菜单'));
+        await tester.pumpAndSettle();
+        expect(find.text('退出程序'), findsOneWidget);
+        await preview(tester, '12-window-menu');
+      } finally {
+        debugDisableShadows = oldDisableShadows;
+      }
+    },
+    variant: TargetPlatformVariant({TargetPlatform.windows}),
+  );
+
   testWidgets('imported subscription and read-only rules remain visible', (
     tester,
   ) async {
@@ -227,7 +252,7 @@ void main() {
   ) async {
     final state = sample('running')..['records'] = <Json>[];
     await show(tester, state);
-    expect(find.text('代理已启动，等待应用流量'), findsOneWidget);
+    expect(find.text('等待应用流量'), findsOneWidget);
     expect(find.text('已观察到规则命中'), findsNothing);
     state['records'] = [
       {
@@ -240,7 +265,17 @@ void main() {
     ];
     await show(tester, state);
     expect(find.text('已观察到规则命中'), findsOneWidget);
-    expect(find.textContaining('即使已转发也可能显示本机 IP'), findsOneWidget);
+    expect(
+      tester
+          .widget<Tooltip>(
+            find.ancestor(
+              of: find.text('已观察到规则命中'),
+              matching: find.byType(Tooltip),
+            ),
+          )
+          .message,
+      contains('即使已转发也可能显示本机 IP'),
+    );
     await tester.tap(find.text('检查规则生效'));
     await tester.pumpAndSettle();
     expect(find.text('命中：域名后缀 · example.com'), findsOneWidget);
@@ -366,7 +401,6 @@ void main() {
       ..['warning'] = true;
     await show(tester, state);
     expect(find.text('规则待恢复'), findsOneWidget);
-    expect(find.text('先恢复已保存的规则'), findsOneWidget);
     expect(find.text(state['rulesRestoreIssue'] as String), findsOneWidget);
     expect(
       tester
@@ -381,6 +415,10 @@ void main() {
       isNotNull,
     );
     expect(find.text('启动代理'), findsNothing);
+    await tester.tap(find.byKey(const ValueKey('nav-1')));
+    await tester.pumpAndSettle();
+    expect(find.text(state['rulesRestoreIssue'] as String), findsOneWidget);
+    expect(find.text('规则待恢复'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 
@@ -637,7 +675,8 @@ void main() {
     );
     expect(find.text('选择核心'), findsNothing);
     expect(find.text('分流与接入'), findsOneWidget);
-    expect(find.textContaining('尚未确认系统流量进入本应用'), findsOneWidget);
+    expect(find.text('本地入口已运行'), findsOneWidget);
+    expect(find.text('系统分流中'), findsNothing);
     await tester.ensureVisible(find.text('确认导入'));
     await tester.tap(find.text('确认导入'));
     await tester.pumpAndSettle();
@@ -870,9 +909,15 @@ void main() {
       );
 
       await showAddresses();
-      expect(find.textContaining('目标应用需填写代理地址'), findsOneWidget);
+      expect(find.text('本地入口已运行'), findsOneWidget);
+      expect(find.textContaining('api.ipify.org'), findsNothing);
+      await tester.tap(find.text('出口检测与第三方服务'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('api.ipify.org'), findsOneWidget);
       expect(find.textContaining('实际使用的规则和出口可在「连接」核对'), findsOneWidget);
       expect(find.textContaining('DIRECT（直连）'), findsOneWidget);
+      await tester.tap(find.text('出口检测与第三方服务'));
+      await tester.pumpAndSettle();
       final defaultCheck = find.byKey(const ValueKey('check-exit-default'));
       final appCheck = find.byKey(const ValueKey('check-exit-mstsc.exe'));
       for (final button in [defaultCheck, appCheck]) {
@@ -1014,10 +1059,7 @@ void main() {
     }
     final status = tester.renderObject<RenderParagraph>(find.text('代理已停止'));
     expect(status.didExceedMaxLines, isFalse);
-    expect(
-      tester.getSize(find.textContaining('原始配置保持不变')).width,
-      greaterThan(250),
-    );
+    expect(tester.getSize(find.text('管理配置、出口和流量接入。')).width, greaterThan(250));
     await preview(tester, '09-large-text-configuration');
   });
 
@@ -1275,10 +1317,102 @@ void main() {
     },
   );
 
+  testWidgets('validation success is brief and does not replay on polling', (
+    tester,
+  ) async {
+    final ready = sample('ready')..['validated'] = true;
+    final checking = {
+      ...ready,
+      'validated': false,
+      'busy': true,
+      'status': '正在校验',
+    };
+    await show(
+      tester,
+      ready,
+      page: 3,
+      command: (name, [args = const {}]) async {
+        expect(name, 'validate');
+        ready
+          ..clear()
+          ..addAll(checking);
+        return null;
+      },
+    );
+    expect(find.text('配置校验通过。'), findsNothing);
+    await tester.tap(find.text('校验配置'));
+    await tester.pumpAndSettle();
+    expect(find.text('正在校验'), findsOneWidget);
+    expect(find.text('配置校验通过。'), findsNothing);
+
+    final validated = {...checking, 'busy': false, 'validated': true};
+    await show(tester, validated, page: 3);
+    expect(find.widgetWithText(SnackBar, '配置校验通过。'), findsOneWidget);
+    await tester.pump(const Duration(seconds: 3));
+    await tester.pumpAndSettle();
+    await show(tester, {...validated}, page: 3);
+    expect(find.text('配置校验通过。'), findsNothing);
+  });
+
+  testWidgets(
+    'profile blocker stays next to the profile and remains visible elsewhere',
+    (tester) async {
+      const problem = '配置无法启动：出口类型不受支持。';
+      final invalid = sample('ready')
+        ..addAll({
+          'issue': problem,
+          'warning': true,
+          'message': problem,
+          'canStart': false,
+        });
+      await show(tester, invalid, page: 3);
+      expect(find.text(problem), findsOneWidget);
+      expect(find.text('配置待修复'), findsOneWidget);
+      expect(
+        tester
+            .widget<OutlinedButton>(find.widgetWithText(OutlinedButton, '校验配置'))
+            .onPressed,
+        isNull,
+      );
+      await tester.tap(find.byKey(const ValueKey('nav-1')));
+      await tester.pumpAndSettle();
+      expect(find.text(problem), findsOneWidget);
+      expect(find.text('启动代理'), findsNothing);
+      expect(find.byType(SnackBar), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'startup failure stays visible when the same snapshot is polled',
+    (tester) async {
+      const problem = '系统接入自检失败，未启动代理。';
+      final state = sample('ready');
+      await show(
+        tester,
+        state,
+        command: (name, [args = const {}]) async {
+          expect(name, 'start');
+          state.addAll({'warning': true, 'message': problem});
+          return problem;
+        },
+      );
+      await tester.tap(find.byKey(const ValueKey('runtime')));
+      await tester.pumpAndSettle();
+      expect(find.text(problem), findsOneWidget);
+      await show(tester, {...state});
+      await tester.pump(const Duration(seconds: 3));
+      expect(find.text(problem), findsOneWidget);
+      expect(find.byType(SnackBar), findsNothing);
+    },
+  );
+
   testWidgets('系统分流引导与恢复失败状态分别展示', (tester) async {
     final state = sample('ready')
       ..['capture'] = {'mode': 'tun', 'active': false};
     await show(tester, state);
+    expect(find.textContaining('启动系统分流 → 在目标应用访问'), findsNothing);
+    await tester.tap(find.text('如何检查规则生效'));
+    await tester.pumpAndSettle();
     expect(find.textContaining('启动系统分流 → 在目标应用访问'), findsOneWidget);
     expect(find.textContaining('在应用中填入代理地址'), findsNothing);
 
@@ -1288,17 +1422,21 @@ void main() {
       ..['records'] = [];
     await show(tester, state);
     expect(find.text('系统分流中'), findsOneWidget);
-    expect(find.textContaining('请在目标应用重新发起连接'), findsOneWidget);
+    expect(find.text('等待应用流量'), findsOneWidget);
     expect(find.text('复制默认代理地址'), findsNothing);
     await preview(tester, '10-system-routing-feedback');
 
     state
       ..['running'] = false
       ..['recoveryIssue'] = '网络恢复未确认，请重新打开应用检查。'
+      ..['message'] = '网络恢复未确认，请重新打开应用检查。'
+      ..['warning'] = true
       ..['canStart'] = false;
     await show(tester, state);
-    expect(find.text('网络恢复待确认'), findsWidgets);
-    expect(find.textContaining('网络恢复未确认'), findsWidgets);
+    expect(find.text('网络恢复待确认'), findsOneWidget);
+    expect(find.textContaining('网络恢复未确认'), findsOneWidget);
+    expect(find.byKey(const ValueKey('runtime')), findsNothing);
+    expect(find.byType(SnackBar), findsNothing);
     expect(tester.takeException(), isNull);
     await preview(tester, '11-recovery-status');
   });

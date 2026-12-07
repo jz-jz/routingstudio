@@ -9,8 +9,7 @@ param(
     [Parameter(Mandatory)][ValidatePattern('^[a-fA-F0-9]{64}$')][string] $NoticesSha256,
     [Parameter(Mandatory)][string] $BuildTools,
     [Parameter(Mandatory)][string] $JavaHome,
-    [Parameter(Mandatory)][string] $ReadElf,
-    [Parameter(Mandatory)][string] $Go
+    [Parameter(Mandatory)][string] $ReadElf
 )
 
 $ErrorActionPreference = 'Stop'
@@ -45,6 +44,7 @@ $packages = @(
 )
 $previousJavaHome = $env:JAVA_HOME
 $env:JAVA_HOME = $jdk
+$staging = Join-Path $repo "build/.tmp/android-stage-$([Guid]::NewGuid().ToString('N'))"
 
 try {
     Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -81,8 +81,7 @@ try {
         }
     } finally { $certificate.Dispose() }
 
-    $pendingName = ".android-release-unverified-$([Guid]::NewGuid().ToString('N'))"
-    $pending = [IO.Directory]::CreateDirectory((Join-Path $parent.FullName $pendingName)).FullName
+    $pending = [IO.Directory]::CreateDirectory((Join-Path $staging 'apks')).FullName
     $keyPass = @()
     if ($env:ROUTINGSTUDIO_ANDROID_KEY_PASSWORD) {
         $keyPass = @('--key-pass', 'env:ROUTINGSTUDIO_ANDROID_KEY_PASSWORD')
@@ -99,10 +98,15 @@ try {
 
     & (Join-Path $PSScriptRoot 'Verify-AndroidRelease.ps1') -Directory $pending -VersionName $versionName `
         -VersionCode $versionCode -SignerSha256 $SignerSha256 -NoticesSha256 $NoticesSha256 `
-        -BuildTools $tools -ReadElf $ReadElf -Go $Go
-    if ([IO.Path]::GetDirectoryName($pending) -ne $parent.FullName -or
+        -BuildTools $tools -ReadElf $ReadElf
+    if ([IO.Path]::GetDirectoryName($pending) -ne $staging -or
         [IO.Path]::GetDirectoryName($output) -ne $parent.FullName) {
-        throw 'Release staging paths escaped the requested parent directory.'
+        throw 'Release staging paths escaped the build or requested output directory.'
+    }
+    for ($node = Get-Item -LiteralPath $pending -Force; $node.FullName -ine $repo; $node = $node.Parent) {
+        if ($node.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            throw 'Release staging must not pass through a directory link.'
+        }
     }
     [IO.Directory]::Move($pending, $output)
     Write-Output $output
@@ -111,4 +115,5 @@ try {
         if ($package.Stream) { $package.Stream.Dispose() }
     }
     $env:JAVA_HOME = $previousJavaHome
+    & (Join-Path $PSScriptRoot 'Recycle-BuildStage.ps1') -Path $staging
 }

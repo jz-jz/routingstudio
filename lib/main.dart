@@ -59,7 +59,9 @@ class _RoutingStudioState extends State<RoutingStudio> {
               .cast<Json>()
               .any(
                 (gateway) =>
+                    gateway['checkingServer'] == true ||
                     switch ((gateway['connection'] as Json?)?['status']) {
+                      'armed' ||
                       'connecting' ||
                       'waitingOtp' ||
                       'authenticated' ||

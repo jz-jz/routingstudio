@@ -129,26 +129,34 @@ internal sealed class SystemCaptureSession : IAsyncDisposable
         return Process.Start(info) ?? throw new IOException("无法启动系统代理恢复监护进程。");
     }
 
-    private (UniVpnSession Session, NativeTunCapture Target) FindSession(NativeRouteDecision decision,
+    private async Task<(UniVpnSession Session, NativeTunCapture Target)> FindSessionAsync(NativeRouteDecision decision,
         CancellationToken cancellation)
     {
-        if (!gateways.TryGetValue(decision.Outlet, out UniVpnGateway gateway) ||
-            !accounts.TryGetAuthenticatedSession(gateway, out UniVpnSession session))
-            throw new InvalidDataException("所选 UniVPN 账号未连接，请在已保存账号中输入密码完成认证。");
+        if (!gateways.TryGetValue(decision.Outlet, out UniVpnGateway gateway))
+            throw new InvalidDataException("所选 UniVPN 账号已不存在。");
+        Task<UniVpnSession> opening;
         lock (lifecycle)
         {
-            cancellation.ThrowIfCancellationRequested();
-            if (!active || lifetime.IsCancellationRequested || capture is not { } target || target.Completion.IsCompleted)
-                throw new IOException("系统流量接入未就绪，不能绑定新的 UniVPN 出口。");
+            RequireActiveCapture(cancellation);
+            opening = accounts.EnsureConnectedAsync(gateway, cancellation);
+        }
+        UniVpnSession session = await opening.ConfigureAwait(false);
+        if (session == null)
+            throw new InvalidDataException(accounts.GetState(gateway).error ??
+                "所选 UniVPN 账号未连接，请在已保存账号中输入密码完成认证。");
+
+        lock (lifecycle)
+        {
+            NativeTunCapture target = RequireActiveCapture(cancellation);
             if (!attachments.TryGetValue(session, out var worker))
             {
                 try
                 {
-                    worker = outlets.Attach(session, (packet, token) => new ValueTask(target.InjectAsync(packet, token)));
+                    worker = outlets.Attach(session, (packet, token) => InjectUniVpnAsync(session, target, packet, token));
                 }
                 catch (IOException error) { worker = Task.FromResult<Exception>(error); }
                 attachments.Add(session, worker);
-                _ = ObserveOutletAsync(worker);
+                _ = ObserveOutletAsync(session, worker);
             }
             if (worker.IsCompleted)
                 throw new IOException("此 UniVPN 会话的出口已停止，请重新连接此账号。");
@@ -156,22 +164,64 @@ internal sealed class SystemCaptureSession : IAsyncDisposable
         }
     }
 
-    private async Task ObserveOutletAsync(Task<Exception> worker)
+    private NativeTunCapture RequireActiveCapture(CancellationToken cancellation)
+    {
+        cancellation.ThrowIfCancellationRequested();
+        if (!active || capture.Completion.IsCompleted)
+            throw new IOException("系统流量接入未就绪，不能绑定新的 UniVPN 出口。");
+        return capture;
+    }
+
+    private async ValueTask InjectUniVpnAsync(UniVpnSession session, NativeTunCapture target,
+        ReadOnlyMemory<byte> packet, CancellationToken cancellation)
+    {
+        if (!accounts.TryBeginTraffic(session)) return;
+        bool received = false;
+        try
+        {
+            await target.InjectAsync(packet, cancellation).ConfigureAwait(false);
+            received = true;
+        }
+        finally
+        {
+            accounts.EndTraffic(session, received);
+        }
+    }
+
+    private async Task SendUniVpnAsync(UniVpnSession session, ReadOnlyMemory<byte> packet, CancellationToken cancellation)
+    {
+        if (!accounts.TryBeginTraffic(session))
+            throw new UniVpnFlowException("此 UniVPN 会话已停止。");
+        bool sent = false;
+        try
+        {
+            await outlets.SendAsync(session, packet, cancellation).ConfigureAwait(false);
+            sent = true;
+        }
+        finally
+        {
+            accounts.EndTraffic(session, sent);
+        }
+    }
+
+    private async Task ObserveOutletAsync(UniVpnSession session, Task<Exception> worker)
     {
         Exception failure;
         try { failure = await worker.ConfigureAwait(false); }
         catch (Exception error) { failure = error; }
         if (failure != null &&
+            !(session.Completion.IsCompletedSuccessfully &&
+                session.Completion.Result is ObjectDisposedException { ObjectName: nameof(UniVpnSession) }) &&
             !(lifetime.IsCancellationRequested && failure is OperationCanceledException or ObjectDisposedException))
             outletLogs.Enqueue(new RuntimeLog(DateTime.Now.ToString("HH:mm:ss"), "warning", "UniVPN 出口",
                 "一个 UniVPN 会话的出口已停止，仅影响使用此会话的连接。"));
     }
 
-    private Task<Stream> ConnectUniVpnAsync(NativeRouteDecision decision, ProxyRequest request, CancellationToken cancellation)
+    private async Task<Stream> ConnectUniVpnAsync(NativeRouteDecision decision, ProxyRequest request, CancellationToken cancellation)
     {
-        var (session, target) = FindSession(decision, cancellation);
-        return outlets.ConnectAsync(session, request.OriginalAddress?.ToString() ?? request.Host,
-            request.Port, target.Address4, cancellation);
+        var (session, target) = await FindSessionAsync(decision, cancellation).ConfigureAwait(false);
+        return await outlets.ConnectAsync(session, request.OriginalAddress?.ToString() ?? request.Host,
+            request.Port, target.Address4, cancellation).ConfigureAwait(false);
     }
 
     private async Task<bool> RouteRawAsync(ReadOnlyMemory<byte> packet, ProxyRequest request, CancellationToken cancellation)
@@ -184,7 +234,7 @@ internal sealed class SystemCaptureSession : IAsyncDisposable
         if (outlets.TryGetForcedSession(info, out UniVpnSession session) ||
             outlets.TryGetOriginalSession(info, out session))
         {
-            if (session != null) await outlets.SendAsync(session, packet, cancellation).ConfigureAwait(false);
+            if (session != null) await SendUniVpnAsync(session, packet, cancellation).ConfigureAwait(false);
             return true;
         }
         // 普通 TCP 先交给透明监听器恢复域名并匹配规则，再以强制 socket 接入 UniVPN。
@@ -195,7 +245,8 @@ internal sealed class SystemCaptureSession : IAsyncDisposable
         if (!engine.IsUniVpn(decision)) return false;
         if (info.IpVersion != 4)
             throw new InvalidDataException("当前 UniVPN 协议仅支持 IPv4，已拒绝此 IPv6 流量。");
-        await outlets.SendAsync(FindSession(decision, cancellation).Session, packet, cancellation).ConfigureAwait(false);
+        (session, _) = await FindSessionAsync(decision, cancellation).ConfigureAwait(false);
+        await SendUniVpnAsync(session, packet, cancellation).ConfigureAwait(false);
         return true;
     }
 
@@ -214,6 +265,7 @@ internal sealed class SystemCaptureSession : IAsyncDisposable
         cleanup.Try(lifetime.Cancel);
         cleanup.Try(() => engine.UniVpnConnect = null);
         cleanup.Try(() => guardian?.RestoreProxy());
+        await cleanup.TryAsync(accounts.StopAsync).ConfigureAwait(false);
         await cleanup.TryAsync(() => outlets.DisposeAsync().AsTask()).ConfigureAwait(false);
         bool tunStopped = capture == null ? !captureRecoveryUncertain :
             await cleanup.TryAsync(() => capture.DisposeAsync().AsTask()).ConfigureAwait(false);

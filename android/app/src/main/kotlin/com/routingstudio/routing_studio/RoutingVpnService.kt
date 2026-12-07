@@ -20,7 +20,8 @@ import android.os.Messenger
 import android.os.Process
 import android.os.RemoteException
 import android.os.ResultReceiver
-import java.io.File
+import android.os.SystemClock
+import android.provider.Settings
 import java.util.concurrent.Executors
 
 class RoutingVpnService : VpnService() {
@@ -89,19 +90,18 @@ class RoutingVpnService : VpnService() {
         updateStatus(VpnStatus.STARTING)
         worker.execute {
             val failure = try {
-                val profile = VpnProfileStore(this).read()
-                val home = File(noBackupFilesDir, "routing-vpn").apply {
-                    check(isDirectory || mkdir()) { "无法创建 VPN 工作区。" }
-                }
+                val profile = AndroidRoutingProfile.parse(VpnProfileStore(this).read())
                 val session = AndroidTunnel(this)
                 tunnel = session
                 session.start(
                     packageNames = apps,
                     ipv4 = AndroidTunAddress(InetAddresses.parseNumericAddress("198.19.255.249"), 30),
                     ipv6 = AndroidTunAddress(InetAddresses.parseNumericAddress("fd59:fa73:46fa::1"), 126),
-                    dns = InetAddresses.parseNumericAddress("198.19.255.250"),
+                    dns = InetAddresses.parseNumericAddress("198.19.254.53"),
                     mtu = 1500,
-                    engine = MihomoVpnEngine(profile, home),
+                    engine = AndroidNativeVpnEngine(profile, ::reserveDnsSlot) {
+                        main.post { requestStop(VpnStatus.STARTUP_FAILED) }
+                    },
                 )
                 null
             } catch (_: Exception) {
@@ -123,6 +123,22 @@ class RoutingVpnService : VpnService() {
 
     override fun onRevoke() {
         main.post { requestStop(VpnStatus.PERMISSION_REVOKED) }
+    }
+
+    private fun reserveDnsSlot(): Int {
+        val state = getSharedPreferences("routing-vpn-dns-slot", MODE_PRIVATE)
+        val boot = Settings.Global.getInt(contentResolver, Settings.Global.BOOT_COUNT, -1)
+        val sameBoot = state.getInt("boot", Int.MIN_VALUE) == boot
+        val previous = if (sameBoot) state.getInt("active", -1) else -1
+        val next = (previous + 1) % AndroidTunDns.slotCount
+        val now = SystemClock.elapsedRealtime()
+        // 缓存中的旧合成 IP 不能在快速重连后指向另一域名；只保存地址槽编号与冷却时间。
+        if (sameBoot) check(now >= state.getLong("reuse-$next", 0)) { "域名地址槽仍处于冷却期。" }
+        val change = state.edit()
+        if (!sameBoot) change.clear()
+        if (previous >= 0) change.putLong("reuse-$previous", now + 120_000)
+        check(change.putInt("boot", boot).putInt("active", next).commit()) { "无法保留域名地址槽。" }
+        return next
     }
 
     override fun onDestroy() {

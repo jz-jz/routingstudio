@@ -12,3 +12,5 @@ permissions:
 jobs:
   windows:
     uses: ./.github/workflows/windows.yml
+  android:
+    uses: ./.github/workflows/android-release.yml

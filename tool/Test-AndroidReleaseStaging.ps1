@@ -3,8 +3,7 @@ param(
     [Parameter(Mandatory)][ValidatePattern('^[a-fA-F0-9]{64}$')][string] $NoticesSha256,
     [Parameter(Mandatory)][string] $BuildTools,
     [Parameter(Mandatory)][string] $JavaHome,
-    [Parameter(Mandatory)][string] $ReadElf,
-    [Parameter(Mandatory)][string] $Go
+    [Parameter(Mandatory)][string] $ReadElf
 )
 
 $ErrorActionPreference = 'Stop'
@@ -59,7 +58,7 @@ try {
         Arm64Sha256 = $armHash; X64Sha256 = $x64Hash
         Keystore = $store; KeyAlias = 'localtest'; SignerSha256 = $fingerprint
         NoticesSha256 = $NoticesSha256
-        BuildTools = $BuildTools; JavaHome = $JavaHome; ReadElf = $ReadElf; Go = $Go
+        BuildTools = $BuildTools; JavaHome = $JavaHome; ReadElf = $ReadElf
     }
     & $stage @stagingOptions
     $files = @(Get-ChildItem -LiteralPath $stagingOptions.OutputDirectory -Force -File)
@@ -110,4 +109,5 @@ try {
 } finally {
     $env:ROUTINGSTUDIO_ANDROID_STORE_PASSWORD = $previousStorePass
     $env:ROUTINGSTUDIO_ANDROID_KEY_PASSWORD = $previousKeyPass
+    & (Join-Path $PSScriptRoot 'Recycle-BuildStage.ps1') -Path $sandbox
 }

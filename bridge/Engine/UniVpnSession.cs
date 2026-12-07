@@ -21,6 +21,7 @@ namespace RoutingStudio
         private readonly SslStream _control;
         private readonly SslStream _data;
         private readonly byte[] _token;
+        private readonly uint _legacySession;
         private readonly CancellationTokenSource _stop = new();
         private readonly CancellationToken _lifetime;
         private readonly SemaphoreSlim _dataWriter = new(1);
@@ -36,13 +37,13 @@ namespace RoutingStudio
         internal Task<Exception> Completion => _completion;
 
         private UniVpnSession(
-            SslStream control, SslStream data, byte[] token, UniVpnProtocol.AddressAssignment address)
+            SslStream control, SslStream data, byte[] token, UniVpnProtocol.AddressAssignment address, uint legacySession = 0)
         {
             _control = control;
             _data = data;
             _token = token;
-            // 已公开验证的地址分配没有 DNS 字段；由接入方明确配置。
-            Lease = new UniVpnLease(address.Address, Array.Empty<IPAddress>());
+            _legacySession = legacySession;
+            Lease = new UniVpnLease(address.Address, address.DnsServers ?? Array.Empty<IPAddress>());
             PrefixLength = address.PrefixLength;
             Routes = Array.AsReadOnly(address.Routes);
             _lifetime = _stop.Token;
@@ -68,10 +69,34 @@ namespace RoutingStudio
                 cancellation.ThrowIfCancellationRequested();
                 var physical = NativeEgress.CapturePhysicalBinding();
                 (control, IPEndPoint peer) = await OpenTlsAsync(
-                    options.Host, options.Port, options.TlsServerName, physical, cancellation)
+                    options.Host, options.Port, options.TlsServerName, physical, cancellation, options.CertificateSha256)
                     .ConfigureAwait(false);
+                UniVpnProtocol.Generation generation = await UniVpnProtocol.CheckHelloAsync(control, options.AuthDomain, cancellation)
+                    .ConfigureAwait(false);
+                if (generation == UniVpnProtocol.Generation.Legacy)
+                {
+                    byte[] identity = control.RemoteCertificate.GetCertHash(HashAlgorithmName.SHA256);
+                    control.Dispose();
+                    control = null;
+                    (control, _) = await OpenTlsAsync(peer.Address.ToString(), peer.Port, options.TlsServerName,
+                        physical, cancellation, options.CertificateSha256).ConfigureAwait(false);
+                    RequireSameIdentity(identity, control);
+                    uint sessionId = await UniVpnLegacyProtocol.AuthenticateAsync(control, options, password, cancellation)
+                        .ConfigureAwait(false);
+                    password = null;
+                    control.Dispose();
+                    control = null;
+                    (control, _) = await OpenTlsAsync(peer.Address.ToString(), peer.Port, options.TlsServerName,
+                        physical, cancellation, options.CertificateSha256).ConfigureAwait(false);
+                    RequireSameIdentity(identity, control);
+                    var legacyAddress = await UniVpnLegacyProtocol.RequestLeaseAsync(control, sessionId, cancellation).ConfigureAwait(false);
+                    var legacy = new UniVpnSession(control, control, Array.Empty<byte>(), legacyAddress, sessionId);
+                    control = null;
+                    legacy.ThrowIfStopped();
+                    return legacy;
+                }
                 Task<byte[]> authentication = UniVpnProtocol.AuthenticateAsync(
-                    control, options, password, requestOtp, cancellation);
+                    control, options, password, requestOtp, cancellation, helloChecked: true);
                 password = null;
                 token = await authentication.ConfigureAwait(false);
                 UniVpnProtocol.AddressAssignment address = await UniVpnProtocol.RequestAddressAsync(
@@ -79,7 +104,7 @@ namespace RoutingStudio
 
                 // 数据通道复用相同物理网卡和控制通道的对端 IP；TLS 仍校验原服务名。
                 (data, _) = await OpenTlsAsync(peer.Address.ToString(), peer.Port, options.TlsServerName,
-                    physical, cancellation).ConfigureAwait(false);
+                    physical, cancellation, options.CertificateSha256).ConfigureAwait(false);
                 if (!CryptographicOperations.FixedTimeEquals(
                     control.RemoteCertificate.GetCertHash(HashAlgorithmName.SHA256),
                     data.RemoteCertificate.GetCertHash(HashAlgorithmName.SHA256)))
@@ -113,6 +138,10 @@ namespace RoutingStudio
             if (!UniVpnProtocol.IsCompleteIPv4(packet.Span))
                 throw new ArgumentException("UniVPN 仅接受长度完整的 IPv4 包。", nameof(packet));
 
+            byte[] padded = PadShortPacket(packet.Span);
+            if (padded != null) packet = padded;
+            if (_legacySession != 0)
+                return SendDataFrameAsync((byte)UniVpnLegacyProtocol.Data, packet, cancellation);
             byte[] payload = new byte[UniVpnProtocol.PacketPrefix + packet.Length];
             packet.CopyTo(payload.AsMemory(UniVpnProtocol.PacketPrefix));
             return SendDataFrameAsync(UniVpnProtocol.DataPacket, payload, cancellation);
@@ -147,22 +176,33 @@ namespace RoutingStudio
         }
 
         private static async Task<(SslStream Stream, IPEndPoint Peer)> OpenTlsAsync(
-            string host, int port, string tlsServerName, NativeEgress.Binding physical, CancellationToken cancellation)
+            string host, int port, string tlsServerName, NativeEgress.Binding physical, CancellationToken cancellation,
+            string certificateSha256 = null)
         {
             Socket socket = await NativeEgress.ConnectAsync(host, port, allowIpv6: true, physical, cancellation)
                 .ConfigureAwait(false);
-            return await AuthenticateTlsAsync(socket, tlsServerName, cancellation).ConfigureAwait(false);
+            return await AuthenticateTlsAsync(socket, tlsServerName, cancellation, certificateSha256).ConfigureAwait(false);
         }
 
         internal static async Task<(SslStream Stream, IPEndPoint Peer)> AuthenticateTlsAsync(
-            Socket socket, string tlsServerName, CancellationToken cancellation)
+            Socket socket, string tlsServerName, CancellationToken cancellation, string certificateSha256 = null)
         {
             SslStream tls = null;
             try
             {
                 var peer = (IPEndPoint)socket.RemoteEndPoint;
                 socket.NoDelay = true;
-                tls = new SslStream(new NetworkStream(socket, ownsSocket: true));
+                byte[] pin = certificateSha256 == null ? null : Convert.FromHexString(certificateSha256);
+                if (pin != null && pin.Length != 32) throw new ArgumentException("UniVPN 证书指纹必须为 SHA-256。");
+                tls = pin == null ? new SslStream(new NetworkStream(socket, ownsSocket: true))
+                    : new SslStream(new NetworkStream(socket, ownsSocket: true), false, (_, certificate, _, _) =>
+                    {
+                        if (certificate == null) return false;
+                        using var leaf = X509CertificateLoader.LoadCertificate(certificate.GetRawCertData());
+                        DateTime now = DateTime.UtcNow;
+                        return now >= leaf.NotBefore.ToUniversalTime() && now <= leaf.NotAfter.ToUniversalTime() &&
+                            CryptographicOperations.FixedTimeEquals(pin, leaf.GetCertHash(HashAlgorithmName.SHA256));
+                    });
                 await tls.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
                 {
                     TargetHost = tlsServerName,
@@ -185,7 +225,9 @@ namespace RoutingStudio
         {
             try
             {
-                await Task.WhenAll(
+                if (_legacySession != 0)
+                    await Task.WhenAll(RunWorkerAsync(ReadLegacyAsync), RunWorkerAsync(SendLegacyKeepalivesAsync)).ConfigureAwait(false);
+                else await Task.WhenAll(
                     RunWorkerAsync(ReadControlAsync),
                     RunWorkerAsync(ReadDataAsync),
                     RunWorkerAsync(SendControlKeepalivesAsync),
@@ -200,6 +242,80 @@ namespace RoutingStudio
                 _stop.Dispose();
             }
             return Volatile.Read(ref _terminal);
+        }
+
+        private static void RequireSameIdentity(byte[] expected, SslStream stream)
+        {
+            if (!CryptographicOperations.FixedTimeEquals(expected, stream.RemoteCertificate.GetCertHash(HashAlgorithmName.SHA256)))
+                throw new AuthenticationException("UniVPN 两条 TLS 通道的网关身份不一致。");
+        }
+
+        private async Task ReadLegacyAsync()
+        {
+            while (true)
+            {
+                var frame = await UniVpnLegacyProtocol.ReadFrameAsync(_control, _lifetime).ConfigureAwait(false);
+                try
+                {
+                    if (frame.Command == UniVpnLegacyProtocol.Keepalive) continue;
+                    if (frame.Command == UniVpnLegacyProtocol.Revoked)
+                        throw new AuthenticationException("UniVPN 网关已撤销会话。");
+                    if (frame.Command != UniVpnLegacyProtocol.Data)
+                        throw new NotSupportedException("UniVPN 旧版网关发来不支持的运行期消息。");
+                    int prefix = UniVpnProtocol.IsCompleteIPv4(frame.Payload) ? 0 : 2;
+                    if (frame.Payload.Length < prefix || !UniVpnProtocol.IsCompleteIPv4(frame.Payload.AsSpan(prefix)))
+                        throw new InvalidDataException("UniVPN 旧版数据报文无效。");
+                    byte[] packet = frame.Payload.AsSpan(prefix).ToArray();
+                    try { await _packets.Writer.WriteAsync(packet, _lifetime).ConfigureAwait(false); }
+                    catch { CryptographicOperations.ZeroMemory(packet); throw; }
+                }
+                finally { CryptographicOperations.ZeroMemory(frame.Payload); }
+            }
+        }
+
+        private async Task SendLegacyKeepalivesAsync()
+        {
+            using var timer = new PeriodicTimer(TimeSpan.FromSeconds(10));
+            while (await timer.WaitForNextTickAsync(_lifetime).ConfigureAwait(false))
+                await SendDataFrameAsync((byte)UniVpnLegacyProtocol.Keepalive, ReadOnlyMemory<byte>.Empty, _lifetime).ConfigureAwait(false);
+        }
+
+        // 部分网关丢弃不超过 40 字节的 IP 包。裸 ACK 增加 TCP NOP，其余短包增加 IP NOP，不改应用数据。
+        internal static byte[] PadShortPacket(ReadOnlySpan<byte> packet)
+        {
+            if (packet.Length > 40) return null;
+            int oldHeader = (packet[0] & 15) * 4;
+            int padding = ((41 - packet.Length + 3) / 4) * 4;
+            byte[] result = new byte[packet.Length + padding];
+            bool bareTcp = packet.Length == 40 && oldHeader == 20 && packet[9] == 6 && packet[32] >> 4 == 5;
+            int ipHeader = oldHeader;
+            if (bareTcp)
+            {
+                packet.CopyTo(result);
+                result.AsSpan(40, 4).Fill(1);
+                result[32] = (byte)((6 << 4) | (result[32] & 15));
+                result[36] = result[37] = 0;
+                uint tcpSum = 6 + 24;
+                for (int i = 12; i < 20; i += 2) tcpSum += BinaryPrimitives.ReadUInt16BigEndian(result.AsSpan(i));
+                for (int i = 20; i < result.Length; i += 2) tcpSum += BinaryPrimitives.ReadUInt16BigEndian(result.AsSpan(i));
+                while (tcpSum > ushort.MaxValue) tcpSum = (tcpSum & 0xffff) + (tcpSum >> 16);
+                BinaryPrimitives.WriteUInt16BigEndian(result.AsSpan(36), (ushort)~tcpSum);
+            }
+            else
+            {
+                packet[..oldHeader].CopyTo(result);
+                result.AsSpan(oldHeader, padding).Fill(1);
+                packet[oldHeader..].CopyTo(result.AsSpan(oldHeader + padding));
+                ipHeader += padding;
+                result[0] = (byte)(0x40 | (ipHeader / 4));
+            }
+            BinaryPrimitives.WriteUInt16BigEndian(result.AsSpan(2), (ushort)result.Length);
+            result[10] = result[11] = 0;
+            uint sum = 0;
+            for (int i = 0; i < ipHeader; i += 2) sum += BinaryPrimitives.ReadUInt16BigEndian(result.AsSpan(i));
+            while (sum > ushort.MaxValue) sum = (sum & 0xffff) + (sum >> 16);
+            BinaryPrimitives.WriteUInt16BigEndian(result.AsSpan(10), (ushort)~sum);
+            return result;
         }
 
         private async Task RunWorkerAsync(Func<Task> worker)
@@ -311,8 +427,10 @@ namespace RoutingStudio
                 cancellation.ThrowIfCancellationRequested();
                 try
                 {
-                    await UniVpnProtocol.WriteFrameAsync(_data, command, payload, combined.Token)
-                        .ConfigureAwait(false);
+                    if (_legacySession != 0)
+                        await UniVpnLegacyProtocol.WriteFrameAsync(_data, _legacySession, command, payload, combined.Token).ConfigureAwait(false);
+                    else
+                        await UniVpnProtocol.WriteFrameAsync(_data, command, payload, combined.Token).ConfigureAwait(false);
                 }
                 catch (Exception error)
                 {

@@ -124,7 +124,16 @@ void Reply(string line)
             case "connectUniVpn":
                 RequireAvailable();
                 workspace.ConnectUniVpn(request.GetProperty("index").GetInt32(), request.GetProperty("secret").GetString(),
-                    request.GetProperty("domain").GetString(), request.GetProperty("tlsName").GetString());
+                    request.GetProperty("domain").GetString(), request.GetProperty("tlsName").GetString(),
+                    request.TryGetProperty("onDemand", out var onDemand) && onDemand.GetBoolean());
+                break;
+            case "inspectUniVpn":
+                RequireAvailable();
+                _ = workspace.InspectUniVpn(request.GetProperty("index").GetInt32());
+                break;
+            case "trustUniVpnCertificate":
+                RequireAvailable();
+                workspace.TrustUniVpnCertificate(request.GetProperty("index").GetInt32(), request.GetProperty("sha256").GetString());
                 break;
             case "submitUniVpnOtp":
                 workspace.SubmitUniVpnOtp(request.GetProperty("index").GetInt32(), request.GetProperty("code").GetString());
@@ -331,6 +340,8 @@ void Send(int id, string error, IEnumerable<string> importedRules = null, Deskto
                 missingUsernameCount = workspace.UniVpnGateways.Count(item => item.Username == null),
                 gateways = workspace.UniVpnGateways.Select(item => new
                     { host = item.Host, port = item.Port, username = item.Username,
+                        certificateSha256 = item.CertificateSha256, serverIdentity = workspace.UniVpnServer(item),
+                        checkingServer = workspace.UniVpnCheckingServer(item),
                         policy = Profile.UniVpnPolicy(item), connection = workspace.UniVpnState(item) }),
             },
             issue = workspace.ProfileIssue,
