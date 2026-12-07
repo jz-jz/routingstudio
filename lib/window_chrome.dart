@@ -198,8 +198,9 @@ class _WindowCaptionButtonsState extends State<WindowCaptionButtons> {
       foregroundColor: WidgetStatePropertyAll(color),
       iconColor: WidgetStatePropertyAll(color),
       overlayColor: WidgetStateProperty.resolveWith((states) {
-        if (states.contains(WidgetState.focused))
+        if (states.contains(WidgetState.focused)) {
           return color.withValues(alpha: .14);
+        }
         if (states.contains(WidgetState.hovered) ||
             states.contains(WidgetState.pressed)) {
           return color.withValues(alpha: .08);

@@ -1294,8 +1294,9 @@ class _StudioState extends State<Studio> {
       'saveRules',
       'exportRules',
       'confirmClashImport',
-    }.contains(command))
+    }.contains(command)) {
       return;
+    }
     // 命令回包后，等父组件先提交快照再判断操作结果。
     await WidgetsBinding.instance.endOfFrame;
     if (!mounted) return;
