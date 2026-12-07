@@ -9,11 +9,7 @@ using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
-#if NET10_0_OR_GREATER
 using System.Text.Json;
-#else
-using System.Web.Script.Serialization;
-#endif
 using System.Text.Json.Nodes;
 
 namespace RoutingStudio
@@ -351,11 +347,7 @@ namespace RoutingStudio
 
         internal static string Export(IEnumerable<RouteRule> rules)
         {
-#if NET10_0_OR_GREATER
             string array = JsonSerializer.Serialize(rules.Select(rule => rule.Text).ToArray());
-#else
-            string array = new JavaScriptSerializer().Serialize(rules.Select(rule => rule.Text).ToArray());
-#endif
             return "function main(config) {\n" +
                 "  config.rules = " + array + ".concat(config.rules || []);\n" +
                 "  return config;\n}\n";

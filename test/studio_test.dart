@@ -110,6 +110,220 @@ void main() {
   }
 
   testWidgets(
+    'three connection views create a priority route from structured identity',
+    (tester) async {
+      for (final mode in ['history', 'live', 'logs']) {
+        await tester.pumpWidget(const SizedBox.shrink());
+        final identity = <String, dynamic>{
+          'host': 'api.example.test',
+          'port': 443,
+          'process': 'App.exe',
+        };
+        final state = sample('ready')
+          ..['records'] = [
+            {
+              ...identity,
+              'time': '12:00:00',
+              'target': 'api.example.test:443',
+              'outlet': 'REJECT',
+              'matchedRule': 'MATCH',
+              'problem': '规则拒绝',
+            },
+          ]
+          ..['activeConnections'] = [
+            {
+              ...identity,
+              'id': 'one',
+              'network': 'tcp',
+              'target': 'api.example.test:443',
+              'outlet': 'DIRECT',
+              'matchedRule': 'MATCH',
+              'upload': 0,
+              'download': 0,
+              'startedAt': '12:00:00',
+            },
+          ]
+          ..['logs'] = [
+            {
+              ...identity,
+              'time': '12:00:00',
+              'level': 'warning',
+              'source': '核心',
+              'message': '展示文字中的 other.test 不应成为匹配值',
+            },
+          ];
+        Json? submitted;
+        await show(
+          tester,
+          state,
+          page: 2,
+          command: (name, [args = const {}]) async {
+            if (name == 'quickRoute') submitted = args['rule'] as Json;
+            return null;
+          },
+        );
+        await tester.tap(find.byKey(ValueKey('connection-tab-$mode')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byTooltip('快捷分流'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('域名：api.example.test'));
+        await tester.pumpAndSettle();
+        expect(
+          tester
+              .widget<TextField>(find.byKey(const ValueKey('target')))
+              .controller!
+              .text,
+          'api.example.test',
+        );
+        await tester.tap(find.byType(DropdownButtonFormField<String>));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('直连 · DIRECT').last);
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('保存并应用'));
+        await tester.pumpAndSettle();
+        expect(submitted, {
+          'kind': 1,
+          'target': 'api.example.test',
+          'port': '',
+          'policy': 'DIRECT',
+        });
+        expect(find.text('快捷规则已保存，下次启动生效。'), findsOneWidget);
+      }
+    },
+  );
+
+  testWidgets(
+    'saved shortcut reports a later apply failure on the connection page',
+    (tester) async {
+      var state = sample('running')
+        ..['records'] = [
+          {
+            'time': '12:00:00',
+            'target': 'api.example.test:443',
+            'host': 'api.example.test',
+            'port': 443,
+            'process': 'App.exe',
+            'outlet': 'REJECT',
+            'matchedRule': 'MATCH',
+            'problem': '规则拒绝',
+          },
+        ];
+      late StateSetter update;
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: studioTheme(),
+          home: StatefulBuilder(
+            builder: (context, change) {
+              update = change;
+              return Studio(
+                page: 2,
+                onNavigate: (_) {},
+                snapshot: state,
+                working: false,
+                command: (name, [args = const {}]) async {
+                  if (name == 'quickRoute') {
+                    change(
+                      () => state = {
+                        ...state,
+                        'busy': true,
+                        'pendingChanges': true,
+                        'warning': false,
+                      },
+                    );
+                  }
+                  return null;
+                },
+              );
+            },
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('快捷分流'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('域名：api.example.test'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byType(DropdownButtonFormField<String>));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('直连 · DIRECT').last);
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(FilledButton, '保存并应用').last);
+      await tester.pumpAndSettle();
+      expect(find.text('快捷规则已保存，正在应用。已有连接保持原出口。'), findsOneWidget);
+      update(
+        () => state = {
+          ...state,
+          'busy': false,
+          'pendingChanges': true,
+          'warning': true,
+          'message': '新配置校验失败，当前代理继续使用原配置。',
+        },
+      );
+      await tester.pumpAndSettle();
+      expect(find.textContaining('快捷规则已保存，但未应用。'), findsOneWidget);
+      expect(find.text('快捷规则已应用，新连接生效；已有连接保持原出口。'), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'application shortcut keeps a save failure visible without claiming success',
+    (tester) async {
+      final state = sample('ready')
+        ..['records'] = [
+          {
+            'time': '12:00:00',
+            'target': '192.0.2.1:443',
+            'host': '192.0.2.1',
+            'port': 443,
+            'process': 'App.exe',
+            'outlet': 'REJECT',
+            'matchedRule': 'MATCH',
+            'problem': '规则拒绝',
+          },
+        ];
+      await show(
+        tester,
+        state,
+        page: 2,
+        command: (name, [args = const {}]) async =>
+            name == 'quickRoute' ? '保存失败，请检查目录。' : null,
+      );
+      await tester.tap(find.byTooltip('快捷分流'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('域名：'), findsNothing);
+      await tester.tap(find.text('应用：App.exe'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byType(DropdownButtonFormField<String>));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('直连 · DIRECT').last);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('保存并应用'));
+      await tester.pumpAndSettle();
+      expect(find.text('保存失败，请检查目录。'), findsOneWidget);
+      expect(find.text('快捷规则已保存，下次启动生效。'), findsNothing);
+      expect(find.byType(AlertDialog), findsOneWidget);
+    },
+  );
+
+  testWidgets('unstructured log text cannot offer a route shortcut', (
+    tester,
+  ) async {
+    final state = sample('ready')
+      ..['logs'] = [
+        {
+          'time': '12:00:00',
+          'level': 'warning',
+          'source': '核心',
+          'message': 'tcp example.test:443 来源 App.exe',
+        },
+      ];
+    await show(tester, state, page: 2);
+    await tester.tap(find.byKey(const ValueKey('connection-tab-logs')));
+    await tester.pumpAndSettle();
+    expect(find.byTooltip('快捷分流'), findsNothing);
+  });
+
+  testWidgets(
     'captures the desktop window menu offscreen',
     (tester) async {
       const channel = MethodChannel('routingstudio/window_chrome');

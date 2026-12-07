@@ -349,13 +349,13 @@ internal sealed partial class NativeTunCapture : IAsyncDisposable
         lock (logsGate) return logs.TryDequeue(out entry);
     }
 
-    private void Log(string level, string message)
+    private void Log(string level, string message, ProxyRequest request = null)
     {
         lock (logsGate)
         {
             if (logs.Count == 200) logs.Dequeue();
             logs.Enqueue(new RuntimeLog(DateTime.Now.ToString("HH:mm:ss", CultureInfo.InvariantCulture),
-                level, "透明接入", message));
+                level, "透明接入", message, request?.Host, request?.Port ?? 0, request?.Process));
         }
     }
 
@@ -383,7 +383,8 @@ internal sealed partial class NativeTunCapture : IAsyncDisposable
             InvalidDataException or ArgumentException => "数据、目标或出口配置无效",
             _ => "传输失败"
         };
-        Log("warning", $"{path} {new IPEndPoint(flow.DestinationAddress, flow.DestinationPort)}：{problem}。");
+        flows.TryGetValue(flow, out var state);
+        Log("warning", $"{path} {new IPEndPoint(flow.DestinationAddress, flow.DestinationPort)}：{problem}。", state?.Request);
     }
 
     private void Drop(NativeIpPacketStatus status = NativeIpPacketStatus.Success)

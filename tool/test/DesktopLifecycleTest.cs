@@ -21,7 +21,9 @@ internal static class DesktopLifecycleTest
         SynchronizationContext.SetSynchronizationContext(context);
         try
         {
+            VerifyStartupDiagnostics();
             VerifyUniVpnImportPreservesTrust();
+            VerifyQuickRules(context, deadline.Token);
             VerifyStartupCancellation(context, deadline.Token);
             VerifyUnpublishedPacketCancellation(context, deadline.Token);
             VerifyStop(context, null, deadline.Token);
@@ -30,6 +32,77 @@ internal static class DesktopLifecycleTest
         }
         finally { SynchronizationContext.SetSynchronizationContext(previous); }
     });
+
+    private static void VerifyQuickRules(LoopContext context, CancellationToken cancellation)
+    {
+        var (workspace, _) = CreateManualWorkspace();
+        try
+        {
+            workspace.Rules.Add(new RouteRule(RuleKind.Domain, "example.test", "", "REJECT"));
+            workspace.Rules.Add(new RouteRule(RuleKind.Domain, "api.example.test", "", "REJECT"));
+            workspace.SetQuickRule(RuleKind.Domain, "API.EXAMPLE.TEST.", "DIRECT");
+            Check(workspace.Rules.Count == 2 && workspace.Rules[0].Target == "api.example.test" &&
+                workspace.Rules[0].Policy == "DIRECT" && workspace.Rules[1].Target == "example.test",
+                "快捷域名规则规范化、去重并优先于宽泛规则");
+            workspace.SetQuickRule(RuleKind.Application, "App.exe", "REJECT");
+            workspace.SetQuickRule(RuleKind.Application, "app.EXE", "DIRECT");
+            Check(workspace.Rules.Count == 3 && workspace.Rules[0].Policy == "DIRECT" &&
+                workspace.Rules.Count(rule => rule.Kind == RuleKind.Application) == 1,
+                "快捷应用规则忽略大小写去重，不删除其他规则");
+            RouteRule[] before = workspace.Rules.ToArray();
+            foreach (var invalid in new[] {
+                (RuleKind.Domain, "example.test,MATCH", "DIRECT"),
+                (RuleKind.Application, "../App.exe", "DIRECT"),
+                (RuleKind.Domain, "example.test", "missing"),
+                (RuleKind.AddressAndPort, "192.0.2.1", "DIRECT") })
+            {
+                bool rejected = false;
+                try { workspace.SetQuickRule(invalid.Item1, invalid.Item2, invalid.Item3); }
+                catch (ArgumentException) { rejected = true; }
+                catch (InvalidDataException) { rejected = true; }
+                Check(rejected && workspace.Rules.SequenceEqual(before), "无效快捷条件不修改规则");
+            }
+            Check(workspace.Dirty && !workspace.Running, "快捷编辑不擅自启动代理或网络接入");
+        }
+        finally { Pump(context, workspace.CloseAsync(), cancellation); }
+    }
+
+    private static void VerifyStartupDiagnostics()
+    {
+        const string privateDetail = "https://example.invalid/private?token=fixture-secret C:\\private\\workspace";
+        foreach (var stage in Enum.GetValues<CaptureStartupStage>())
+        {
+            var original = new IOException(privateDetail);
+            var diagnosed = new CaptureStartupException(stage, original);
+            string visible = DesktopWorkspace.StartupError(diagnosed);
+            Check(diagnosed.Stage == stage && ReferenceEquals(diagnosed.InnerException, original),
+                "启动诊断保留真实阶段和原异常供测试核查");
+            Check(visible.StartsWith("系统分流启动失败 · ") && visible.Contains("HRESULT") &&
+                !visible.Contains("fixture-secret") && !visible.Contains("C:\\private") && !visible.Contains("https://"),
+                "界面和内存日志只显示受控阶段和错误码，不暴露任意异常原文");
+        }
+        var timeout = new CaptureStartupException(CaptureStartupStage.TunChallenge, new TimeoutException(privateDetail));
+        Check(DesktopWorkspace.StartupError(timeout).Contains("TUN 双向自检：等待超时"),
+            "网卡建立后的双向自检超时具有可识别阶段");
+        var windows = new CaptureStartupException(CaptureStartupStage.PhysicalCapture,
+            new System.ComponentModel.Win32Exception(5, privateDetail));
+        Check(DesktopWorkspace.StartupError(windows).Contains("WinDivert 物理接管：Windows 错误 5") &&
+            !DesktopWorkspace.StartupError(windows).Contains("fixture-secret"), "Windows 驱动失败仅发布数字错误码");
+        foreach (var rejection in Enum.GetValues<NativeDivertRejection>())
+        {
+            var cause = new NativeDivertValidationException(rejection);
+            var diagnosed = new CaptureStartupException(CaptureStartupStage.PhysicalCapture, cause);
+            Check(DesktopWorkspace.StartupError(diagnosed).Contains(cause.Message), "安全驱动拒绝原因可见");
+        }
+        try { NativeDivertService.VerifyVersion(2, 1); }
+        catch (NativeDivertValidationException mismatch) when (mismatch.Reason == NativeDivertRejection.Version)
+        {
+            Check(DesktopWorkspace.StartupError(new CaptureStartupException(CaptureStartupStage.PhysicalCapture, mismatch))
+                .Contains("需要 WinDivert 2.2"), "真实版本核验失败能显示兼容要求");
+            return;
+        }
+        throw new InvalidOperationException("WinDivert 不兼容版本未被拒绝。");
+    }
 
     private static void VerifyUniVpnImportPreservesTrust()
     {

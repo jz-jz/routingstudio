@@ -104,6 +104,8 @@ internal sealed class DesktopWorkspace
     internal string Message { get; private set; } = "";
     internal bool Warning { get; private set; }
     internal bool UniVpnAutoImport => settings.UniVpnAutoImport;
+    internal bool AutomaticUpdate => settings.AutomaticUpdate;
+    internal void SetAutomaticUpdate(bool enabled) => settings.SetAutomaticUpdate(enabled);
     internal UniVpnGateway[] UniVpnGateways => settings.UniVpnGateways;
     internal bool UniVpnHasSessions => uniVpn.HasSessions;
     internal UniVpnConnectionState UniVpnState(UniVpnGateway gateway) => uniVpn.GetState(gateway);
@@ -232,6 +234,8 @@ internal sealed class DesktopWorkspace
         recovering = true;
         recoveryCheck = ConfirmPreviousRecoveryAsync();
     }
+
+    internal Task RecoveryCheck => recoveryCheck;
 
     private async Task ConfirmPreviousRecoveryAsync()
     {
@@ -407,6 +411,23 @@ internal sealed class DesktopWorkspace
         RulesRestoreIssue = null;
         Dirty = false;
         Validated = false;
+    }
+
+    internal void SetQuickRule(RuleKind kind, string target, string policy)
+    {
+        if (Profile == null) throw new InvalidDataException("请先导入配置。");
+        if (RulesRestoreIssue != null) throw new InvalidDataException(RulesRestoreIssue);
+        if (kind is not (RuleKind.Application or RuleKind.Domain))
+            throw new InvalidDataException("快捷分流仅支持应用进程或域名。");
+        if (!Profile.Policies.Contains(policy)) throw new InvalidDataException("请选择配置中的出口。");
+        var rule = new RouteRule(kind, target, "", policy);
+        // 相同条件只保留最新选择；置顶后不会被已有的宽泛规则遮蔽。
+        for (int index = Rules.Count - 1; index >= 0; index--)
+            if (Rules[index].Kind == rule.Kind &&
+                string.Equals(Rules[index].Target, rule.Target, StringComparison.OrdinalIgnoreCase))
+                Rules.RemoveAt(index);
+        Rules.Insert(0, rule);
+        MarkEdited();
     }
 
     internal void MarkEdited()
@@ -731,8 +752,9 @@ internal sealed class DesktopWorkspace
             _ = StopRunning("系统流量接入已中断。请检查运行日志后重试。", true);
     }
 
-    private static string StartupError(Exception error) => error switch
+    internal static string StartupError(Exception error) => error switch
     {
+        CaptureStartupException startup => startup.Message,
         InvalidDataException or PlatformNotSupportedException => error.Message,
         SocketException socket => $"无法分配本地端口。Windows 错误 {socket.NativeErrorCode}。",
         Win32Exception windows => $"Windows 无法完成系统流量接入，错误 {windows.NativeErrorCode}。",

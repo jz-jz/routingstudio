@@ -24,10 +24,11 @@ import java.util.concurrent.atomic.AtomicBoolean
 internal class AndroidNativeVpnEngine(
     private val profile: AndroidRoutingProfile,
     private val reserveDnsSlot: () -> Int,
+    private val onConnection: (AndroidDestination, String, String) -> Unit = { _, _, _ -> },
     private val onFailure: () -> Unit,
 ) : AndroidVpnEngine {
     override fun start(endpoint: AndroidTunEndpoint): Closeable {
-        val session = Session(endpoint, profile, reserveDnsSlot(), onFailure)
+        val session = Session(endpoint, profile, reserveDnsSlot(), onConnection, onFailure)
         try {
             session.start()
             return session
@@ -62,6 +63,7 @@ internal class AndroidNativeVpnEngine(
         private val endpoint: AndroidTunEndpoint,
         private val profile: AndroidRoutingProfile,
         dnsSlot: Int,
+        private val onConnection: (AndroidDestination, String, String) -> Unit,
         private val onFailure: () -> Unit,
     ) : Closeable {
         private val running = AtomicBoolean(true)
@@ -211,6 +213,7 @@ internal class AndroidNativeVpnEngine(
                 AndroidDestination(key.destination, domain, key.destinationPort, owner)
             }
             val outlet = destination?.let(profile::route)
+            if (destination != null) onConnection(destination, checkNotNull(outlet), if (outlet == "REJECT") "rejected" else "selected")
             if (outlet == "REJECT") return null
             return synchronized(lock) {
                 val iterator = aliases.values.iterator()
@@ -271,6 +274,7 @@ internal class AndroidNativeVpnEngine(
                     } else {
                         val proxy = if (flow.outlet == "DIRECT") null else profile.proxies.getValue(checkNotNull(flow.outlet))
                         egress.relay(target, proxy) { upstream ->
+                            onConnection(target, checkNotNull(flow.outlet), "connected")
                             val upload = synchronized(lock) {
                                 check(running.get()) { "VPN 正在停止。" }
                                 workers.submit { pump(socket, upstream) }
@@ -285,6 +289,7 @@ internal class AndroidNativeVpnEngine(
                     }
                 }
             } catch (_: IOException) {
+                flow.destination?.let { onConnection(it, checkNotNull(flow.outlet), "ended") }
                 // 单条连接关闭或被上游拒绝，不切换规则或出口。
             } catch (_: IllegalStateException) {
                 if (running.get()) onFailure()

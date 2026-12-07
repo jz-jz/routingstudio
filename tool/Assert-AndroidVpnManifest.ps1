@@ -23,3 +23,26 @@ $alwaysOn = [regex]::Matches($vpn, '(?m)^(?<indent> +)E: meta-data\b[^\n]*(?:\n\
 if (@($alwaysOn).Count -ne 1 -or $alwaysOn[0].Value -cnotmatch '(?m)android:value\([^)]*\)=false$') {
     throw 'The Android VPN service must explicitly disable Always-on VPN.'
 }
+
+$providers = [regex]::Matches($manifest, '(?m)^(?<indent> +)E: provider\b[^\n]*(?:\n\k<indent> +[^\n]*)*')
+$updates = @($providers | Where-Object { $_.Value -cmatch 'android:name\([^)]*\)="(?:com\.routingstudio\.routing_studio)?\.UpdatePackageProvider"' })
+if ($updates.Count -ne 1 -or
+    $updates[0].Value -cnotmatch '(?m)android:exported\([^)]*\)=false$' -or
+    $updates[0].Value -cnotmatch '(?m)android:grantUriPermissions\([^)]*\)=true$' -or
+    $updates[0].Value -cnotmatch 'android:authorities\([^)]*\)="com\.routingstudio\.routing_studio\.updates"' -or
+    $updates[0].Value -cnotmatch 'android:path\([^)]*\)="/update\.apk"' -or
+    $updates[0].Value -cmatch 'android:path(?:Prefix|Pattern|AdvancedPattern)\(') {
+    throw 'The update APK provider must be non-exported and grant access only to its fixed read-only APK URI.'
+}
+
+$receivers = [regex]::Matches($manifest, '(?m)^(?<indent> +)E: receiver\b[^\n]*(?:\n\k<indent> +[^\n]*)*')
+$boot = @($receivers | Where-Object { $_.Value -cmatch 'android:name\([^)]*\)="(?:com\.routingstudio\.routing_studio)?\.BootReceiver"' })
+if ($boot.Count -ne 1 -or $boot[0].Value -cnotmatch '(?m)android:exported\([^)]*\)=false$' -or
+    $boot[0].Value -cnotmatch 'android:name\([^)]*\)="android\.intent\.action\.BOOT_COMPLETED"') {
+    throw 'Boot recovery must use a non-exported BOOT_COMPLETED receiver.'
+}
+foreach ($permission in 'REQUEST_INSTALL_PACKAGES', 'RECEIVE_BOOT_COMPLETED') {
+    if ($manifest -cnotmatch ('android:name\([^)]*\)="android\.permission\.' + $permission + '"')) {
+        throw "Android maintenance permission is missing: $permission"
+    }
+}

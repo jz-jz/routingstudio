@@ -19,7 +19,7 @@ on:
 jobs:
   check:
     runs-on: windows-2025
-    timeout-minutes: 50
+    timeout-minutes: 70
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
         with:
@@ -247,12 +247,22 @@ jobs:
       - name: Build and inspect the Windows MSI
         shell: pwsh
         run: .\Build-Release.ps1
+      - name: Verify the real desktop update package and user file retention
+        shell: pwsh
+        run: |
+          $plan = .\tool\Get-ReleasePlan.ps1 -Platform Windows
+          .\tool\Test-WindowsUpdatePackage.ps1 -Installer (Join-Path build/release/windows $plan.WindowsInstaller)
       - name: Run native and installer tests
         if: ${{ !inputs.publish }}
         shell: pwsh
         run: |
           $plan = .\tool\Get-ReleasePlan.ps1 -Platform Windows
           .\tool\Test-WindowsInstaller.ps1 -Directory build/release/windows -InstallerName $plan.WindowsInstaller
+      - name: Verify real portable and MSI update commit and crash rollback
+        shell: pwsh
+        run: |
+          $plan = .\tool\Get-ReleasePlan.ps1 -Platform Windows
+          .\tool\Test-WindowsUpdateLifecycle.ps1 -Installer (Join-Path build/release/windows $plan.WindowsInstaller)
       - name: Verify, stage and publish the Windows MSI
         if: inputs.publish
         shell: pwsh

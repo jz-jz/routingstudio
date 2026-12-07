@@ -59,6 +59,7 @@ class _LiveConnections extends StatelessWidget {
     required this.issue,
     required this.running,
     required this.probe,
+    required this.onRoute,
   });
 
   final List<Json> connections;
@@ -67,6 +68,7 @@ class _LiveConnections extends StatelessWidget {
   final String? issue;
   final bool running;
   final Widget? probe;
+  final Future<void> Function(int, String)? onRoute;
 
   @override
   Widget build(BuildContext context) => Column(
@@ -109,9 +111,16 @@ class _LiveConnections extends StatelessWidget {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(
-                  '目标：${item['target']}',
-                  style: const TextStyle(fontWeight: FontWeight.w700),
+                Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        '目标：${item['target']}',
+                        style: const TextStyle(fontWeight: FontWeight.w700),
+                      ),
+                    ),
+                    _ConnectionActions(item: item, onRoute: onRoute),
+                  ],
                 ),
                 const SizedBox(height: 3),
                 Text(
@@ -150,10 +159,12 @@ class _RuntimeLogs extends StatefulWidget {
     required this.logs,
     required this.search,
     required this.copy,
+    required this.onRoute,
   });
   final List<Json> logs;
   final TextEditingController search;
   final Future<void> Function(String, String) copy;
+  final Future<void> Function(int, String)? onRoute;
 
   @override
   State<_RuntimeLogs> createState() => _RuntimeLogsState();
@@ -230,12 +241,63 @@ class _RuntimeLogsState extends State<_RuntimeLogs> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Text(_metadata(item), style: const TextStyle(color: gray)),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          _metadata(item),
+                          style: const TextStyle(color: gray),
+                        ),
+                      ),
+                      _ConnectionActions(item: item, onRoute: widget.onRoute),
+                    ],
+                  ),
                   const SizedBox(height: 3),
                   Text(item['message'] as String),
                 ],
               ),
             ),
+          ),
+      ],
+    );
+  }
+}
+
+class _ConnectionActions extends StatelessWidget {
+  const _ConnectionActions({required this.item, required this.onRoute});
+  final Json item;
+  final Future<void> Function(int, String)? onRoute;
+
+  @override
+  Widget build(BuildContext context) {
+    final host = item['host'] as String?;
+    final process = item['process'] as String?;
+    final domain =
+        host != null &&
+            host.contains('.') &&
+            InternetAddress.tryParse(host) == null
+        ? host
+        : null;
+    final application =
+        process != null && process.toLowerCase().endsWith('.exe')
+        ? process
+        : null;
+    if (domain == null && application == null) return const SizedBox.shrink();
+    return PopupMenuButton<({int kind, String target})>(
+      tooltip: '快捷分流',
+      enabled: onRoute != null,
+      icon: const Icon(Icons.alt_route_rounded, size: 20),
+      onSelected: (value) => onRoute!(value.kind, value.target),
+      itemBuilder: (_) => [
+        if (domain != null)
+          PopupMenuItem(
+            value: (kind: 1, target: domain),
+            child: Text('域名：$domain'),
+          ),
+        if (application != null)
+          PopupMenuItem(
+            value: (kind: 0, target: application),
+            child: Text('应用：$application'),
           ),
       ],
     );

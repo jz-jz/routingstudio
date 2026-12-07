@@ -662,6 +662,7 @@ class _Editor extends StatefulWidget {
     this.initialKind = 1,
     this.readApplications,
     this.initialTarget,
+    this.quick = false,
   });
   final Json? rule;
   final List<String> options;
@@ -669,6 +670,7 @@ class _Editor extends StatefulWidget {
   final int initialKind;
   final Future<List<Json>> Function()? readApplications;
   final String? initialTarget;
+  final bool quick;
   @override
   State<_Editor> createState() => _EditorState();
 }
@@ -695,13 +697,23 @@ class _EditorState extends State<_Editor> {
   @override
   Widget build(BuildContext context) => AlertDialog(
     insetPadding: const EdgeInsets.symmetric(horizontal: 20, vertical: 18),
-    title: Text(widget.rule == null ? '新建规则' : '编辑规则'),
+    title: Text(
+      widget.quick
+          ? '快捷分流'
+          : widget.rule == null
+          ? '新建规则'
+          : '编辑规则',
+    ),
     content: SizedBox(
       width: 405,
       child: SingleChildScrollView(
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
+            if (widget.quick) ...[
+              const Text('此条件将优先于已有规则。运行时对新连接生效，已有连接保持原出口；未运行时下次启动生效。'),
+              const SizedBox(height: 12),
+            ],
             DropdownButtonFormField<int>(
               initialValue: kind,
               isExpanded: true,
@@ -713,7 +725,7 @@ class _EditorState extends State<_Editor> {
                     child: Text(routeKinds[index]),
                   ),
               ],
-              onChanged: busy
+              onChanged: busy || widget.quick
                   ? null
                   : (value) => setState(() {
                       kind = value!;
@@ -721,7 +733,7 @@ class _EditorState extends State<_Editor> {
                     }),
             ),
             const SizedBox(height: 12),
-            if (kind == 0) ...[
+            if (kind == 0 && !widget.quick) ...[
               OutlinedButton.icon(
                 onPressed: busy ? null : _chooseApplication,
                 icon: const Icon(Icons.apps_rounded),
@@ -731,13 +743,14 @@ class _EditorState extends State<_Editor> {
             ],
             TextField(
               controller: target,
-              autofocus: true,
+              autofocus: !widget.quick,
+              readOnly: widget.quick,
               enabled: !busy,
               key: const ValueKey('target'),
               decoration: InputDecoration(
                 labelText: const ['应用进程', '域名', 'IP 或 CIDR'][kind],
                 helperText: const [
-                  '选择应用后，将本地代理地址填入该应用的代理设置。',
+                  '匹配该进程及可验证子进程；系统分流启用后对新连接生效。',
                   '例如 example.com，包含其子域名',
                   '例如 192.0.2.0/24',
                 ][kind],
@@ -764,7 +777,10 @@ class _EditorState extends State<_Editor> {
                 for (final option in widget.options)
                   DropdownMenuItem(
                     value: option,
-                    child: Text(option, overflow: TextOverflow.ellipsis),
+                    child: Text(
+                      option == 'DIRECT' ? '直连 · DIRECT' : option,
+                      overflow: TextOverflow.ellipsis,
+                    ),
                   ),
               ],
               onChanged: busy
@@ -789,7 +805,13 @@ class _EditorState extends State<_Editor> {
       ),
       FilledButton(
         onPressed: busy ? null : _submit,
-        child: Text(widget.rule == null ? '添加规则' : '保存修改'),
+        child: Text(
+          widget.quick
+              ? '保存并应用'
+              : widget.rule == null
+              ? '添加规则'
+              : '保存修改',
+        ),
       ),
     ],
   );

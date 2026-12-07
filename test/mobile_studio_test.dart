@@ -102,6 +102,18 @@ void main() {
           {'id': 'net.example.selected', 'label': 'Probe selected'},
           {'id': 'net.example.excluded', 'label': 'Probe excluded'},
         ],
+        'connectionRecords' => [
+          {
+            'sequence': 1,
+            'time': 1,
+            'app': 'net.example.selected',
+            'domain': 'api.example.test',
+            'host': 'api.example.test',
+            'port': 443,
+            'outlet': 'REJECT',
+            'outcome': 'rejected',
+          },
+        ],
         'quickRuleOutlets' => ['DIRECT', 'REJECT', 'Office'],
         'prependQuickRule' => () {
           savedRules.add(call.arguments);
@@ -398,6 +410,8 @@ void main() {
   ) async {
     await tester.pumpWidget(const MobileRoutingStudio());
     await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('添加分流规则'));
+    await tester.pumpAndSettle();
     await tester.tap(find.text('添加分流规则'));
     await tester.pumpAndSettle();
     expect(enabled(tester, '保存规则'), isFalse);
@@ -438,6 +452,8 @@ void main() {
     ruleFailure = PlatformException(code: 'rule_invalid');
     await tester.pumpWidget(const MobileRoutingStudio());
     await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('添加分流规则'));
+    await tester.pumpAndSettle();
     await tester.tap(find.text('添加分流规则'));
     await tester.pumpAndSettle();
     await tester.enterText(find.byType(TextField), 'https://example.com');
@@ -456,8 +472,8 @@ void main() {
     expect(find.text('规则已保存，下次连接时生效。'), findsNothing);
   });
 
-  testWidgets('VPN activity disables the rule editor', (tester) async {
-    snapshotState = 'connected';
+  testWidgets('VPN startup disables the rule editor', (tester) async {
+    snapshotState = 'starting';
     await tester.pumpWidget(const MobileRoutingStudio());
     await tester.pumpAndSettle();
     expect(
@@ -466,6 +482,41 @@ void main() {
     );
     expect(calls, ['snapshot']);
   });
+
+  testWidgets(
+    'detected connection pre-fills a domain rule while VPN stays connected',
+    (tester) async {
+      snapshotState = 'connected';
+      await tester.pumpWidget(const MobileRoutingStudio());
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.text('最近连接'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('最近连接'));
+      await tester.pumpAndSettle();
+      expect(find.text('api.example.test · 443'), findsOneWidget);
+      await tester.tap(find.byTooltip('快捷分流'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('域名：api.example.test'));
+      await tester.pumpAndSettle();
+      expect(
+        tester.widget<TextField>(find.byType(TextField)).controller!.text,
+        'api.example.test',
+      );
+      await tester.tap(find.text('选择出口'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('直连 · DIRECT').last);
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.text('保存规则'));
+      await tester.tap(find.text('保存规则'));
+      await tester.pumpAndSettle();
+      expect(savedRules, [
+        {'app': '', 'domain': 'api.example.test', 'outlet': 'DIRECT'},
+      ]);
+      expect(calls, isNot(contains('disconnect')));
+      expect(calls, isNot(contains('connect')));
+      expect(find.text('最近连接'), findsOneWidget);
+    },
+  );
 
   testWidgets('competing VPN is reported and stopping cannot be repeated', (
     tester,
@@ -559,9 +610,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(
         tester
-            .renderObject<RenderParagraph>(
-              find.text('包含子域名；按应用分流时可留空。'),
-            )
+            .renderObject<RenderParagraph>(find.text('包含子域名；按应用分流时可留空。'))
             .didExceedMaxLines,
         isFalse,
         reason: '大字号下完整显示域名填写说明',

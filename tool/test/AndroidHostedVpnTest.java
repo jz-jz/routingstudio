@@ -48,6 +48,8 @@ public final class AndroidHostedVpnTest extends Instrumentation {
                 profile.write(PROFILE.getBytes(StandardCharsets.UTF_8));
             }
 
+            verifyAtomicProfileRecovery(context);
+            verifyConcurrentProfileAccess(context);
             probe("baseline", SELECTED, "tcp", 17280, true);
             ResultReceiver receiver = new ResultReceiver(new Handler(Looper.getMainLooper())) {
                 @Override
@@ -91,6 +93,74 @@ public final class AndroidHostedVpnTest extends Instrumentation {
             result.putString("routingstudio_hosted_vpn", failure.toString());
             finish(Activity.RESULT_CANCELED, result);
         }
+    }
+
+    private void verifyAtomicProfileRecovery(Context context) throws Exception {
+        File base = new File(context.getNoBackupFilesDir(), "routing-vpn-profile.yml");
+        File backup = new File(base.getPath() + ".bak");
+        Class<?> type = context.getClassLoader().loadClass(APP + ".VpnProfileStore");
+        Object store = type.getDeclaredConstructor(Context.class).newInstance(context);
+        byte[] expected = PROFILE.getBytes(StandardCharsets.UTF_8);
+        // 真实 AtomicFile 的旧版恢复布局：仅剩备份，或备份旁存在未提交的新正文。
+        for (boolean partialBase : new boolean[] {false, true}) {
+            runOnMainSync(() -> {
+                // 与启动页的主线程读取分开，原子地布置一次已经中断的持久状态。
+                if (!base.renameTo(backup)) throw new AssertionError("Cannot stage interrupted profile write");
+                if (partialBase) {
+                    try (FileOutputStream partial = new FileOutputStream(base)) {
+                        partial.write("rules: [incomplete".getBytes(StandardCharsets.UTF_8));
+                    } catch (java.io.IOException error) {
+                        throw new AssertionError("Cannot stage partial profile write", error);
+                    }
+                }
+            });
+            if (!Boolean.TRUE.equals(type.getDeclaredMethod("exists").invoke(store))) {
+                throw new AssertionError("Interrupted atomic profile write was reported missing");
+            }
+            byte[] restored = (byte[]) type.getDeclaredMethod("read").invoke(store);
+            if (!java.util.Arrays.equals(expected, restored) || backup.exists()) {
+                throw new AssertionError("Atomic profile recovery did not preserve committed data");
+            }
+        }
+        sendStatus(0, message("profile_recovery", "passed"));
+    }
+
+    private void verifyConcurrentProfileAccess(Context context) throws Exception {
+        Class<?> type = context.getClassLoader().loadClass(APP + ".VpnProfileStore");
+        Object writer = type.getDeclaredConstructor(Context.class).newInstance(context);
+        Object reader = type.getDeclaredConstructor(Context.class).newInstance(context);
+        byte[] expected = PROFILE.getBytes(StandardCharsets.UTF_8);
+        Object preview = type.getDeclaredMethod("previewImport", java.io.InputStream.class)
+                .invoke(writer, new java.io.ByteArrayInputStream(expected));
+        java.lang.reflect.Method confirm = type.getDeclaredMethod("confirmImport", preview.getClass());
+        java.lang.reflect.Method exists = type.getDeclaredMethod("exists");
+        java.lang.reflect.Method read = type.getDeclaredMethod("read");
+        java.util.concurrent.atomic.AtomicReference<Exception> failure = new java.util.concurrent.atomic.AtomicReference<>();
+        java.util.concurrent.CountDownLatch start = new java.util.concurrent.CountDownLatch(1);
+        Thread writing = new Thread(() -> {
+            try {
+                start.await();
+                for (int i = 0; i < 40; i++) confirm.invoke(writer, preview);
+            } catch (Exception error) { failure.set(error); }
+        });
+        Thread reading = new Thread(() -> {
+            try {
+                start.await();
+                for (int i = 0; i < 80; i++) {
+                    if (!Boolean.TRUE.equals(exists.invoke(reader)) ||
+                            !java.util.Arrays.equals(expected, (byte[]) read.invoke(reader)))
+                        throw new java.io.IOException("并发读取恢复了仍在写入的 AtomicFile");
+                }
+            } catch (Exception error) { failure.set(error); }
+        });
+        writing.start();
+        reading.start();
+        start.countDown();
+        writing.join(15_000);
+        reading.join(15_000);
+        if (writing.isAlive() || reading.isAlive() || failure.get() != null)
+            throw new AssertionError("配置原子写入与多实例读取未串行完成", failure.get());
+        sendStatus(0, message("profile_concurrency", "passed"));
     }
 
     private void expectState(String expected) throws InterruptedException {

@@ -13,10 +13,14 @@ internal sealed class ConnectionRecord
     internal readonly string Problem;
     internal readonly string MatchedRule;
     internal readonly string Network;
+    internal readonly string Host;
+    internal readonly int Port;
+    internal readonly string Process;
 
-    internal ConnectionRecord(string target, string outlet, string problem, string matchedRule, string network)
+    internal ConnectionRecord(string target, string outlet, string problem, string matchedRule, string network, ProxyRequest request = null)
     {
         Target = target; Outlet = outlet; Problem = problem; MatchedRule = matchedRule; Network = network;
+        Host = request?.Host; Port = request?.Port ?? 0; Process = request?.Process;
     }
 }
 
@@ -551,10 +555,10 @@ internal sealed class ProxyEngine : IDisposable
         string outlet = decision == null ? "未选定出口" : decision.Policy == decision.Outlet
             ? decision.Outlet : decision.Policy + "[" + decision.Outlet + "]";
         string rule = decision?.MatchedRule ?? "尚未完成规则匹配";
-        events.Enqueue(new ConnectionRecord(target, outlet, problem, rule, network));
+        events.Enqueue(new ConnectionRecord(target, outlet, problem, rule, network, request));
         if (Interlocked.Increment(ref eventCount) > 256 && events.TryDequeue(out _)) Interlocked.Decrement(ref eventCount);
         AddLog(problem == null ? "info" : "warning", network + " " + target + " → " + outlet + " · " +
-            (problem ?? "已建立出口") + " · " + rule + " · 来源 " + (request.Process ?? "未识别"));
+            (problem ?? "已建立出口") + " · " + rule + " · 来源 " + (request.Process ?? "未识别"), request);
     }
 
     private void Observe(int port, ProxyStreamEvent entry)
@@ -571,7 +575,7 @@ internal sealed class ProxyEngine : IDisposable
         {
             active.TryRemove(entry.Id, out _);
             routes.TryRemove(entry.Request, out _);
-            if (entry.Problem != null) AddLog("warning", "连接已结束：" + entry.Problem);
+            if (entry.Problem != null) AddLog("warning", "连接已结束：" + entry.Problem, entry.Request);
             return;
         }
         if (!routes.TryGetValue(entry.Request, out RouteInfo info))
@@ -591,7 +595,7 @@ internal sealed class ProxyEngine : IDisposable
         string outlet = info.Decision.Policy == info.Decision.Outlet ? info.Decision.Outlet :
             info.Decision.Policy + "[" + info.Decision.Outlet + "]";
         active[info.Id] = new ActiveConnection(info.Id.ToString("N"), request.Process, info.Network, target, outlet,
-            info.Decision.MatchedRule, uploaded, downloaded, info.StartedAt);
+            info.Decision.MatchedRule, uploaded, downloaded, info.StartedAt, request.Host, request.Port);
     }
 
     internal Task<ActiveConnection[]> ReadConnectionsAsync(CancellationToken cancellation)
@@ -600,9 +604,10 @@ internal sealed class ProxyEngine : IDisposable
         return Task.FromResult(active.Values.OrderByDescending(entry => entry.startedAt).Take(200).ToArray());
     }
 
-    private void AddLog(string level, string message)
+    private void AddLog(string level, string message, ProxyRequest request = null)
     {
-        logs.Enqueue(new RuntimeLog(DateTime.Now.ToString("HH:mm:ss"), level, "自研路由核心", message));
+        logs.Enqueue(new RuntimeLog(DateTime.Now.ToString("HH:mm:ss"), level, "自研路由核心", message,
+            request?.Host, request?.Port ?? 0, request?.Process));
         if (Interlocked.Increment(ref logCount) > 256 && logs.TryDequeue(out _)) Interlocked.Decrement(ref logCount);
     }
 

@@ -1,3 +1,4 @@
+import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:file_selector_platform_interface/file_selector_platform_interface.dart';
@@ -6,6 +7,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import 'bridge.dart';
+import 'app_maintenance.dart';
 import 'routing_design.dart';
 import 'window_chrome.dart';
 
@@ -65,6 +67,7 @@ class _StudioState extends State<Studio> {
   int selected = 0;
   bool onlyFailures = false;
   bool _validationRequested = false;
+  bool _quickRouteWaiting = false;
   ({int? page, String message})? _actionIssue;
   _ConnectionMode connectionMode = _ConnectionMode.records;
   final connectionSearch = TextEditingController();
@@ -90,6 +93,13 @@ class _StudioState extends State<Studio> {
         data['busy'] != true) {
       _finishValidation();
     }
+    if (_quickRouteWaiting &&
+        oldWidget.snapshot['busy'] == true &&
+        data['busy'] != true) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _finishQuickRoute();
+      });
+    }
   }
 
   @override
@@ -103,6 +113,7 @@ class _StudioState extends State<Studio> {
   String get runtimeStatus => switch (data) {
     _ when widget.platformNotice != null => '不可用',
     _ when data.isEmpty => '正在读取',
+    {'updateRecoveryBlocked': true} => '更新恢复待处理',
     {'recoveryIssue': final String _} => '网络恢复待确认',
     {'busy': true, 'status': final String status} => status,
     {'running': true, 'capture': {'active': true}} => '系统分流中',
@@ -122,6 +133,9 @@ class _StudioState extends State<Studio> {
     final profileIssue = data['issue'] as String?;
     final rulesIssue = data['rulesRestoreIssue'] as String?;
     return widget.platformNotice ??
+        (data['updateRecoveryBlocked'] == true
+            ? ((data['update'] as Json?)?['error'] as String?)
+            : null) ??
         (data['recoveryIssue'] as String?) ??
         (widget.page != 0 ? rulesIssue : null) ??
         (widget.page != 3 ? profileIssue : null) ??
@@ -785,12 +799,14 @@ class _StudioState extends State<Studio> {
       stale: data['connectionsStale'] == true,
       running: running,
       probe: _connectionProbe(),
+      onRoute: editable ? _quickRoute : null,
     ),
     _ConnectionMode.records => _connectionRecords(),
     _ConnectionMode.logs => _RuntimeLogs(
       logs: rows('logs'),
       search: logSearch,
       copy: _copyText,
+      onRoute: editable ? _quickRoute : null,
     ),
   };
 
@@ -910,6 +926,10 @@ class _StudioState extends State<Studio> {
                         ),
                       ],
                     ),
+                  ),
+                  _ConnectionActions(
+                    item: item,
+                    onRoute: editable ? _quickRoute : null,
                   ),
                   const SizedBox(width: 5),
                   ConstrainedBox(
@@ -1162,6 +1182,15 @@ class _StudioState extends State<Studio> {
                 _perform('setUniVpnAutoImport', {'enabled': enabled}),
           ),
           const SizedBox(height: 12),
+        ],
+        if (data['update'] case final Json update) ...[
+          AppMaintenance(
+            update: update,
+            startup: data['startup'] as Json?,
+            enabled: ready && !widget.working && data['busy'] != true,
+            command: _perform,
+          ),
+          const SizedBox(height: 14),
         ],
         if (narrow)
           Column(
@@ -1424,6 +1453,45 @@ class _StudioState extends State<Studio> {
       onlyFailures = false;
     });
     widget.onNavigate(2);
+  }
+
+  Future<void> _quickRoute(int kind, String target) async {
+    if (_actionIssue != null) setState(() => _actionIssue = null);
+    final changed = await showDialog<bool>(
+      context: context,
+      builder: (_) => _Editor(
+        options: (data['policies'] as List).cast<String>(),
+        initialKind: kind,
+        initialTarget: target,
+        quick: true,
+        submit: (rule) => widget.command('quickRoute', {'rule': rule}),
+      ),
+    );
+    if (changed != true || !mounted) return;
+    await WidgetsBinding.instance.endOfFrame;
+    if (!mounted) return;
+    _quickRouteWaiting = true;
+    if (data['busy'] == true) {
+      _toast('快捷规则已保存，正在应用。已有连接保持原出口。');
+    } else {
+      _finishQuickRoute();
+    }
+  }
+
+  void _finishQuickRoute() {
+    if (!_quickRouteWaiting) return;
+    _quickRouteWaiting = false;
+    if (running && (pendingChanges || data['warning'] == true)) {
+      setState(
+        () => _actionIssue = (
+          page: null,
+          message:
+              '快捷规则已保存，但未应用。${data['message'] as String? ?? '请重试「保存并应用」。'}',
+        ),
+      );
+    } else {
+      _toast(running ? '快捷规则已应用，新连接生效；已有连接保持原出口。' : '快捷规则已保存，下次启动生效。');
+    }
   }
 
   Future<void> _newApplicationRule() async {

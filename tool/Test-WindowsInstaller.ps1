@@ -52,9 +52,10 @@ function Test-InstalledBridge([string] $Executable, [string] $State, [string] $R
     }
 }
 
-function Invoke-InstalledBridge([Diagnostics.Process] $Bridge, [string] $Command, [string] $Value) {
+function Invoke-InstalledBridge([Diagnostics.Process] $Bridge, [string] $Command, [string] $Value, [Nullable[bool]] $Enabled) {
     $request = @{ id = 1; command = $Command }
     if ($PSBoundParameters.ContainsKey('Value')) { $request.value = $Value }
+    if ($PSBoundParameters.ContainsKey('Enabled')) { $request.enabled = [bool]$Enabled }
     $Bridge.StandardInput.WriteLine((ConvertTo-Json -InputObject $request -Compress))
     $Bridge.StandardInput.Flush()
     $line = $Bridge.StandardOutput.ReadLineAsync()
@@ -96,7 +97,13 @@ function Test-InstalledTun([string] $Executable, [string] $Directory, [string] $
     $failure = $null
     try {
         $null = $bridge.StandardError.BaseStream.CopyToAsync([IO.Stream]::Null)
+        $null = Invoke-InstalledBridge $bridge completeUpdateStartup
         Wait-InstalledBridgeState $bridge 'initial recovery' { param($state) $state.busy -eq $false }
+        $startup = Invoke-InstalledBridge $bridge setStartup -Enabled $true
+        if ($startup.startup.enabled -ne $true) { throw '登录启动未正确登记。' }
+        $disabled = Invoke-InstalledBridge $bridge setStartup -Enabled $false
+        if ($disabled.startup.enabled -ne $false) { throw '登录启动未正确关闭。' }
+        $null = Invoke-InstalledBridge $bridge setStartup -Enabled $true
         $null = Invoke-InstalledBridge $bridge profile $profile
         $null = Invoke-InstalledBridge $bridge confirmClashImport
         $null = Invoke-InstalledBridge $bridge setCaptureMode tun
@@ -165,6 +172,8 @@ foreach ($test in 'routingstudio_windows_tray_test', 'routingstudio_windows_fram
 
 $sandbox = Join-Path $repo "build/.tmp/installer-smoke-$([Guid]::NewGuid().ToString('N'))"
 $installedDivertDriver = [IO.Path]::GetFullPath((Join-Path $target 'bridge/native/WinDivert64.sys'))
+$startupName = 'RoutingStudio.' + [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData(
+    [Text.Encoding]::UTF8.GetBytes($target.ToUpperInvariant()))).Substring(0, 16)
 
 function Test-DriverPendingDeletion([string] $Driver) {
     $sessionManager = Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager'
@@ -249,6 +258,10 @@ try {
     }
 
     if (!$failures.Count) {
+        $run = Get-ItemProperty -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -ErrorAction SilentlyContinue
+        if ($null -ne $run -and $null -ne $run.PSObject.Properties[$startupName]) {
+            throw '卸载后仍有本目录的登录启动登记。'
+        }
         foreach ($relative in $verified.RuntimePaths) {
             if (Test-Path -LiteralPath (Join-Path $target $relative)) {
                 throw "A packaged runtime file remains after uninstall: $relative"

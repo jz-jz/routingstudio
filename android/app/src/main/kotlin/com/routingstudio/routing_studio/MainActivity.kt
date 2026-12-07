@@ -33,6 +33,11 @@ class MainActivity : FlutterActivity() {
     private val profile by lazy { VpnProfileStore(applicationContext) }
     private val preferences by lazy { getSharedPreferences("vpn_scope", Context.MODE_PRIVATE) }
     private val uniVpnPreferences by lazy { getSharedPreferences("univpn_site", Context.MODE_PRIVATE) }
+    private var maintenanceChannel: MethodChannel? = null
+    private var appUpdates: AppUpdates? = null
+    private var resumed = false
+    private var automaticInstallVersion: String? = null
+    private var maintenanceNotice: String? = null
     private var state = VpnStatus.STOPPED.wire
     private var visible = false
     private var observation: StatusConnection? = null
@@ -41,15 +46,28 @@ class MainActivity : FlutterActivity() {
     private var clashPreview: VpnProfileStore.ImportPreview? = null
     private var pendingRule: MethodChannel.Result? = null
     private var pendingConsent: ConnectRequest? = null
+    private var connectionRecords: List<Map<String, Any?>> = emptyList()
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         channel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, channelName).also {
             it.setMethodCallHandler(::handleCall)
         }
+        appUpdates = AppUpdates(applicationContext, {
+            maintenanceNotice = null
+            notifyMaintenance()
+            maybeInstallAutomaticUpdate()
+        }, ::canInstallUpdate)
+        maintenanceChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, maintenanceChannelName).also {
+            it.setMethodCallHandler(::handleMaintenance)
+        }
     }
 
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        maintenanceChannel?.setMethodCallHandler(null)
+        maintenanceChannel = null
+        appUpdates?.close()
+        appUpdates = null
         channel?.setMethodCallHandler(null)
         channel = null
         super.cleanUpFlutterEngine(flutterEngine)
@@ -59,6 +77,22 @@ class MainActivity : FlutterActivity() {
         super.onStart()
         visible = true
         synchronizeState()
+        appUpdates?.let { updates ->
+            if (updates.state()["automatic"] == true && updates.state()["busy"] != true && updates.state()["ready"] != true)
+                updates.check()
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        resumed = true
+        notifyMaintenance()
+        maybeInstallAutomaticUpdate()
+    }
+
+    override fun onPause() {
+        resumed = false
+        super.onPause()
     }
 
     override fun onStop() {
@@ -76,79 +110,175 @@ class MainActivity : FlutterActivity() {
         pendingRule = null
         pendingConsent = null
         startup = null
+        appUpdates?.close()
         fileExecutor.shutdown()
         super.onDestroy()
     }
 
     private fun handleCall(call: MethodCall, result: MethodChannel.Result) {
-        when (call.method) {
-            "snapshot" -> {
-                if (state == statusUnavailable) synchronizeState()
-                result.success(mapOf(
-                    "state" to state,
-                    "hasProfile" to profile.exists(),
-                    "selected" to preferences.getStringSet("applications", emptySet()).orEmpty().toList(),
-                ))
-            }
-            "applications" -> result.success(applications())
-            "readBundledNotices" -> readBundledNotices(result)
-            "chooseProfile" -> chooseProfile(result)
-            "confirmClashImport" -> confirmClashImport(result)
-            "discardClashImport" -> {
-                clashPreview = null
-                result.success(null)
-            }
-            "chooseUniVpnSite" -> chooseProfile(result, uniVpnDocumentRequest)
-            "loadUniVpnSite" -> {
-                val host = uniVpnPreferences.getString("host", null)
-                val site = host?.let {
-                    UniVpnSite.create(it, uniVpnPreferences.getInt("port", 0), uniVpnPreferences.getString("username", null))
+        try {
+            when (call.method) {
+                "snapshot" -> {
+                    if (state == statusUnavailable) synchronizeState()
+                    result.success(mapOf(
+                        "state" to state,
+                        "hasProfile" to profile.exists(),
+                        "selected" to preferences.getStringSet("applications", emptySet()).orEmpty().toList(),
+                    ))
                 }
-                result.success(site?.fields())
-            }
-            "saveUniVpnSite" -> saveUniVpnSite(call, result)
-            "quickRuleOutlets" -> readOrWriteRule(result, profile::quickRuleOutlets)
-            "prependQuickRule" -> {
-                val arguments = call.arguments as? Map<*, *>
-                val app = arguments?.get("app") as? String
-                val domain = arguments?.get("domain") as? String
-                val outlet = arguments?.get("outlet") as? String
-                val selected = preferences.getStringSet("applications", emptySet()).orEmpty()
-                if (app == null || domain == null || outlet == null) {
-                    result.error("rule_invalid", null, null)
-                } else if (selected.isEmpty() || (app.isNotEmpty() && app !in selected)) {
-                    result.error("invalid_app_scope", null, null)
-                } else {
-                    readOrWriteRule(result) {
-                        profile.prependQuickRule(app, domain, outlet)
-                        null
+                "connectionRecords" -> {
+                    val connection = observation
+                    if (connection != null) connection.readConnections(result)
+                    else if (isActive() || state == checking || state == statusUnavailable) result.error("status_unavailable", null, null)
+                    else result.success(connectionRecords)
+                }
+                "applications" -> result.success(applications())
+                "readBundledNotices" -> readBundledNotices(result)
+                "chooseProfile" -> chooseProfile(result)
+                "confirmClashImport" -> confirmClashImport(result)
+                "discardClashImport" -> {
+                    clashPreview = null
+                    result.success(null)
+                }
+                "chooseUniVpnSite" -> chooseProfile(result, uniVpnDocumentRequest)
+                "loadUniVpnSite" -> {
+                    val host = uniVpnPreferences.getString("host", null)
+                    val site = host?.let {
+                        UniVpnSite.create(it, uniVpnPreferences.getInt("port", 0), uniVpnPreferences.getString("username", null))
+                    }
+                    result.success(site?.fields())
+                }
+                "saveUniVpnSite" -> saveUniVpnSite(call, result)
+                "quickRuleOutlets" -> readOrWriteRule(result, profile::quickRuleOutlets)
+                "prependQuickRule" -> {
+                    val arguments = call.arguments as? Map<*, *>
+                    val app = arguments?.get("app") as? String
+                    val domain = arguments?.get("domain") as? String
+                    val outlet = arguments?.get("outlet") as? String
+                    val selected = preferences.getStringSet("applications", emptySet()).orEmpty()
+                    if (app == null || domain == null || outlet == null) {
+                        result.error("rule_invalid", null, null)
+                    } else if (selected.isEmpty() || (app.isNotEmpty() && app !in selected)) {
+                        result.error("invalid_app_scope", null, null)
+                    } else {
+                        readOrWriteRule(result) {
+                            profile.prependQuickRule(app, domain, outlet)
+                            null
+                        }
                     }
                 }
-            }
-            "saveScope" -> {
-                val selected = call.arguments as? List<*>
-                if (!canConfigure() || selected == null || selected.size > 100 ||
-                    selected.any { it !is String || it.isBlank() || it == packageName }) {
-                    result.error("invalid_app_scope", null, null)
-                } else {
-                    preferences.edit().putStringSet("applications", selected.filterIsInstance<String>().toSet()).apply()
-                    result.success(null)
+                "saveScope" -> {
+                    val selected = call.arguments as? List<*>
+                    if (!canConfigure() || selected == null || selected.size > 100 ||
+                        selected.any { it !is String || it.isBlank() || it == packageName }) {
+                        result.error("invalid_app_scope", null, null)
+                    } else {
+                        preferences.edit().putStringSet("applications", selected.filterIsInstance<String>().toSet()).apply()
+                        result.success(null)
+                    }
                 }
-            }
-            "connect" -> requestConsent(result)
-            "disconnect" -> {
-                if (!isActive() || state == VpnStatus.STOPPING.wire) {
-                    result.error("busy", null, null)
-                    return
+                "connect" -> requestConsent(result)
+                "disconnect" -> {
+                    if (!isActive() || state == VpnStatus.STOPPING.wire) {
+                        result.error("busy", null, null)
+                        return
+                    }
+                    try {
+                        startService(RoutingVpnService.stopIntent(this))
+                        result.success(null)
+                    } catch (_: IllegalStateException) {
+                        result.error("foreground_denied", null, null)
+                    }
                 }
-                try {
-                    startService(RoutingVpnService.stopIntent(this))
-                    result.success(null)
-                } catch (_: IllegalStateException) {
-                    result.error("foreground_denied", null, null)
-                }
+                else -> result.notImplemented()
             }
-            else -> result.notImplemented()
+        } catch (_: IOException) {
+            result.error("profile_unavailable", "暂时无法读取已保存配置，请检查应用存储后重试。", null)
+        }
+    }
+
+    private fun canInstallUpdate(): Boolean =
+        resumed && visible && state == VpnStatus.STOPPED.wire && startup == null &&
+            pendingConsent == null && pendingImport == null && pendingRule == null
+
+    private fun startupIssue(): String? {
+        try {
+            if (!profile.exists()) return "请先导入并保存配置。"
+        } catch (_: IOException) {
+            return "暂时无法读取已保存配置，原配置未更改。请检查应用存储后重试。"
+        }
+        val apps = preferences.getStringSet("applications", emptySet()).orEmpty()
+        if (apps.isEmpty() || apps.size > 100) return "请先选择进入 VPN 的应用。"
+        if (VpnService.prepare(this) != null) return "请先手动启动一次 VPN 并完成 Android 系统授权。"
+        if (!isActive() && BootReceiver.hasVpn(this)) return "当前有其他 VPN，开机时将跳过恢复。"
+        return null
+    }
+
+    private fun maintenanceSnapshot(): Map<String, Any?> {
+        val update = appUpdates?.state().orEmpty().toMutableMap()
+        update["installAllowed"] = canInstallUpdate()
+        if (maintenanceNotice != null) update["message"] = maintenanceNotice
+        else if (update["ready"] == true && !packageManager.canRequestPackageInstalls())
+            update["message"] = "更新已校验。首次安装需点击安装更新，在系统设置中允许此应用安装。"
+        return mapOf("update" to update, "startup" to mapOf(
+            "enabled" to preferences.getBoolean("startOnBoot", false),
+            "error" to if (preferences.getBoolean("startOnBoot", false)) startupIssue() else null,
+        ))
+    }
+
+    private fun notifyMaintenance() {
+        maintenanceChannel?.invokeMethod("maintenanceState", maintenanceSnapshot())
+    }
+
+    private fun maybeInstallAutomaticUpdate() {
+        val updates = appUpdates ?: return
+        val snapshot = updates.state()
+        val version = snapshot["latestVersion"] as String? ?: return
+        if (snapshot["automatic"] != true || snapshot["ready"] != true || snapshot["busy"] == true ||
+            version == automaticInstallVersion || !canInstallUpdate() || !packageManager.canRequestPackageInstalls()) return
+        // 每次打开工作台对同一版本只展示一次系统确认，取消后由用户手动重试。
+        automaticInstallVersion = version
+        maintenanceNotice = updates.install(this, requestPermission = false)
+        notifyMaintenance()
+    }
+
+    private fun handleMaintenance(call: MethodCall, result: MethodChannel.Result) {
+        val updates = appUpdates
+        if (updates == null) { result.error("updates_unavailable", "更新组件不可用。", null); return }
+        try {
+            when (call.method) {
+                "snapshot" -> Unit
+                "checkUpdate" -> { maintenanceNotice = null; updates.check() }
+                "downloadUpdate" -> { maintenanceNotice = null; updates.download() }
+                "cancelUpdate" -> updates.cancel()
+                "setAutomaticUpdate" -> {
+                    updates.setAutomatic(call.argument<Boolean>("enabled") ?: throw IllegalArgumentException())
+                    maybeInstallAutomaticUpdate()
+                }
+                "installUpdate" -> {
+                    if (!canInstallUpdate()) {
+                        result.error("update_vpn_active", "请保持工作台在前台，并停止 VPN 后安装更新。", null)
+                        return
+                    }
+                    automaticInstallVersion = updates.state()["latestVersion"] as String?
+                    maintenanceNotice = updates.install(this)
+                }
+                "setStartup" -> {
+                    val enabled = call.argument<Boolean>("enabled") ?: throw IllegalArgumentException()
+                    if (enabled) startupIssue()?.let { result.error("startup_unavailable", it, null); return }
+                    if (!preferences.edit().putBoolean("startOnBoot", enabled).commit()) throw IOException("无法保存开机设置。")
+                }
+                else -> { result.notImplemented(); return }
+            }
+            result.success(maintenanceSnapshot())
+        } catch (_: IOException) {
+            result.error("maintenance_storage", "无法读取或保存维护设置，请检查网络和应用存储。", null)
+        } catch (_: android.content.ActivityNotFoundException) {
+            result.error("installer_unavailable", "此设备没有所需的系统设置或安装界面。", null)
+        } catch (_: SecurityException) {
+            result.error("maintenance_permission", "系统拒绝此次操作，请检查应用权限。", null)
+        } catch (_: IllegalArgumentException) {
+            result.error("maintenance_invalid", "维护操作参数不符合要求。", null)
         }
     }
 
@@ -174,7 +304,8 @@ class MainActivity : FlutterActivity() {
     }
 
     private fun readOrWriteRule(result: MethodChannel.Result, action: () -> Any?) {
-        if (!canConfigure() || pendingConsent != null || pendingImport != null) {
+        if (pendingRule != null || pendingConsent != null || pendingImport != null ||
+            state in listOf(checking, statusUnavailable, VpnStatus.STARTING.wire, VpnStatus.STOPPING.wire)) {
             result.error("busy", null, null)
             return
         }
@@ -434,6 +565,7 @@ class MainActivity : FlutterActivity() {
     private fun detach() {
         val connection = observation ?: return
         observation = null
+        connection.cancelRead()
         unbindService(connection)
     }
 
@@ -455,30 +587,78 @@ class MainActivity : FlutterActivity() {
     }
 
     private inner class StatusConnection : ServiceConnection {
+        private var service: Messenger? = null
+        private var pendingRecords: MethodChannel.Result? = null
         var acknowledged = false
             private set
         private val observer = Messenger(Handler(Looper.getMainLooper()) { message ->
-            if (observation !== this || message.what != RoutingVpnService.observeMessage ||
-                message.sendingUid != android.os.Process.myUid()) {
+            if (observation !== this || message.sendingUid != android.os.Process.myUid()) {
                 false
-            } else {
-                val status = message.data.getString(RoutingVpnService.stateKey)
-                if (status != null && (status != VpnStatus.STOPPED.wire || startup?.acknowledged != false)) {
-                    acknowledged = true
-                    startup = null
-                    updateState(status)
+            } else when (message.what) {
+                RoutingVpnService.observeMessage -> {
+                    val status = message.data.getString(RoutingVpnService.stateKey)
+                    if (status != null && (status != VpnStatus.STOPPED.wire || startup?.acknowledged != false)) {
+                        acknowledged = true
+                        startup = null
+                        updateState(status)
+                    }
+                    true
                 }
-                true
+                RoutingVpnService.connectionsMessage -> {
+                    receiveConnections(message.data)
+                    true
+                }
+                else -> false
             }
         })
 
         override fun onServiceConnected(name: ComponentName, binder: IBinder) {
             if (observation !== this) return
             try {
-                Messenger(binder).send(Message.obtain(null, RoutingVpnService.observeMessage).apply { replyTo = observer })
+                val remote = Messenger(binder)
+                service = remote
+                remote.send(Message.obtain(null, RoutingVpnService.observeMessage).apply { replyTo = observer })
             } catch (_: RemoteException) {
                 disconnected()
             }
+        }
+
+        fun readConnections(result: MethodChannel.Result) {
+            val remote = service
+            if (remote == null || pendingRecords != null) {
+                result.error("busy", null, null)
+                return
+            }
+            pendingRecords = result
+            try {
+                remote.send(Message.obtain(null, RoutingVpnService.connectionsMessage).apply { replyTo = observer })
+            } catch (_: RemoteException) {
+                cancelRead()
+                return
+            }
+            main.postDelayed({
+                if (pendingRecords === result) cancelRead()
+            }, 3_000)
+        }
+
+        @Suppress("DEPRECATION")
+        private fun receiveConnections(data: Bundle) {
+            val records = data.getParcelableArrayList<Bundle>("connections") ?: return
+            connectionRecords = records.map { record -> mapOf(
+                "sequence" to record.getLong("sequence"), "time" to record.getLong("time"),
+                "app" to record.getString("app"), "domain" to record.getString("domain"),
+                "host" to record.getString("host"), "port" to record.getInt("port"),
+                "outlet" to record.getString("outlet"), "outcome" to record.getString("outcome"),
+            ) }
+            val reply = pendingRecords
+            pendingRecords = null
+            reply?.success(connectionRecords)
+        }
+
+        fun cancelRead() {
+            val reply = pendingRecords
+            pendingRecords = null
+            reply?.error("status_unavailable", null, null)
         }
 
         override fun onServiceDisconnected(name: ComponentName) = disconnected()
@@ -503,11 +683,14 @@ class MainActivity : FlutterActivity() {
         if (state == value) return
         state = value
         channel?.invokeMethod("vpnState", value)
+        notifyMaintenance()
+        maybeInstallAutomaticUpdate()
     }
 
     private data class ConnectRequest(val apps: List<String>, val result: MethodChannel.Result)
 
     private companion object {
+        const val maintenanceChannelName = "routingstudio/app_maintenance"
         const val channelName = "routingstudio/android_vpn"
         const val checking = "checking"
         const val statusUnavailable = "status_unavailable"

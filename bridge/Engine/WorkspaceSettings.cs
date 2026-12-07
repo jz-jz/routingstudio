@@ -3,11 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Text;
-#if NET10_0_OR_GREATER
 using System.Text.Json;
-#else
-using System.Web.Script.Serialization;
-#endif
 
 namespace RoutingStudio
 {
@@ -59,6 +55,14 @@ namespace RoutingStudio
         internal string DefaultRulesPath => Path.Combine(Path.GetDirectoryName(path), "rules.json");
         internal bool UniVpnAutoImport => data.UniVpnAutoImport;
         internal string CaptureMode => data.CaptureMode;
+        internal bool AutomaticUpdate => data.AutomaticUpdate;
+
+        internal void SetAutomaticUpdate(bool enabled)
+        {
+            SettingsData updated = data.Copy();
+            updated.AutomaticUpdate = enabled;
+            Save(updated);
+        }
 
         internal Dictionary<string, string> PolicyChoices(string fingerprint)
         {
@@ -183,42 +187,26 @@ namespace RoutingStudio
             data = updated;
         }
 
-        internal static T Read<T>(string path)
+        internal static T Read<T>(string path, FileShare share = FileShare.Read)
         {
-            using (var file = File.OpenRead(path))
+            using (var file = new FileStream(path, FileMode.Open, FileAccess.Read, share))
             {
                 if (file.Length > 1024 * 1024)
                     throw new InvalidDataException("文件超过 1 MiB。");
                 using (var reader = new StreamReader(file, Utf8, true))
                 {
-#if NET10_0_OR_GREATER
                     try { return JsonSerializer.Deserialize<T>(reader.ReadToEnd()); }
                     catch (JsonException error)
                     {
                         throw new InvalidDataException("JSON 无法读取，请检查文件格式与字符编码。", error);
                     }
-#else
-                    try { return new JavaScriptSerializer().Deserialize<T>(reader.ReadToEnd()); }
-                    catch (ArgumentException)
-                    {
-                        throw new InvalidDataException("JSON 无法读取，请检查文件格式与字符编码。");
-                    }
-                    catch (InvalidOperationException)
-                    {
-                        throw new InvalidDataException("JSON 数据结构不符合工作台格式。");
-                    }
-#endif
                 }
             }
         }
 
         internal static void Write<T>(string path, T value)
         {
-#if NET10_0_OR_GREATER
             WriteText(path, JsonSerializer.Serialize(value));
-#else
-            WriteText(path, new JavaScriptSerializer().Serialize(value));
-#endif
         }
 
         internal static void WriteText(string path, string text)
@@ -261,6 +249,7 @@ namespace RoutingStudio
         public int DefaultPort { get; set; }
         public Dictionary<string, int> Applications { get; set; }
         public bool UniVpnAutoImport { get; set; }
+        public bool AutomaticUpdate { get; set; }
         public string ClashSubscriptionName { get; set; }
         public UniVpnGateway[] UniVpnGateways { get; set; }
         public Dictionary<string, SavedPolicyChoices> PolicySelections { get; set; } = new(StringComparer.Ordinal);

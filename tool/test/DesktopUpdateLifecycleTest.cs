@@ -1,0 +1,236 @@
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
+
+namespace RoutingStudio;
+
+internal static class DesktopUpdateLifecycleTest
+{
+    internal static async Task<int> Run(string[] args)
+    {
+        if (Environment.GetEnvironmentVariable("GITHUB_ACTIONS") != "true" ||
+            Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT") != "github-hosted")
+            throw new InvalidOperationException("真实更新事务仅在隔离托管 Windows runner 验收。");
+        if (args is ["worker", var target, var package, var appPid])
+            return PrepareHelper(target, package, int.Parse(appPid));
+        if (args.Length != 3) throw new ArgumentException("需要新包、固定旧包和独立验收目录。");
+        foreach (bool installed in new[] { false, true })
+            foreach (bool crash in new[] { false, true })
+                await Scenario(args[0], args[1], args[2], installed, crash);
+        return 0;
+    }
+
+    private static int PrepareHelper(string target, string package, int applicationPid)
+    {
+        using var application = Process.GetProcessById(applicationPid);
+        string stage = UpdateFiles.NewStage(target);
+        string payload = Directory.CreateDirectory(Path.Combine(stage, "payload")).FullName;
+        Version version = DesktopUpdate.ParseVersion(Path.GetFileName(package).Split('-')[1]);
+        var files = WindowsUpdatePackage.Extract(package, payload, version, CancellationToken.None);
+        string name = Path.GetFileName(package);
+        File.Copy(package, Path.Combine(stage, name));
+        var plan = new DesktopUpdatePlan
+        {
+            Target = target, Stage = stage, Files = files, Version = version.ToString(3),
+            PriorVersion = DesktopUpdate.ReadProductVersion(target).ToString(3), Package = name,
+            PackageHash = Hash(package), PackageSize = new FileInfo(package).Length,
+            Nonce = Convert.ToHexString(RandomNumberGenerator.GetBytes(32)), Phase = "armed",
+            ApplicationPid = applicationPid, ApplicationStarted = application.StartTime.ToUniversalTime().Ticks,
+            BridgePid = Environment.ProcessId, BridgeStarted = Process.GetCurrentProcess().StartTime.ToUniversalTime().Ticks,
+            Installed = WindowsUpdatePackage.IsInstalled(target)
+        };
+        UpdateFiles.WritePlan(plan);
+        using var helper = Start(Path.Combine(payload, "bridge", "RoutingBridge.exe"), "--apply-update", Path.Combine(stage, "plan.json"));
+        var clock = Stopwatch.StartNew();
+        while (clock.Elapsed < TimeSpan.FromSeconds(8))
+        {
+            if (helper.HasExited) throw new IOException("实际更新助手未能启动。");
+            if (DesktopUpdate.HelperAcknowledged(UpdateFiles.ReadPlan(stage), stage, plan.Nonce,
+                helper.Id, helper.StartTime.ToUniversalTime().Ticks))
+            {
+                Console.WriteLine(stage);
+                return 0;
+            }
+            Thread.Sleep(50);
+        }
+        throw new TimeoutException("实际更新助手未确认启动。");
+    }
+
+    private static async Task Scenario(string package, string baseline, string root, bool installed, bool crash)
+    {
+        string label = (installed ? "installed" : "portable") + (crash ? "-rollback" : "-commit");
+        Version releaseVersion = DesktopUpdate.ParseVersion(Path.GetFileName(package).Split('-')[1]);
+        Console.WriteLine("RUN  3.6.0 → " + releaseVersion.ToString(3) + " " + label);
+        string target = Directory.CreateDirectory(Path.Combine(root, label)).FullName;
+        string updateStage = null;
+        Process old = null;
+        try
+        {
+            if (installed) WindowsUpdatePackage.Install(baseline, target);
+            else
+            {
+                try { WindowsUpdatePackage.Extract(baseline, target, new Version(3, 6, 0), CancellationToken.None); }
+                catch (InvalidDataException error) when (error.Message == "更新桥接版本不符。" &&
+                    DesktopUpdate.ReadProductVersion(target) == new Version(3, 6, 0) &&
+                    FileVersionInfo.GetVersionInfo(Path.Combine(target, "bridge", "RoutingBridge.exe")).ProductVersion!.StartsWith("1.0.0", StringComparison.Ordinal))
+                {
+                    // 固定旧版包已按公开散列核验；仅旧 bridge 元数据缺失，不放宽生产更新入口。
+                }
+            }
+            if (DesktopUpdate.ReadProductVersion(target) != new Version(3, 6, 0))
+                throw new IOException("验收基线不是实际 3.6.0 程序。");
+            WriteManifest(target);
+            string workspace = Directory.CreateDirectory(Path.Combine(target, "bridge", "workspace")).FullName;
+            const string settings = "{\"DefaultPort\":0,\"Applications\":{},\"CaptureMode\":\"manual\"}";
+            File.WriteAllText(Path.Combine(workspace, "workspace.json"), settings, new UTF8Encoding(false));
+            File.WriteAllText(Path.Combine(target, "user-preserve.txt"), "保留用户内容", new UTF8Encoding(false));
+            old = Start(Path.Combine(target, "RoutingStudio.exe"));
+            await WaitWindow(old);
+            using var worker = StartWorker(target, package, old.Id);
+            string line = await worker.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(30));
+            await worker.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10));
+            if (worker.ExitCode != 0 || string.IsNullOrEmpty(line)) throw new IOException("更新准备工作进程失败。");
+            updateStage = line;
+            var armed = UpdateFiles.ReadPlan(updateStage);
+            using var helper = Process.GetProcessById(armed.HelperPid);
+            if (!PostMessage(old.MainWindowHandle, 0x0010, IntPtr.Zero, IntPtr.Zero))
+                throw new IOException("无法请求旧窗口正常退出。");
+            await old.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(30));
+            bool crashed = false;
+            var deadline = Stopwatch.StartNew();
+            while (!helper.HasExited && deadline.Elapsed < TimeSpan.FromSeconds(150))
+            {
+                if (crash && !crashed)
+                {
+                    foreach (var process in TargetProcesses(target, "RoutingStudio"))
+                    {
+                        using (process)
+                        {
+                            if (process.Id == old.Id) continue;
+                            process.Kill(true);
+                            await process.WaitForExitAsync();
+                            crashed = true;
+                        }
+                    }
+                }
+                await Task.Delay(20);
+            }
+            if (!helper.HasExited) throw new TimeoutException("真实更新事务未在验收期限内结束。");
+            if (crash && (!crashed || helper.ExitCode != 1) || !crash && helper.ExitCode != 0)
+                throw new IOException("更新助手提交/回滚结果不符。");
+            Version expected = crash ? new Version(3, 6, 0) : releaseVersion;
+            if (DesktopUpdate.ReadProductVersion(target) != expected ||
+                File.ReadAllText(Path.Combine(workspace, "workspace.json"), Encoding.UTF8) != settings ||
+                File.ReadAllText(Path.Combine(target, "user-preserve.txt"), Encoding.UTF8) != "保留用户内容")
+                throw new IOException("版本切换或用户数据保留验收失败。");
+            await WaitTargetWindow(target);
+            Console.WriteLine("PASS " + label + "：实际 GUI 启动确认、版本、工作区与未知文件保留");
+        }
+        finally
+        {
+            foreach (var process in TargetProcesses(target, "RoutingStudio"))
+                using (process)
+                {
+                    if (!process.HasExited && process.MainWindowHandle != IntPtr.Zero)
+                        PostMessage(process.MainWindowHandle, 0x0010, IntPtr.Zero, IntPtr.Zero);
+                    if (!process.WaitForExit(15000)) { process.Kill(true); process.WaitForExit(10000); }
+                }
+            old?.Dispose();
+            if (updateStage != null && Directory.Exists(updateStage))
+            {
+                var plan = UpdateFiles.ReadPlan(updateStage);
+                if (UpdateFiles.ProcessAlive(plan.HelperPid, plan.HelperStarted))
+                    throw new IOException("更新助手仍活跃，保留事务供恢复。");
+                if (plan.Backup != null && Directory.Exists(plan.Backup)) UpdateFiles.Recycle(plan.Backup);
+                UpdateFiles.Recycle(updateStage);
+            }
+            if (installed)
+            {
+                Uninstall(package);
+                Uninstall(baseline);
+            }
+        }
+    }
+
+    private static Process Start(string executable, params string[] args)
+    {
+        var start = new ProcessStartInfo(executable) { UseShellExecute = false,
+            CreateNoWindow = true, WorkingDirectory = Path.GetDirectoryName(executable)! };
+        foreach (string argument in args) start.ArgumentList.Add(argument);
+        return Process.Start(start) ?? throw new IOException("无法启动验收进程。");
+    }
+
+    private static Process StartWorker(string target, string package, int pid)
+    {
+        var start = new ProcessStartInfo(Environment.ProcessPath!) { UseShellExecute = false,
+            CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true };
+        foreach (string argument in new[] { "worker", target, package, pid.ToString() })
+            start.ArgumentList.Add(argument);
+        var process = Process.Start(start) ?? throw new IOException("无法启动更新准备验收。");
+        _ = process.StandardError.BaseStream.CopyToAsync(Stream.Null);
+        return process;
+    }
+
+    private static Process[] TargetProcesses(string target, string name)
+    {
+        var matches = new List<Process>();
+        foreach (var process in Process.GetProcessesByName(name))
+        {
+            try
+            {
+                if (!process.HasExited && string.Equals(process.MainModule?.FileName, Path.Combine(target, name + ".exe"),
+                    StringComparison.OrdinalIgnoreCase)) { matches.Add(process); continue; }
+            }
+            catch (InvalidOperationException) { }
+            catch (System.ComponentModel.Win32Exception error) when (error.NativeErrorCode is 87 or 299 || process.HasExited) { }
+            process.Dispose();
+        }
+        return matches.ToArray();
+    }
+
+    private static async Task WaitWindow(Process process)
+    {
+        var clock = Stopwatch.StartNew();
+        while (!process.HasExited && clock.Elapsed < TimeSpan.FromSeconds(30))
+        {
+            process.Refresh();
+            if (process.MainWindowHandle != IntPtr.Zero) return;
+            await Task.Delay(50);
+        }
+        throw new IOException("真实工作台未能打开窗口。");
+    }
+
+    private static async Task WaitTargetWindow(string target)
+    {
+        var clock = Stopwatch.StartNew();
+        while (clock.Elapsed < TimeSpan.FromSeconds(30))
+        {
+            foreach (var process in TargetProcesses(target, "RoutingStudio"))
+                using (process) if (!process.HasExited && process.MainWindowHandle != IntPtr.Zero) return;
+            await Task.Delay(50);
+        }
+        throw new IOException("更新后未重新打开预期版本的工作台。");
+    }
+
+    private static string Hash(string path)
+    {
+        using var file = File.OpenRead(path);
+        return Convert.ToHexString(SHA256.HashData(file)).ToLowerInvariant();
+    }
+
+    private static void WriteManifest(string target) => File.WriteAllLines(Path.Combine(target, "SHA256SUMS"),
+        Directory.EnumerateFiles(target, "*", SearchOption.AllDirectories).Select(path =>
+            Hash(path) + "  " + Path.GetRelativePath(target, path).Replace('\\', '/')).ToArray(), new UTF8Encoding(false));
+
+    private static void Uninstall(string package)
+    {
+        using var process = Start(Path.Combine(Environment.SystemDirectory, "msiexec.exe"), "/x", package, "/qn", "/norestart");
+        if (!process.WaitForExit(90000) || process.ExitCode is not (0 or 1605))
+            throw new IOException("更新验收安装项未能正常卸载。");
+    }
+
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool PostMessage(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
+}

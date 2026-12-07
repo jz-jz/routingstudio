@@ -761,6 +761,7 @@ internal static class NativeRoutingPlanTest
         Check(await TextAsync(newPeer, 4, token) == "back", "client upload still works after B's FIN");
 
         var active = await engine.ReadConnectionsAsync(token);
+        Check(active.Any(entry => entry.host == "shared.invalid" && entry.port == 443), "实时连接保留结构化目标");
         Check(active.Any(entry => entry.target == "shared.invalid:443" && entry.upload == 0 && entry.download == 0),
             "idle established tunnel is visible");
         using var stopDeadline = CancellationTokenSource.CreateLinkedTokenSource(token);
@@ -774,8 +775,15 @@ internal static class NativeRoutingPlanTest
 
         var records = new List<ConnectionRecord>();
         var logs = new List<string>();
+        var structuredLogs = new List<RuntimeLog>();
         while (engine.TryReadConnection(out var record)) records.Add(record);
-        while (engine.TryReadLog(out var log)) logs.Add(log.message);
+        while (engine.TryReadLog(out var log)) { logs.Add(log.message); structuredLogs.Add(log); }
+        Check(records.Any(record => record.Host == "proc.invalid" && record.Port == 80 &&
+            string.Equals(record.Process, "curl.exe", StringComparison.OrdinalIgnoreCase)),
+            "连接记录保留实际应用和目标，不依赖展示文本反向解析");
+        Check(structuredLogs.Any(log => log.host == "proc.invalid" && log.port == 80 &&
+            string.Equals(log.process, "curl.exe", StringComparison.OrdinalIgnoreCase)),
+            "运行日志提供可用于快捷分流的结构化身份");
         Check(records.Any(record => record.Target == "proc.invalid:80" && record.MatchedRule == "ProcessName(curl.exe)" &&
             record.Outlet == "A"), "real curl process rule picked A");
         Check(records.Any(record => record.Target == "preference.invalid.:80" && record.Outlet == "B" &&
