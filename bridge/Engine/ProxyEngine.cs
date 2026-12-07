@@ -291,7 +291,7 @@ internal sealed class ProxyEngine : IDisposable
 
     // 下游流由调用方持有；本方法结束时调用方应关闭它。非 NetworkStream 的双工流需支持写半关闭。
     internal Task RelayTcpAsync(Stream downstream, ProxyRequest request, CancellationToken cancellation,
-        NativeRouteDecision selected = null, bool httpProxy = false) => TrackTransparentAsync(async (current, token) =>
+        NativeRouteDecision selected = null, bool explicitProxy = false) => TrackTransparentAsync(async (current, token) =>
     {
         var plan = PlanForPacket(current, request, selected, udp: false);
         var info = new RouteInfo(Guid.NewGuid()) { Decision = selected };
@@ -309,9 +309,9 @@ internal sealed class ProxyEngine : IDisposable
                     PublishActive(target, info, uploaded, downloaded);
                 }
             }
-            if (httpProxy)
+            if (explicitProxy)
             {
-                await NativeProxyListener.RelayHttpProxyAsync(downstream, request, async (parsed, ct) =>
+                await NativeProxyListener.RelayProxyAsync(downstream, request, async (parsed, ct) =>
                 {
                     target = parsed;
                     return await ConnectTcpAsync(current, parsed, info, ct, plan).ConfigureAwait(false);

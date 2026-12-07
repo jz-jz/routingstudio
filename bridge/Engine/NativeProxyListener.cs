@@ -290,7 +290,7 @@ internal sealed class NativeProxyListener : IAsyncDisposable
         }
     }
 
-    static async Task NegotiateSocksAsync(WireReader reader, NetworkStream downstream, CancellationToken token)
+    static async Task NegotiateSocksAsync(WireReader reader, Stream downstream, CancellationToken token)
     {
         var greeting = await reader.TakeAsync(2, token).ConfigureAwait(false);
         var methods = await reader.TakeAsync(greeting.Span[1], token).ConfigureAwait(false);
@@ -576,26 +576,44 @@ internal sealed class NativeProxyListener : IAsyncDisposable
             Encoding.ASCII.GetString(line.Slice(space + 1, 7)).Equals("http://", StringComparison.OrdinalIgnoreCase);
     }
 
-    // 接管显式 HTTP 代理请求时复用入口协议解析，不能将旧代理地址当成网站目标。
-    internal static async Task RelayHttpProxyAsync(Stream downstream, ProxyRequest source,
+    internal static bool IsExplicitProxyPrefix(ReadOnlySpan<byte> prefix) =>
+        !prefix.IsEmpty && (prefix[0] == 5 || IsHttpProxyPrefix(prefix));
+
+    // 接管显式代理请求时复用入口协议解析，不能将旧代理地址当成网站目标。
+    internal static async Task RelayProxyAsync(Stream downstream, ProxyRequest source,
         Func<ProxyRequest, CancellationToken, Task<Stream>> connect, Action<int, bool> count,
         CancellationToken token)
     {
         var reader = new WireReader(downstream);
         bool replied = false;
         string phase = "handshake";
+        var protocol = Protocol.Unknown;
         try
         {
-            HttpRequest http;
+            HttpRequest http = null;
+            Destination destination;
             using (var header = CancellationTokenSource.CreateLinkedTokenSource(token))
             {
                 header.CancelAfter(HeaderTimeout);
-                http = ParseHttp(await reader.ReadDelimitedAsync(HeaderEnd, MaxHttpHeader,
-                    "http_header_too_large", header.Token).ConfigureAwait(false));
+                var first = await reader.TakeAsync(1, header.Token, consume: false).ConfigureAwait(false);
+                if (first.Span[0] == 5)
+                {
+                    protocol = Protocol.SocksGreeting;
+                    await NegotiateSocksAsync(reader, downstream, header.Token).ConfigureAwait(false);
+                    protocol = Protocol.SocksRequest;
+                    destination = await ReadSocksAsync(reader, header.Token).ConfigureAwait(false);
+                }
+                else
+                {
+                    protocol = Protocol.Http;
+                    http = ParseHttp(await reader.ReadDelimitedAsync(HeaderEnd, MaxHttpHeader,
+                        "http_header_too_large", header.Token).ConfigureAwait(false));
+                    destination = http.Destination;
+                }
             }
             var target = source with
             {
-                Host = http.Destination.Host, Port = http.Destination.Port, OriginalAddress = null
+                Host = destination.Host, Port = destination.Port, OriginalAddress = null
             };
             phase = "outbound_connect";
             Stream connected;
@@ -605,14 +623,16 @@ internal sealed class NativeProxyListener : IAsyncDisposable
                 connected = await connect(target, deadline.Token).ConfigureAwait(false);
             }
             await using var upstream = connected;
-            if (http.IsTunnel)
+            if (protocol == Protocol.SocksRequest)
+                await downstream.WriteAsync(SocksReply(0), token).ConfigureAwait(false);
+            else if (http.IsTunnel)
                 await downstream.WriteAsync(HttpConnected, token).ConfigureAwait(false);
             replied = true;
             await RelayAsync(reader.ReadAsync, downstream, upstream, http, reader, count, token).ConfigureAwait(false);
         }
         catch (Exception error) when (IsConnectionFailure(error))
         {
-            if (!replied) await ReplyFailureAsync(downstream, Protocol.Http, phase, error, token).ConfigureAwait(false);
+            if (!replied) await ReplyFailureAsync(downstream, protocol, phase, error, token).ConfigureAwait(false);
             throw;
         }
     }

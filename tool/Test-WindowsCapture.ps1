@@ -666,6 +666,7 @@ internal sealed class NativeTestEntry
                 await ExerciseAsync("绑定物理 IPv4", Target4, physical.Address4, v4.Mtu, token, physicalIndex: physical.Index4);
                 await VerifyVirtualDnsAsync(engine, plan, token);
                 await VerifyCurlAsync(engine, parentRule, "ci-connect", token, throughLegacyProxy: true);
+                await VerifyCurlAsync(engine, parentRule, "ci-connect", token, throughLegacyProxy: true, socksProxy: true);
                 if (capture.Completion.IsCompleted)
                     throw new IOException("验证期间 Capture 提前退出。", capture.Completion.Exception);
             }
@@ -779,9 +780,10 @@ internal sealed class NativeTestEntry
     }
 
     private async Task VerifyCurlAsync(ProxyEngine engine, string rule, string outlet, CancellationToken cancellation,
-        bool throughLegacyProxy = false)
+        bool throughLegacyProxy = false, bool socksProxy = false)
     {
-        string label = throughLegacyProxy ? "旧 HTTP 代理 CONNECT 改按最终目标选路并继承父进程规则" : "真实 curl.exe 进程规则";
+        string label = socksProxy ? "旧 SOCKS5 代理改按最终目标选路并继承父进程规则" :
+            throughLegacyProxy ? "旧 HTTP 代理 CONNECT 改按最终目标选路并继承父进程规则" : "真实 curl.exe 进程规则";
         Console.WriteLine($"RUN TUN {label}");
         string capturedEndpoint = new IPEndPoint(Target4, TcpPort).ToString();
         string authority = throughLegacyProxy ? $"{ConnectHost}:{ConnectPort}" : capturedEndpoint;
@@ -795,10 +797,10 @@ internal sealed class NativeTestEntry
             RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true
         };
         foreach (string arg in new[] { "-q", "-fsS", "--noproxy", throughLegacyProxy ? "" : "*",
-            "--proxy", throughLegacyProxy ? $"http://{capturedEndpoint}" : "", "--max-time", "10",
+            "--proxy", throughLegacyProxy ? $"{(socksProxy ? "socks5h" : "http")}://{capturedEndpoint}" : "", "--max-time", "10",
             "--interface", capture.Address4.ToString(), "--http1.1" })
             start.ArgumentList.Add(arg);
-        if (throughLegacyProxy) start.ArgumentList.Add("--proxytunnel");
+        if (throughLegacyProxy && !socksProxy) start.ArgumentList.Add("--proxytunnel");
         start.ArgumentList.Add($"http://{authority}{resource}");
         using var curl = Process.Start(start) ?? throw new IOException("无法启动真实 curl.exe。");
         try

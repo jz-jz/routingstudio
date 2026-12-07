@@ -405,7 +405,7 @@ internal static class NativeRoutingPlanTest
         using (var client = await ClientAsync(Port(downstream), token))
         using (var accepted = await downstream.AcceptTcpClientAsync(token))
         {
-            var relay = engine.RelayTcpAsync(accepted.GetStream(), source, token, httpProxy: true);
+            var relay = engine.RelayTcpAsync(accepted.GetStream(), source, token, explicitProxy: true);
             await SendAsync(client.GetStream(),
                 "CONNECT application.invalid:443 HTTP/1.1\r\nHost: application.invalid:443\r\n" +
                 "Proxy-Authorization: Basic aW5ib3VuZA==\r\n\r\nhello", token);
@@ -428,7 +428,7 @@ internal static class NativeRoutingPlanTest
         using (var client = await ClientAsync(Port(downstream), token))
         using (var accepted = await downstream.AcceptTcpClientAsync(token))
         {
-            var relay = engine.RelayTcpAsync(accepted.GetStream(), source, token, httpProxy: true);
+            var relay = engine.RelayTcpAsync(accepted.GetStream(), source, token, explicitProxy: true);
             await SendAsync(client.GetStream(), "GET HTTP://application.invalid/path HTTP/1.1\r\n" +
                 "Host: application.invalid\r\nProxy-Authorization: Basic aW5ib3VuZA==\r\n\r\n", token);
             using var peer = await upstream.AcceptTcpClientAsync(token);
@@ -441,6 +441,27 @@ internal static class NativeRoutingPlanTest
             peer.Client.Shutdown(SocketShutdown.Send);
             await ExpectStatusAsync(client.GetStream(), 200, token);
             Check(await TextAsync(client.GetStream(), 2, token) == "ok", "absolute HTTP response delivered");
+            await relay.WaitAsync(token);
+        }
+        using (var client = await ClientAsync(Port(downstream), token))
+        using (var accepted = await downstream.AcceptTcpClientAsync(token))
+        {
+            var relay = engine.RelayTcpAsync(accepted.GetStream(), source, token, explicitProxy: true);
+            await client.GetStream().WriteAsync(new byte[] { 5, 1, 0 }, token);
+            Check((await BytesAsync(client.GetStream(), 2, token)).SequenceEqual(new byte[] { 5, 0 }),
+                "old SOCKS greeting terminates at this proxy");
+            await SocksRequestAsync(client.GetStream(), "application.invalid", token);
+            using var peer = await upstream.AcceptTcpClientAsync(token);
+            await VerifyUpstreamHttpAsync(peer.GetStream(), "application.invalid:443", false, token);
+            await SendAsync(peer.GetStream(), "HTTP/1.1 200 OK\r\n\r\n", token);
+            Check((await BytesAsync(client.GetStream(), 10, token))[1] == 0, "old SOCKS request accepted after selected outlet connects");
+            await SendAsync(client.GetStream(), "socks", token);
+            Check(await TextAsync(peer.GetStream(), 5, token) == "socks", "SOCKS handshake not forwarded inside the tunnel");
+            await SendAsync(peer.GetStream(), "reply", token);
+            Check(await TextAsync(client.GetStream(), 5, token) == "reply", "SOCKS tunnel receives upstream bytes");
+            client.Client.Shutdown(SocketShutdown.Send);
+            Check(await EofAsync(peer.GetStream(), token), "SOCKS upload half close reaches upstream");
+            peer.Client.Shutdown(SocketShutdown.Send);
             await relay.WaitAsync(token);
         }
         var plan = NativeRoutingPlan.Parse(config);
@@ -460,7 +481,7 @@ internal static class NativeRoutingPlanTest
             "literal IPv6 target remains blocked");
         Check((await plan.SelectAsync(ipv6 with { ProcessAncestors = [] }, token)).Outlet == "REJECT",
             "unrelated worker does not inherit another application's rule");
-        Console.WriteLine("PASS: application child rule, intercepted CONNECT/HTTP, credential isolation and IPv4 proxy for cached IPv6 domain.");
+        Console.WriteLine("PASS: application child rule, intercepted CONNECT/HTTP/SOCKS5, credential isolation and IPv4 proxy for cached IPv6 domain.");
     }
 
     static async Task UdpRelayAsync(CancellationToken token)

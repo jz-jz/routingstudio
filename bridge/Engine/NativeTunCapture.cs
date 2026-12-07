@@ -734,7 +734,7 @@ internal sealed partial class NativeTunCapture : IAsyncDisposable
                     {
                         using var downstream = new PrefixStream(stream, client, prefix);
                         await engine.RelayTcpAsync(downstream, request, token,
-                            httpProxy: NativeProxyListener.IsHttpProxyPrefix(prefix)).ConfigureAwait(false);
+                            explicitProxy: NativeProxyListener.IsExplicitProxyPrefix(prefix)).ConfigureAwait(false);
                     }
                     Interlocked.Increment(ref tcpRelayCompleted);
                 }
