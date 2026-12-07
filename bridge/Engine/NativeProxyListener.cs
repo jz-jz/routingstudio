@@ -198,7 +198,7 @@ internal sealed class NativeProxyListener : IAsyncDisposable
         {
             downstream = client.GetStream();
             var reader = new WireReader(downstream);
-            var (process, processProblem) = FindClientProcess(client.Client);
+            var (process, processProblem) = FindClientProcess(client.Client, out var ancestors);
             Destination destination;
             HttpRequest http = null;
             using (var header = CancellationTokenSource.CreateLinkedTokenSource(token))
@@ -233,7 +233,7 @@ internal sealed class NativeProxyListener : IAsyncDisposable
             }
 
             traffic.Start(new ProxyRequest(destination.Host, destination.Port, process,
-                ((IPEndPoint)client.Client.LocalEndPoint).Port), processProblem);
+                ((IPEndPoint)client.Client.LocalEndPoint).Port) { ProcessAncestors = ancestors }, processProblem);
             phase = "outbound_connect";
             using (var deadline = CancellationTokenSource.CreateLinkedTokenSource(token))
             {
@@ -576,8 +576,10 @@ internal sealed class NativeProxyListener : IAsyncDisposable
             Encoding.ASCII.GetString(line.Slice(space + 1, 7)).Equals("http://", StringComparison.OrdinalIgnoreCase);
     }
 
-    internal static bool IsExplicitProxyPrefix(ReadOnlySpan<byte> prefix) =>
-        !prefix.IsEmpty && (prefix[0] == 5 || IsHttpProxyPrefix(prefix));
+    internal static bool IsExplicitProxyPrefix(ReadOnlySpan<byte> prefix, bool knownProxyEndpoint = false) =>
+        prefix.StartsWith("CONNECT "u8) || knownProxyEndpoint && IsHttpProxyPrefix(prefix) ||
+        prefix.Length >= 2 && prefix[0] == 5 && prefix[1] != 0 &&
+            prefix.Length >= 2 + prefix[1];
 
     // 接管显式代理请求时复用入口协议解析，不能将旧代理地址当成网站目标。
     internal static async Task RelayProxyAsync(Stream downstream, ProxyRequest source,
@@ -854,8 +856,11 @@ internal sealed class NativeProxyListener : IAsyncDisposable
 
     sealed class ObserverFailure(Exception cause) : InvalidOperationException("连接监测回调违反内部契约。", cause) { }
 
-    internal static (string Name, string Problem) FindClientProcess(Socket socket)
+    internal static (string Name, string Problem) FindClientProcess(Socket socket) => FindClientProcess(socket, out _);
+
+    static (string Name, string Problem) FindClientProcess(Socket socket, out string[] ancestors)
     {
+        ancestors = [];
         if (!OperatingSystem.IsWindows()) return (null, "process_table_unsupported");
         var client = (IPEndPoint)socket.RemoteEndPoint;
         var proxy = (IPEndPoint)socket.LocalEndPoint;
@@ -900,7 +905,11 @@ internal sealed class NativeProxyListener : IAsyncDisposable
                     BinaryPrimitives.ReadUInt16BigEndian(row[remotePort..]) == proxy.Port &&
                     (!ipv6 || (BinaryPrimitives.ReadUInt32BigEndian(row[16..]) == client.Address.ScopeId &&
                         BinaryPrimitives.ReadUInt32BigEndian(row[40..]) == proxy.Address.ScopeId)))
-                    return ReadProcessImage(pid);
+                {
+                    var identity = ReadProcessImage(pid);
+                    if (identity.Name != null) ancestors = NativeProcessTree.Ancestors(checked((int)pid));
+                    return identity;
+                }
             }
             return (null, "process_connection_not_found");
         }

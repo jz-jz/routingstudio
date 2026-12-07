@@ -80,6 +80,7 @@ internal sealed partial class NativeTunCapture : IAsyncDisposable
     private readonly HashSet<Task> workers = new();
     private readonly List<Socket> sockets = new(4);
     private readonly List<string> firewall = new(4);
+    private readonly HashSet<IPEndPoint> legacyProxyEndpoints = new();
     private NativeNatTable nat;
     private NativeDivertDevice divert;
     private Task cancelling;
@@ -176,6 +177,7 @@ internal sealed partial class NativeTunCapture : IAsyncDisposable
         try
         {
             capture = new NativeTunCapture(device, engine, rawPacket, isOwnEgress);
+            await capture.ReadLegacyProxyEndpointsAsync(startupCancellation).ConfigureAwait(false);
             capture.ConfigureOwnedInterface();
             var v4 = capture.OpenFamily(device.Address4, device.FakePeer4, startupCancellation, guardian);
             var v6 = capture.OpenFamily(device.Address6, device.FakePeer6, startupCancellation, guardian);
@@ -734,7 +736,9 @@ internal sealed partial class NativeTunCapture : IAsyncDisposable
                     {
                         using var downstream = new PrefixStream(stream, client, prefix);
                         await engine.RelayTcpAsync(downstream, request, token,
-                            explicitProxy: NativeProxyListener.IsExplicitProxyPrefix(prefix)).ConfigureAwait(false);
+                            explicitProxy: NativeProxyListener.IsExplicitProxyPrefix(prefix,
+                                legacyProxyEndpoints.Contains(new IPEndPoint(key.DestinationAddress, key.DestinationPort))))
+                            .ConfigureAwait(false);
                     }
                     Interlocked.Increment(ref tcpRelayCompleted);
                 }
@@ -840,6 +844,30 @@ internal sealed partial class NativeTunCapture : IAsyncDisposable
 
     private static bool IsFlowFailure(Exception error) => error is IOException or SocketException or TimeoutException
         or InvalidDataException or UnauthorizedAccessException or System.Security.Authentication.AuthenticationException;
+
+    private async Task ReadLegacyProxyEndpointsAsync(CancellationToken cancellation)
+    {
+        foreach (string configured in SystemProxyLease.ConfiguredProxyServers())
+        foreach (string field in configured.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            string endpoint = field;
+            int equals = endpoint.IndexOf('=');
+            if (equals > 0 && endpoint[..equals].ToLowerInvariant() is "http" or "https" or "ftp" or "socks")
+                endpoint = endpoint[(equals + 1)..];
+            if (!endpoint.Contains("://", StringComparison.Ordinal)) endpoint = "http://" + endpoint;
+            if (!Uri.TryCreate(endpoint, UriKind.Absolute, out var uri) ||
+                uri.Scheme is not ("http" or "https" or "socks5" or "socks5h") || uri.Port is < 1 or > 65535) continue;
+            IPAddress[] addresses;
+            try
+            {
+                addresses = IPAddress.TryParse(uri.Host, out var literal) ? [literal] :
+                    await NativeEgress.ResolveAsync(uri.IdnHost, allowIpv6: true, cancellation).ConfigureAwait(false);
+            }
+            // 失效的旧代理不能阻止 TUN 启动；未确认的入口保持原始目标，不猜测改写。
+            catch (Exception error) when (error is IOException or SocketException) { continue; }
+            foreach (IPAddress address in addresses) legacyProxyEndpoints.Add(new IPEndPoint(address, uri.Port));
+        }
+    }
 
     private async Task PruneAsync()
     {
@@ -1180,6 +1208,8 @@ internal sealed partial class NativeTunCapture : IAsyncDisposable
     private static bool ReadDomain(ReadOnlySpan<byte> bytes, out string host)
     {
         host = null;
+        // SOCKS5 的方法表可能分段到达，不能仅凭版本字节接管任意二进制协议。
+        if (bytes[0] == 5) return bytes.Length >= 2 && bytes.Length >= 2 + bytes[1];
         if (bytes[0] == 22)
         {
             Span<byte> handshake = stackalloc byte[PrefixLimit];

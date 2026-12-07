@@ -54,7 +54,9 @@ internal static class NativeProxyListenerTest
             await proxy.DrainAsync(token);
             var request = proxy.Requests.Single();
             var closed = proxy.Closed.Single();
-            Check(request == new ProxyRequest("check.invalid", 8080, "curl.exe", proxy.Port),
+            Check(request.Host == "check.invalid" && request.Port == 8080 && request.Process == "curl.exe" &&
+                request.EntryPort == proxy.Port && request.ProcessAncestors.Contains(Path.GetFileName(Environment.ProcessPath),
+                    StringComparer.OrdinalIgnoreCase),
                 $"external process and entry port: {request.Process} ({proxy.Opened.Single().Problem})");
             Check(closed.Problem == null && closed.Uploaded == Encoding.Latin1.GetByteCount(header) + 3 &&
                 closed.Downloaded == Ok.Length, "real HTTP byte totals");

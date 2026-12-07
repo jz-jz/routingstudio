@@ -199,7 +199,6 @@ internal sealed class NativeRoutingPlan
                 case "NETWORK": return value.Equals(udp ? "udp" : "tcp", StringComparison.OrdinalIgnoreCase);
                 case "IP-CIDR":
                 case "IP-CIDR6":
-                    if (!allowIpv6 && condition.Kind == "IP-CIDR6") return false;
                     IPAddress[] addresses;
                     if (request.OriginalAddress is IPAddress original) addresses = [original];
                     else if (IPAddress.TryParse(request.Host, out IPAddress literal)) addresses = [literal];

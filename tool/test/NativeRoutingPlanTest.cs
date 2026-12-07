@@ -389,6 +389,14 @@ internal static class NativeRoutingPlanTest
             NativeProxyListener.IsHttpProxyPrefix("GET HTTP://application.invalid/"u8) &&
             !NativeProxyListener.IsHttpProxyPrefix("GET /path HTTP/1.1\r\nHost: application.invalid\r\n"u8),
             "proxy classification distinguishes CONNECT and absolute URLs from an ordinary website request");
+        Check(NativeProxyListener.IsExplicitProxyPrefix(new byte[] { 5, 1, 0 }) &&
+            !NativeProxyListener.IsExplicitProxyPrefix(new byte[] { 5 }) &&
+            !NativeProxyListener.IsExplicitProxyPrefix(new byte[] { 5, 0 }) &&
+            !NativeProxyListener.IsExplicitProxyPrefix(new byte[] { 5, 10, 1 }),
+            "SOCKS classification requires a complete nonempty method table");
+        Check(!NativeProxyListener.IsExplicitProxyPrefix("GET http://application.invalid/ HTTP/1.1\r\n"u8) &&
+            NativeProxyListener.IsExplicitProxyPrefix("GET http://application.invalid/ HTTP/1.1\r\n"u8, knownProxyEndpoint: true),
+            "absolute HTTP requires a configured proxy endpoint before changing the original target");
         using var upstream = Server();
         using var downstream = Server();
         int port = ProxyEngine.AvailablePorts(1, new HashSet<int>())[0];
@@ -481,6 +489,15 @@ internal static class NativeRoutingPlanTest
             "literal IPv6 target remains blocked");
         Check((await plan.SelectAsync(ipv6 with { ProcessAncestors = [] }, token)).Outlet == "REJECT",
             "unrelated worker does not inherit another application's rule");
+        var blocked = JsonNode.Parse(config).AsObject();
+        blocked["rules"] = new JsonArray("IP-CIDR6,::1/128,REJECT", "PROCESS-NAME,desktop.exe,A", "MATCH,REJECT");
+        Check((await NativeRoutingPlan.Parse(blocked.ToJsonString()).SelectAsync(ipv6, token)).Outlet == "REJECT",
+            "IPv6 destination reject rule remains effective when local IPv6 dialing is disabled");
+        var inherited = JsonNode.Parse(config).AsObject();
+        inherited["proxies"] = new JsonArray(Node("A", "http", upstream, true));
+        inherited["rules"] = new JsonArray("PROCESS-NAME," + Path.GetFileName(Environment.ProcessPath) + ",A", "MATCH,REJECT");
+        await engine.ReloadAsync(inherited.ToJsonString(), Endpoints(port), token, token);
+        await CurlThroughAsync(port, "application.invalid", upstream, "parent-entry-ok", token);
         Console.WriteLine("PASS: application child rule, intercepted CONNECT/HTTP/SOCKS5, credential isolation and IPv4 proxy for cached IPv6 domain.");
     }
 

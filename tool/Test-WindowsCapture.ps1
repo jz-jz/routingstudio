@@ -662,6 +662,7 @@ internal sealed class NativeTestEntry
                 await ExerciseAsync("IPv4", Target4, capture.Address4, v4.Mtu, token);
                 await ExerciseAsync("IPv6", Target6, capture.Address6, v6.Mtu, token);
                 await VerifyCurlAsync(engine, processRule, "ci-curl", token);
+                await VerifyCurlAsync(engine, processRule, "ci-curl", token, absoluteOrigin: true);
                 await VerifyStunAsync(engine, stun, stunRule, token);
                 await ExerciseAsync("绑定物理 IPv4", Target4, physical.Address4, v4.Mtu, token, physicalIndex: physical.Index4);
                 await VerifyVirtualDnsAsync(engine, plan, token);
@@ -780,14 +781,16 @@ internal sealed class NativeTestEntry
     }
 
     private async Task VerifyCurlAsync(ProxyEngine engine, string rule, string outlet, CancellationToken cancellation,
-        bool throughLegacyProxy = false, bool socksProxy = false)
+        bool throughLegacyProxy = false, bool socksProxy = false, bool absoluteOrigin = false)
     {
-        string label = socksProxy ? "旧 SOCKS5 代理改按最终目标选路并继承父进程规则" :
+        string label = absoluteOrigin ? "源站绝对地址 HTTP 保持原始目标" :
+            socksProxy ? "旧 SOCKS5 代理改按最终目标选路并继承父进程规则" :
             throughLegacyProxy ? "旧 HTTP 代理 CONNECT 改按最终目标选路并继承父进程规则" : "真实 curl.exe 进程规则";
         Console.WriteLine($"RUN TUN {label}");
         string capturedEndpoint = new IPEndPoint(Target4, TcpPort).ToString();
         string authority = throughLegacyProxy ? $"{ConnectHost}:{ConnectPort}" : capturedEndpoint;
         string resource = throughLegacyProxy ? "/capture-connect" : "/capture-process";
+        if (absoluteOrigin) resource = $"http://origin-virtual.test:{TcpPort}/capture-process";
         NativeEgress.AssertCaptureRoute(Target4, capture.Address4, capture.InterfaceIndex);
         using var scenario = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
         scenario.CancelAfter(TimeSpan.FromSeconds(12));
@@ -801,7 +804,16 @@ internal sealed class NativeTestEntry
             "--interface", capture.Address4.ToString(), "--http1.1" })
             start.ArgumentList.Add(arg);
         if (throughLegacyProxy && !socksProxy) start.ArgumentList.Add("--proxytunnel");
-        start.ArgumentList.Add($"http://{authority}{resource}");
+        if (absoluteOrigin)
+        {
+            start.ArgumentList.Add("--request-target");
+            start.ArgumentList.Add(resource);
+            start.ArgumentList.Add("--header");
+            start.ArgumentList.Add($"Host: origin-virtual.test:{TcpPort}");
+            start.ArgumentList.Add("--header");
+            start.ArgumentList.Add("Authorization: Bearer origin-only-test");
+        }
+        start.ArgumentList.Add($"http://{authority}{(absoluteOrigin ? "/capture-process" : resource)}");
         using var curl = Process.Start(start) ?? throw new IOException("无法启动真实 curl.exe。");
         try
         {
@@ -810,7 +822,7 @@ internal sealed class NativeTestEntry
             await Task.WhenAll(ServeCurlAsync(), curl.WaitForExitAsync(token), output, error);
             if (curl.ExitCode != 0 || output.Result != "curl-ok")
                 throw new IOException($"curl 未从本机测试出口返回预期结果（退出码 {curl.ExitCode}）。");
-            AssertRuleRecord(engine, authority, "tcp", rule, outlet);
+            AssertRuleRecord(engine, absoluteOrigin ? $"origin-virtual.test:{TcpPort}" : authority, "tcp", rule, outlet);
         }
         finally
         {
@@ -825,8 +837,11 @@ internal sealed class NativeTestEntry
             var stream = peer.GetStream();
             await ConfirmConnectAsync(stream, authority, token);
             // 握手后必须直接收到隧道内容；旧代理的 CONNECT 不得再作为负载透传。
-            if (!(await ReadHttpHeaderAsync(stream, token)).StartsWith($"GET {resource} HTTP/1.1\r\n", StringComparison.Ordinal))
+            string request = await ReadHttpHeaderAsync(stream, token);
+            if (!request.StartsWith($"GET {resource} HTTP/1.1\r\n", StringComparison.Ordinal))
                 throw new IOException("未收到经过透明出口的 curl HTTP 请求。");
+            if (absoluteOrigin && !request.Contains("Authorization: Bearer origin-only-test\r\n", StringComparison.Ordinal))
+                throw new IOException("源站认证信息没有保持在原始目标连接内。");
             await stream.WriteAsync("HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\ncurl-ok"u8.ToArray(), token);
             peer.Client.Shutdown(SocketShutdown.Send);
         }
