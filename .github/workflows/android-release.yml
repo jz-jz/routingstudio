@@ -50,6 +50,12 @@ jobs:
       - name: Build debug and unsigned release APKs
         run: |
           set -euo pipefail
+          if test -e android/local.properties; then
+            echo 'Unexpected pre-existing android/local.properties' >&2
+            exit 1
+          fi
+          trap 'rm -f -- "$GITHUB_WORKSPACE/android/local.properties"' EXIT
+          printf 'sdk.dir=%s\nflutter.sdk=%s\n' "$ANDROID_HOME" "$FLUTTER_ROOT" > android/local.properties
           flutter pub get --enforce-lockfile
           flutter precache --android
           wrapper="$FLUTTER_ROOT/bin/cache/artifacts/gradle_wrapper"
@@ -58,12 +64,6 @@ jobs:
           chmod +x "$ANDROID_WORK/wrapper/gradlew"
           cp "$wrapper/gradle/wrapper/gradle-wrapper.jar" "$ANDROID_WORK/wrapper/gradle/wrapper/"
           cp android/gradle/wrapper/gradle-wrapper.properties "$ANDROID_WORK/wrapper/gradle/wrapper/"
-          if test -e android/local.properties; then
-            echo 'Unexpected pre-existing android/local.properties' >&2
-            exit 1
-          fi
-          trap 'rm -f -- "$GITHUB_WORKSPACE/android/local.properties"' EXIT
-          printf 'sdk.dir=%s\nflutter.sdk=%s\n' "$ANDROID_HOME" "$FLUTTER_ROOT" > android/local.properties
 
           sdk="$ANDROID_HOME/build-tools/36.0.0"
           tls="$ANDROID_WORK/tls"
