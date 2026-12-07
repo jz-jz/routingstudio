@@ -7,6 +7,7 @@ import android.content.Intent;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.Parcel;
 import android.os.ParcelFileDescriptor;
 import android.os.ResultReceiver;
 import android.os.SystemClock;
@@ -54,9 +55,19 @@ public final class AndroidHostedVpnTest extends Instrumentation {
                     status.add(data.getString("state"));
                 }
             };
+            // 独立 VPN 进程没有 instrumentation 的类加载器，只传系统 ResultReceiver 的 Binder 代理。
+            Parcel parcel = Parcel.obtain();
+            ResultReceiver remoteReceiver;
+            try {
+                receiver.writeToParcel(parcel, 0);
+                parcel.setDataPosition(0);
+                remoteReceiver = ResultReceiver.CREATOR.createFromParcel(parcel);
+            } finally {
+                parcel.recycle();
+            }
             context.startForegroundService(service("START")
                     .putStringArrayListExtra("packages", new ArrayList<>(List.of(SELECTED, ALTERNATE)))
-                    .putExtra("status", receiver));
+                    .putExtra("status", remoteReceiver));
             expectState("connected");
             probe("direct", SELECTED, "tcp", 17280, true);
             probe("http", SELECTED, "domain", 18281, true);

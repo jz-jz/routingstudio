@@ -160,7 +160,7 @@ jobs:
           mkdir -p "$ANDROID_AVD_HOME" classes dex
           debug_key="$ANDROID_USER_HOME/debug.keystore"
           test -s "$debug_key"
-          javac --release 17 -cp "$android_jar" -d classes \
+          javac -encoding UTF-8 --release 17 -cp "$android_jar" -d classes \
             "$GITHUB_WORKSPACE/tool/test/AndroidHostedVpnTest.java" "$GITHUB_WORKSPACE/tool/test/AndroidTrafficProbe.java"
           jar --create --file tests.jar -C classes .
           "$sdk/d8" --lib "$android_jar" --min-api 29 --output dex tests.jar
