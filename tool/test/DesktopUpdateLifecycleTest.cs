@@ -94,6 +94,8 @@ internal static class DesktopUpdateLifecycleTest
             updateStage = line;
             var armed = UpdateFiles.ReadPlan(updateStage);
             using var helper = Process.GetProcessById(armed.HelperPid);
+            // 助手由工作进程启动，须在其退出前持有句柄，才能可靠读取退出码。
+            _ = helper.SafeHandle;
             if (!PostMessage(old.MainWindowHandle, 0x0010, IntPtr.Zero, IntPtr.Zero))
                 throw new IOException("无法请求旧窗口正常退出。");
             await old.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(30));
