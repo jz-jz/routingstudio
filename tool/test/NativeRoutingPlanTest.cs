@@ -55,6 +55,7 @@ internal static class NativeRoutingPlanTest
         await ValidateAsync(token);
         await RunIpv4OnlyAsync(token);
         await OriginalDestinationAsync(token);
+        await ApplicationProxyAsync(token);
         await TransparentAsync(token);
         await UdpRelayAsync(token);
         await PolicySelectionAsync(token);
@@ -380,6 +381,126 @@ internal static class NativeRoutingPlanTest
             await using var stream = await connection;
         }
         Console.WriteLine("PASS: transparent HTTP and DIRECT preserve the original destination while domain rules use SNI.");
+    }
+
+    static async Task ApplicationProxyAsync(CancellationToken token)
+    {
+        Check(NativeProxyListener.IsExplicitProxyPrefix("CONNECT application.invalid:443 HTTP/1.1\r\n"u8) &&
+            !NativeProxyListener.IsExplicitProxyPrefix("GET HTTP://application.invalid/"u8) &&
+            !NativeProxyListener.IsExplicitProxyPrefix("GET /path HTTP/1.1\r\nHost: application.invalid\r\n"u8),
+            "TUN proxy classification distinguishes a tunnel request from an ordinary website request");
+        Check(NativeProxyListener.IsExplicitProxyPrefix(new byte[] { 5, 1, 0 }) &&
+            !NativeProxyListener.IsExplicitProxyPrefix(new byte[] { 5 }) &&
+            !NativeProxyListener.IsExplicitProxyPrefix(new byte[] { 5, 0 }) &&
+            !NativeProxyListener.IsExplicitProxyPrefix(new byte[] { 5, 10, 1 }),
+            "SOCKS classification requires a complete nonempty method table");
+        Check(!NativeProxyListener.IsExplicitProxyPrefix("GET http://application.invalid/ HTTP/1.1\r\n"u8),
+            "absolute HTTP never changes a TUN connection's original destination");
+        using var upstream = Server();
+        using var downstream = Server();
+        int port = ProxyEngine.AvailablePorts(1, new HashSet<int>())[0];
+        using var engine = new ProxyEngine(Endpoints(port));
+        var config = new JsonObject
+        {
+            ["ipv6"] = false,
+            ["proxies"] = new JsonArray(Node("A", "http", upstream, false)),
+            ["rules"] = new JsonArray("PROCESS-NAME,desktop.exe,A", "MATCH,REJECT")
+        }.ToJsonString();
+        await engine.SubmitAsync(config, false, token);
+        var source = new ProxyRequest("192.0.2.10", 8888, "worker.exe", 0, IPAddress.Parse("192.0.2.10"))
+            { ProcessAncestors = ["desktop.exe"] };
+        using (var client = await ClientAsync(Port(downstream), token))
+        using (var accepted = await downstream.AcceptTcpClientAsync(token))
+        {
+            var relay = engine.RelayTcpAsync(accepted.GetStream(), source, token, explicitProxy: true);
+            await SendAsync(client.GetStream(),
+                "CONNECT application.invalid:443 HTTP/1.1\r\nHost: application.invalid:443\r\n" +
+                "Proxy-Authorization: Basic aW5ib3VuZA==\r\n\r\nhello", token);
+            using var peer = await upstream.AcceptTcpClientAsync(token);
+            await VerifyUpstreamHttpAsync(peer.GetStream(), "application.invalid:443", false, token);
+            await SendAsync(peer.GetStream(), "HTTP/1.1 200 OK\r\n\r\n", token);
+            await ExpectStatusAsync(client.GetStream(), 200, token);
+            Check(await TextAsync(peer.GetStream(), 5, token) == "hello", "CONNECT header consumed, pipelined tunnel retained");
+            await SendAsync(peer.GetStream(), "reply", token);
+            Check(await TextAsync(client.GetStream(), 5, token) == "reply", "application tunnel receives real upstream bytes");
+            var active = (await engine.ReadConnectionsAsync(token)).Single();
+            Check(active.target == "application.invalid:443" && active.process == "worker.exe" &&
+                active.outlet == "A" && active.matchedRule == "ProcessName(desktop.exe)",
+                "child application uses parent rule and displays the final website target");
+            client.Client.Shutdown(SocketShutdown.Send);
+            Check(await EofAsync(peer.GetStream(), token), "explicit proxy upload half close reaches upstream");
+            peer.Client.Shutdown(SocketShutdown.Send);
+            await relay.WaitAsync(token);
+        }
+        using (var client = await ClientAsync(Port(downstream), token))
+        using (var accepted = await downstream.AcceptTcpClientAsync(token))
+        {
+            var relay = engine.RelayTcpAsync(accepted.GetStream(), source, token, explicitProxy: true);
+            await SendAsync(client.GetStream(), "GET HTTP://application.invalid/path HTTP/1.1\r\n" +
+                "Host: application.invalid\r\nProxy-Authorization: Basic aW5ib3VuZA==\r\n\r\n", token);
+            using var peer = await upstream.AcceptTcpClientAsync(token);
+            await VerifyUpstreamHttpAsync(peer.GetStream(), "application.invalid:80", false, token);
+            await SendAsync(peer.GetStream(), "HTTP/1.1 200 OK\r\n\r\n", token);
+            string forwarded = await HeaderAsync(peer.GetStream(), token);
+            Check(forwarded.StartsWith("GET /path HTTP/1.1\r\n") && !forwarded.Contains("Proxy-Authorization"),
+                "absolute HTTP rewritten to origin form without old proxy credentials");
+            await SendAsync(peer.GetStream(), "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", token);
+            peer.Client.Shutdown(SocketShutdown.Send);
+            await ExpectStatusAsync(client.GetStream(), 200, token);
+            Check(await TextAsync(client.GetStream(), 2, token) == "ok", "absolute HTTP response delivered");
+            await relay.WaitAsync(token);
+        }
+        using (var client = await ClientAsync(Port(downstream), token))
+        using (var accepted = await downstream.AcceptTcpClientAsync(token))
+        {
+            var relay = engine.RelayTcpAsync(accepted.GetStream(), source, token, explicitProxy: true);
+            await client.GetStream().WriteAsync(new byte[] { 5, 1, 0 }, token);
+            Check((await BytesAsync(client.GetStream(), 2, token)).SequenceEqual(new byte[] { 5, 0 }),
+                "old SOCKS greeting terminates at this proxy");
+            await SocksRequestAsync(client.GetStream(), "application.invalid", token);
+            using var peer = await upstream.AcceptTcpClientAsync(token);
+            await VerifyUpstreamHttpAsync(peer.GetStream(), "application.invalid:443", false, token);
+            await SendAsync(peer.GetStream(), "HTTP/1.1 200 OK\r\n\r\n", token);
+            Check((await BytesAsync(client.GetStream(), 10, token))[1] == 0, "old SOCKS request accepted after selected outlet connects");
+            await SendAsync(client.GetStream(), "socks", token);
+            Check(await TextAsync(peer.GetStream(), 5, token) == "socks", "SOCKS handshake not forwarded inside the tunnel");
+            await SendAsync(peer.GetStream(), "reply", token);
+            Check(await TextAsync(client.GetStream(), 5, token) == "reply", "SOCKS tunnel receives upstream bytes");
+            client.Client.Shutdown(SocketShutdown.Send);
+            Check(await EofAsync(peer.GetStream(), token), "SOCKS upload half close reaches upstream");
+            peer.Client.Shutdown(SocketShutdown.Send);
+            await relay.WaitAsync(token);
+        }
+        var plan = NativeRoutingPlan.Parse(config);
+        var ipv6 = source with { Host = "application.invalid", Port = 443, OriginalAddress = IPAddress.IPv6Loopback,
+            AllowProxyDomainResolution = true };
+        var decision = await plan.SelectAsync(ipv6, token);
+        Check(decision.Outlet == "A", "IPv6 socket with known website domain still matches the application proxy");
+        var connecting = plan.ConnectAsync(decision, ipv6, token);
+        using (var peer = await upstream.AcceptTcpClientAsync(token))
+        {
+            await VerifyUpstreamHttpAsync(peer.GetStream(), "application.invalid:443", false, token);
+            await SendAsync(peer.GetStream(), "HTTP/1.1 200 OK\r\n\r\n", token);
+            await using var connected = await connecting;
+            Check(((IPEndPoint)peer.Client.RemoteEndPoint).AddressFamily == AddressFamily.InterNetwork,
+                "cached IPv6 website uses an IPv4 proxy socket with no local IPv6 dial");
+        }
+        Check((await plan.SelectAsync(ipv6 with { Host = "::1" }, token)).Outlet == "REJECT",
+            "literal IPv6 target remains blocked");
+        Check((await plan.SelectAsync(ipv6 with { AllowProxyDomainResolution = false }, token)).Outlet == "REJECT",
+            "plain HTTP host cannot replace an IPv6 original destination");
+        Check((await plan.SelectAsync(ipv6 with { ProcessAncestors = [] }, token)).Outlet == "REJECT",
+            "unrelated worker does not inherit another application's rule");
+        var blocked = JsonNode.Parse(config).AsObject();
+        blocked["rules"] = new JsonArray("IP-CIDR6,::1/128,REJECT", "PROCESS-NAME,desktop.exe,A", "MATCH,REJECT");
+        Check((await NativeRoutingPlan.Parse(blocked.ToJsonString()).SelectAsync(ipv6, token)).Outlet == "REJECT",
+            "IPv6 destination reject rule remains effective when local IPv6 dialing is disabled");
+        var inherited = JsonNode.Parse(config).AsObject();
+        inherited["proxies"] = new JsonArray(Node("A", "http", upstream, true));
+        inherited["rules"] = new JsonArray("PROCESS-NAME," + Path.GetFileName(Environment.ProcessPath) + ",A", "MATCH,REJECT");
+        await engine.ReloadAsync(inherited.ToJsonString(), Endpoints(port), token, token);
+        await CurlThroughAsync(port, "application.invalid", upstream, "parent-entry-ok", token);
+        Console.WriteLine("PASS: application child rule, intercepted CONNECT/HTTP/SOCKS5, credential isolation and IPv4 proxy for cached IPv6 domain.");
     }
 
     static async Task UdpRelayAsync(CancellationToken token)

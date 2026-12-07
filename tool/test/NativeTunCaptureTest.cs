@@ -7,6 +7,10 @@ internal sealed partial class NativeTunCapture
 {
     internal static void AssertCaptureInterfaceWriteContract()
     {
+        if (ReadDomain(new byte[] { 5 }, out _) || ReadDomain(new byte[] { 5, 2, 0 }, out _) ||
+            !ReadDomain(new byte[] { 5, 2, 0, 2 }, out _))
+            throw new InvalidOperationException("透明代理嗅探必须等完整 SOCKS5 方法表到达。");
+
         if (Marshal.SizeOf<IpInterfaceRow>() != 168 ||
             Marshal.OffsetOf<IpInterfaceRow>(nameof(IpInterfaceRow.SitePrefixLength)).ToInt32() != 144 ||
             Marshal.OffsetOf<IpInterfaceRow>(nameof(IpInterfaceRow.Mtu)).ToInt32() != 152)

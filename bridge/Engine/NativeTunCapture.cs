@@ -608,10 +608,11 @@ internal sealed partial class NativeTunCapture : IAsyncDisposable
             }
             if (state.Path == PathKind.Pending)
             {
-                string process = state.BypassRaw ? null : FindProcess(key);
+                string[] ancestors = [];
+                string process = state.BypassRaw ? null : FindProcess(key, out ancestors);
                 string host = state.BypassRaw || IsDns(key) ? null : DomainFor(key.DestinationAddress);
                 state.Request = new ProxyRequest(host ?? key.DestinationAddress.ToString(),
-                    key.DestinationPort, process, 0, key.DestinationAddress);
+                    key.DestinationPort, process, 0, key.DestinationAddress) { ProcessAncestors = ancestors };
                 if (state.BypassRaw) state.Path = PathKind.Nat;
                 else
                 {
@@ -726,13 +727,17 @@ internal sealed partial class NativeTunCapture : IAsyncDisposable
                 {
                     var (prefix, host) = await ReadPrefixAsync(stream, token).ConfigureAwait(false);
                     ProxyRequest request = host == null ? state.Request : state.Request with { Host = host };
+                    if (host != null && prefix[0] == 22)
+                        request = request with { AllowProxyDomainResolution = true };
                     Interlocked.Increment(ref tcpRelayStarted);
                     if (prefix.Length == 0)
                         await engine.RelayTcpAsync(stream, request, token).ConfigureAwait(false);
                     else
                     {
                         using var downstream = new PrefixStream(stream, client, prefix);
-                        await engine.RelayTcpAsync(downstream, request, token).ConfigureAwait(false);
+                        await engine.RelayTcpAsync(downstream, request, token,
+                            explicitProxy: NativeProxyListener.IsExplicitProxyPrefix(prefix))
+                            .ConfigureAwait(false);
                     }
                     Interlocked.Increment(ref tcpRelayCompleted);
                 }
@@ -919,6 +924,8 @@ internal sealed partial class NativeTunCapture : IAsyncDisposable
     private async Task<byte[]> QueryDnsAsync(ReadOnlyMemory<byte> query, IPAddress destination, CancellationToken cancellation)
     {
         var question = NativeEgress.ReadDnsQuestion(query.Span);
+        if (!engine.AllowIpv6 && question.Class == 1 && question.Type == 28)
+            return EmptyDnsAnswer(query.Span);
         IPAddress server = destination.Equals(VirtualDns4) ? null : destination;
         byte[] answer = await NativeEgress.QueryDnsAsync(query, server, cancellation).ConfigureAwait(false);
         if (question.Class == 1 && question.Type is 1 or 28 && (answer[3] & 15) == 0)
@@ -926,6 +933,16 @@ internal sealed partial class NativeTunCapture : IAsyncDisposable
             IPAddress[] addresses = NativeEgress.ReadAddressAnswers(answer, question, out _);
             if (addresses.Length != 0) RememberDns(question.Name, addresses, AnswerTtl(answer));
         }
+        return answer;
+    }
+
+    // 禁用 IPv6 时不向应用返回 AAAA，避免应用不断建立随后必然被拒绝的连接。
+    private static byte[] EmptyDnsAnswer(ReadOnlySpan<byte> query)
+    {
+        byte[] answer = query[..DnsQuestionEnd(query)].ToArray();
+        answer[2] = (byte)(0x80 | (query[2] & 1));
+        answer[3] = 0x80;
+        answer.AsSpan(6, 6).Clear();
         return answer;
     }
 
@@ -1166,6 +1183,8 @@ internal sealed partial class NativeTunCapture : IAsyncDisposable
     private static bool ReadDomain(ReadOnlySpan<byte> bytes, out string host)
     {
         host = null;
+        // SOCKS5 的方法表可能分段到达，不能仅凭版本字节接管任意二进制协议。
+        if (bytes[0] == 5) return bytes.Length >= 2 && bytes.Length >= 2 + bytes[1];
         if (bytes[0] == 22)
         {
             Span<byte> handshake = stackalloc byte[PrefixLimit];
@@ -1254,8 +1273,9 @@ internal sealed partial class NativeTunCapture : IAsyncDisposable
     }
 
 
-    private static string FindProcess(NativeNatFlow flow)
+    private static string FindProcess(NativeNatFlow flow, out string[] ancestors)
     {
+        ancestors = [];
         bool ipv6 = flow.SourceAddress.AddressFamily == AddressFamily.InterNetworkV6;
         bool tcp = flow.Protocol == ProtocolType.Tcp;
         int family = (int)flow.SourceAddress.AddressFamily;
@@ -1294,7 +1314,9 @@ internal sealed partial class NativeTunCapture : IAsyncDisposable
             try
             {
                 using var process = Process.GetProcessById((int)owner);
-                return Path.GetFileName(process.MainModule?.FileName);
+                string name = process.ProcessName + ".exe";
+                ancestors = NativeProcessTree.Ancestors((int)owner);
+                return name;
             }
             catch (Exception error) when (error is ArgumentException or InvalidOperationException or Win32Exception)
             { return null; }

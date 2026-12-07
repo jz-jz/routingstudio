@@ -176,8 +176,6 @@ internal sealed class NativeRoutingPlan
         string mappedApplication = null, bool udp = false)
     {
         cancellation.ThrowIfCancellationRequested();
-        if (BlocksIpv6(request.DialHost))
-            return new("REJECT", "REJECT", "IPv6 已禁用，拒绝显式 IPv6 目标");
         string process = request.Process ?? mappedApplication;
         if (hasProcessRules && process == null)
             return new("REJECT", "REJECT", "无法确认来源进程，进程规则要求拒绝");
@@ -194,13 +192,13 @@ internal sealed class NativeRoutingPlan
                 case "DOMAIN-SUFFIX": return host.Equals(value, StringComparison.OrdinalIgnoreCase) ||
                     host.EndsWith("." + value, StringComparison.OrdinalIgnoreCase);
                 case "DOMAIN-KEYWORD": return host.Contains(value, StringComparison.OrdinalIgnoreCase);
-                case "PROCESS-NAME": return string.Equals(process, value, StringComparison.OrdinalIgnoreCase);
+                case "PROCESS-NAME": return string.Equals(process, value, StringComparison.OrdinalIgnoreCase) ||
+                    request.ProcessAncestors.Contains(value, StringComparer.OrdinalIgnoreCase);
                 case "IN-NAME": return mappedApplication != null && value == ProxyEndpoints.ListenerName(request.EntryPort);
                 case "DST-PORT": return request.Port == int.Parse(value);
                 case "NETWORK": return value.Equals(udp ? "udp" : "tcp", StringComparison.OrdinalIgnoreCase);
                 case "IP-CIDR":
                 case "IP-CIDR6":
-                    if (!allowIpv6 && condition.Kind == "IP-CIDR6") return false;
                     IPAddress[] addresses;
                     if (request.OriginalAddress is IPAddress original) addresses = [original];
                     else if (IPAddress.TryParse(request.Host, out IPAddress literal)) addresses = [literal];
@@ -245,6 +243,9 @@ internal sealed class NativeRoutingPlan
                     "REJECT" => "reject",
                     _ => nodes[outlet].Type
                 };
+                if (BlocksIpv6(request.DialHost) && !CanProxyDomain(request, type))
+                    return new("REJECT", "REJECT", rule.Description + " · IPv6 已禁用，拒绝显式 IPv6 目标")
+                        { OutletType = "reject" };
                 return new(rule.Policy, outlet, rule.Description) { OutletType = type };
             }
         return new("REJECT", "REJECT", "未匹配规则，拒绝连接");
@@ -252,7 +253,7 @@ internal sealed class NativeRoutingPlan
 
     internal async Task<Stream> ConnectAsync(NativeRouteDecision decision, ProxyRequest target, CancellationToken cancellation)
     {
-        if (BlocksIpv6(target.DialHost))
+        if (BlocksIpv6(target.DialHost) && !CanProxyDomain(target, decision.OutletType))
             throw new UnauthorizedAccessException("IPv6 已禁用，拒绝显式 IPv6 目标");
         if (decision.Outlet == "REJECT" || nodes.TryGetValue(decision.Outlet, out Node rejected) && rejected.Type == "reject")
             throw new UnauthorizedAccessException("规则拒绝连接");
@@ -287,7 +288,9 @@ internal sealed class NativeRoutingPlan
                     EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13
                 }, cancellation).ConfigureAwait(false);
             }
-            var peer = target.OriginalAddress == null ? target : target with { Host = target.DialHost };
+            // IPv6 已禁用时，仅 TLS SNI 的域名可经 IPv4 代理解析；普通 HTTP 保留原始目标。
+            var peer = target.OriginalAddress == null || BlocksIpv6(target.DialHost) && CanProxyDomain(target, node.Type)
+                ? target : target with { Host = target.DialHost };
             if (node.Type == "http") await ConnectHttp(stream, node, peer, cancellation).ConfigureAwait(false);
             else await ConnectSocks(stream, node, peer, cancellation).ConfigureAwait(false);
             return stream;
@@ -299,6 +302,9 @@ internal sealed class NativeRoutingPlan
             throw;
         }
     }
+
+    private static bool CanProxyDomain(ProxyRequest target, string type) =>
+        target.AllowProxyDomainResolution && (type is "http" or "socks5") && !IPAddress.TryParse(target.Host, out _);
 
     private static async Task ConnectHttp(Stream stream, Node node, ProxyRequest target, CancellationToken cancellation)
     {
