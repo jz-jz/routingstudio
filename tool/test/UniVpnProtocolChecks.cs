@@ -38,6 +38,7 @@ public static class UniVpnProtocolChecks
         await VerifyLegacyLeaseAsync(ct);
         VerifyShortPacketPadding();
         await VerifyPinnedTlsAndLegacySessionAsync(ct);
+        await VerifyLegacyLeaseRevokedAsync(ct);
     }
 
     private static async Task VerifyTranscriptsAsync(CancellationToken ct)
@@ -204,10 +205,11 @@ public static class UniVpnProtocolChecks
     {
         var options = new UniVpnConnectionOptions("127.0.0.1", 8443, "u +&", "realm", TlsName);
         string success = "F0F0F0F000000000" + new string('0', 36 * 2) + "01020304";
-        using (var control = new Transcript(success))
+        using (var control = new Transcript(success, new string('A', 34)))
         {
             Check(await UniVpnLegacyProtocol.AuthenticateAsync(control, options, "p+&%/é", ct) == LegacySessionId,
                 "登录结果从偏移 44 读取网络字节序的会话 ID");
+            Check(control.ReachedEof, "登录成功返回前读完超过 48 字节的响应并确认 EOF");
             using MemoryStream wire = control.OpenWritten();
             string[] lines = Encoding.ASCII.GetString(wire.ToArray()).Split("\r\n");
             string request = lines[0];
@@ -246,19 +248,57 @@ public static class UniVpnProtocolChecks
     private static async Task VerifyLegacyLeaseAsync(CancellationToken ct)
     {
         string lease = LegacyMagic + "01020304000300D4" + Convert.ToHexString(LegacyLease());
-        string acl = LegacyMagic + "0102030400061200" + new string('A', 36);
-        using (var control = new Transcript(acl, lease))
+        const string aclHeader = LegacyMagic + "010203040006";
+        const string following = LegacyMagic + "01020304000700020102";
+        byte[] requests = Convert.FromHexString(aclHeader + "000400000000" + LegacyMagic + "0102030400030000");
+        // 3412 的两个候选 13330 和 4660 都超过 4096；用同一长度字段验证两个实际边界。
+        foreach (var (field, size, label) in new[]
         {
+            ("0800", 8, "8 字节小端"),
+            ("0008", 8, "8 字节大端"),
+            ("3412", 4660, "4660 字节小端"),
+            ("3412", 13330, "13330 字节大端")
+        })
+        {
+            using var control = new Transcript(aclHeader + field, new string('A', size * 2), lease, following);
             CheckLease(await UniVpnLegacyProtocol.RequestLeaseAsync(control, LegacySessionId, ct));
+            var next = await UniVpnLegacyProtocol.ReadFrameAsync(control, ct);
+            Check(next.Command == 7 && next.Payload.AsSpan().SequenceEqual(Convert.FromHexString("0102")),
+                label + " ACL 不吞掉租约后的下一帧");
             using MemoryStream wire = control.OpenWritten();
-            Check(wire.ToArray().AsSpan().SequenceEqual(Convert.FromHexString(
-                LegacyMagic + "010203040006000400000000" + LegacyMagic + "0102030400030000")),
-                "ACL 请求用大端长度，会话 ID 及 REQVIP 的线格式正确");
+            Check(wire.ToArray().AsSpan().SequenceEqual(requests), label + " ACL、REQVIP 请求的顺序及线格式正确");
         }
-        using (var revoked = new Transcript(acl, LegacyMagic + "0102030400080000"))
-            await RejectAsync<AuthenticationException>(() => UniVpnLegacyProtocol.RequestLeaseAsync(revoked, LegacySessionId, ct));
+
+        const string shortLeaseHeader = LegacyMagic + "01020304000300BB";
+        string acl = aclHeader + "0008" + new string('A', 16);
+        // 8 字节处的头只声明 187 字节；真正的租约帧在 2048 字节的 ACL 体之后。
+        using (var embeddedShortLease = new Transcript(acl, shortLeaseHeader,
+            new string('A', (2048 - 8 - 16) * 2), lease, following))
+        {
+            CheckLease(await UniVpnLegacyProtocol.RequestLeaseAsync(embeddedShortLease, LegacySessionId, ct));
+            var next = await UniVpnLegacyProtocol.ReadFrameAsync(embeddedShortLease, ct);
+            Check(next.Command == 7 && next.Payload.AsSpan().SequenceEqual(Convert.FromHexString("0102")),
+                "跳过短候选的 187 字节假头，并保留真正租约后的下一帧");
+        }
         using (var unexpected = new Transcript(LegacyMagic + "0102030400070000"))
-            await RejectAsync<NotSupportedException>(() => UniVpnLegacyProtocol.RequestLeaseAsync(unexpected, LegacySessionId, ct));
+            await RejectAsync<InvalidDataException>(() => UniVpnLegacyProtocol.RequestLeaseAsync(unexpected, LegacySessionId, ct));
+        using (var wrongBoundary = new Transcript(aclHeader + "0008", new string('A', 2048 * 2), following))
+            await RejectAsync<InvalidDataException>(() => UniVpnLegacyProtocol.RequestLeaseAsync(wrongBoundary, LegacySessionId, ct));
+        using (var wrongBoundaryMagic = new Transcript(aclHeader + "0101", new string('A', 257 * 2),
+            "00000000C192A4D601020304000300D4"))
+            await RejectAsync<InvalidDataException>(() => UniVpnLegacyProtocol.RequestLeaseAsync(wrongBoundaryMagic, LegacySessionId, ct));
+        using (var shortLease = new Transcript(acl, shortLeaseHeader, new string('0', 187 * 2)))
+            await RejectAsync<EndOfStreamException>(() => UniVpnLegacyProtocol.RequestLeaseAsync(shortLease, LegacySessionId, ct));
+        using (var shortAclHeader = new Transcript(aclHeader + "00"))
+            await RejectAsync<EndOfStreamException>(() => UniVpnLegacyProtocol.RequestLeaseAsync(shortAclHeader, LegacySessionId, ct));
+        using (var shortBoundary = new Transcript(acl, (LegacyMagic + "01020304000300D4")[..^2]))
+            await RejectAsync<EndOfStreamException>(() => UniVpnLegacyProtocol.RequestLeaseAsync(shortBoundary, LegacySessionId, ct));
+        using (var shortLongBoundary = new Transcript(aclHeader + "0008", new string('A', 2048 * 2),
+            (LegacyMagic + "01020304000300D4")[..^2]))
+            await RejectAsync<EndOfStreamException>(() => UniVpnLegacyProtocol.RequestLeaseAsync(shortLongBoundary, LegacySessionId, ct));
+        using (var truncatedLease = new Transcript(acl, lease[..^2]))
+            await RejectAsync<EndOfStreamException>(() => UniVpnLegacyProtocol.RequestLeaseAsync(truncatedLease, LegacySessionId, ct));
+
         using (var malformed = new Transcript("00000000C192A4D60102030400020000"))
             await RejectAsync<InvalidDataException>(() => UniVpnLegacyProtocol.ReadFrameAsync(malformed, ct));
         using (var truncated = new Transcript(LegacyMagic + "010203040002000201"))
@@ -286,7 +326,16 @@ public static class UniVpnProtocolChecks
         raw[191] = 0;
         raw[0] = 127;
         RejectLease(raw, "拒绝回环租约地址");
+    }
 
+    private static async Task VerifyLegacyLeaseRevokedAsync(CancellationToken ct)
+    {
+        const string revokedFrame = LegacyMagic + "0102030400080000";
+        using (var revokedBeforeAcl = new Transcript(revokedFrame))
+            await RejectAsync<AuthenticationException>(() => UniVpnLegacyProtocol.RequestLeaseAsync(revokedBeforeAcl, LegacySessionId, ct));
+
+        using var revokedAfterAcl = new Transcript(LegacyMagic + "0102030400061200" + new string('A', 36), revokedFrame);
+        await RejectAsync<AuthenticationException>(() => UniVpnLegacyProtocol.RequestLeaseAsync(revokedAfterAcl, LegacySessionId, ct));
     }
 
     private static void CheckLease(UniVpnProtocol.AddressAssignment lease)
@@ -368,6 +417,7 @@ public static class UniVpnProtocolChecks
         string wrongPin = Convert.ToHexString(wrong);
         string expiredPin = expired.GetCertHashString(HashAlgorithmName.SHA256);
 
+        using var receivedTls = new MemoryStream();
         await WithLoopbackTlsAsync(valid, async (socket, server, serverHandshake, token) =>
         {
             var (client, _) = await UniVpnSession.AuthenticateTlsAsync(socket, TlsName, token, correctPin);
@@ -375,9 +425,10 @@ public static class UniVpnProtocolChecks
             {
                 await serverHandshake;
                 Check(client.IsEncrypted && server.IsEncrypted, "正确指纹建立真实 TLS");
+                await VerifyShortTlsFramesAsync(client, server, receivedTls, token);
                 await VerifyLegacySessionAsync(client, server, token);
             }
-        }, ct);
+        }, ct, receivedTls);
         await WithLoopbackTlsAsync(valid, (socket, _, _, token) =>
             RejectPinAsync(socket, wrongPin, token), ct);
 
@@ -395,6 +446,33 @@ public static class UniVpnProtocolChecks
         }, ct);
         await WithLoopbackTlsAsync(expired, (socket, _, _, token) =>
             RejectPinAsync(socket, expiredPin, token), ct);
+    }
+
+    private static async Task VerifyShortTlsFramesAsync(SslStream client, SslStream server,
+        MemoryStream receivedTls, CancellationToken ct)
+    {
+        Check(server.SslProtocol == SslProtocols.Tls12, "回环对端使用可检查记录类型的 TLS 1.2");
+
+        receivedTls.SetLength(0);
+        byte[] aclBody = new byte[4];
+        await UniVpnLegacyProtocol.WriteFrameAsync(client, LegacySessionId, UniVpnLegacyProtocol.Acl, aclBody, ct);
+        await ReadLegacyWireAsync(server, "0102030400060004", aclBody, ct);
+        CheckSingleTlsRecord(receivedTls, "20 字节 Legacy ACL");
+
+        receivedTls.SetLength(0);
+        await UniVpnProtocol.WriteFrameAsync(client, 0x03, FakeSession, ct);
+        byte[] v1Body = await ReadWireAsync(server, 0x03, ct);
+        Check(v1Body.AsSpan().SequenceEqual(FakeSession), "V1 REQVIP 保留线格式和负载");
+        CheckSingleTlsRecord(receivedTls, "40 字节 V1 REQVIP");
+    }
+
+    private static void CheckSingleTlsRecord(MemoryStream receivedTls, string scenario)
+    {
+        // 比对实际 TCP 字节，不把一次 socket 读取等同于一条 TLS 记录。
+        ReadOnlySpan<byte> wire = receivedTls.GetBuffer().AsSpan(0, (int)receivedTls.Length);
+        Check(wire.Length > 5 && wire[0] == 0x17 && wire[1] == 3 && wire[2] == 3 &&
+            BinaryPrimitives.ReadUInt16BigEndian(wire[3..]) == wire.Length - 5,
+            scenario + " 必须只占一条完整的 TLS 应用数据记录");
     }
 
     private static X509Certificate2 CreateLoopbackCertificate(DateTimeOffset from, DateTimeOffset to)
@@ -421,7 +499,8 @@ public static class UniVpnProtocolChecks
     }
 
     private static async Task WithLoopbackTlsAsync(X509Certificate2 certificate,
-        Func<Socket, SslStream, Task, CancellationToken, Task> exchange, CancellationToken ct)
+        Func<Socket, SslStream, Task, CancellationToken, Task> exchange, CancellationToken ct,
+        MemoryStream receivedTls = null)
     {
         using var step = CancellationTokenSource.CreateLinkedTokenSource(ct);
         step.CancelAfter(TimeSpan.FromSeconds(8));
@@ -431,7 +510,8 @@ public static class UniVpnProtocolChecks
         using var client = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
         await client.ConnectAsync(listener.LocalEndpoint, token);
         using Socket peer = await listener.AcceptSocketAsync(token);
-        using var server = new SslStream(new NetworkStream(peer, ownsSocket: true));
+        using var server = new SslStream(receivedTls == null
+            ? new NetworkStream(peer, ownsSocket: true) : new RecordingNetworkStream(peer, receivedTls));
         Task serverHandshake = server.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
         {
             ServerCertificate = certificate,
@@ -451,12 +531,24 @@ public static class UniVpnProtocolChecks
         }
     }
 
+    private sealed class RecordingNetworkStream(Socket socket, MemoryStream receivedTls)
+        : NetworkStream(socket, ownsSocket: true)
+    {
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            int read = await base.ReadAsync(buffer, cancellationToken);
+            receivedTls.Write(buffer.Span[..read]);
+            return read;
+        }
+    }
+
     private static async Task VerifyLegacySessionAsync(SslStream client, SslStream server, CancellationToken ct)
     {
         Task<UniVpnProtocol.AddressAssignment> request = UniVpnLegacyProtocol.RequestLeaseAsync(client, LegacySessionId, ct);
         await ReadLegacyWireAsync(server, "0102030400060004", Convert.FromHexString("00000000"), ct);
-        await server.WriteAsync(Convert.FromHexString(LegacyMagic + "0102030400061200" + new string('A', 36)), ct);
+        // 对端在收到两个完整请求前不回任何帧，检验 ACL、REQVIP 确实先按顺序写入。
         await ReadLegacyWireAsync(server, "0102030400030000", Array.Empty<byte>(), ct);
+        await server.WriteAsync(Convert.FromHexString(LegacyMagic + "0102030400061200" + new string('A', 36)), ct);
         await server.WriteAsync(Convert.FromHexString(LegacyMagic + "01020304000300D4" + Convert.ToHexString(LegacyLease())), ct);
         UniVpnProtocol.AddressAssignment lease = await request;
         CheckLease(lease);
@@ -526,11 +618,14 @@ public static class UniVpnProtocolChecks
             _incoming = new MemoryStream(Convert.FromHexString(string.Concat(hex)));
 
         internal MemoryStream OpenWritten() => new(_outgoing.ToArray());
+        internal bool ReachedEof { get; private set; }
 
         public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            return ValueTask.FromResult(_incoming.Read(buffer.Span[..Math.Min(buffer.Length, 3)]));
+            int count = _incoming.Read(buffer.Span[..Math.Min(buffer.Length, 3)]);
+            if (count == 0 && !buffer.IsEmpty) ReachedEof = true;
+            return ValueTask.FromResult(count);
         }
 
         public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)

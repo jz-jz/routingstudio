@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Buffers;
 using System.Net;
 using System.Security.Authentication;
 using System.Security.Cryptography;
@@ -33,6 +34,25 @@ internal static class UniVpnLegacyProtocol
             uint session = BinaryPrimitives.ReadUInt32BigEndian(response.AsSpan(44));
             if (session is 0 or uint.MaxValue)
                 throw new AuthenticationException("UniVPN 网关未返回受支持的认证结果。");
+            // 登录回应以连接关闭结束，可能长于 UID 所在的前 48 字节。
+            // 必须读完后再关闭；提前丢弃未读数据可能让 TCP 复位并使网关撤销刚建立的会话。
+            byte[] tail = new byte[4096];
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
+            deadline.CancelAfter(TimeSpan.FromSeconds(10));
+            try
+            {
+                int total = response.Length, count;
+                while ((count = await tls.ReadAsync(tail, deadline.Token).ConfigureAwait(false)) != 0)
+                {
+                    total += count;
+                    if (total > 65536) throw new InvalidDataException("UniVPN 登录回应过长。");
+                }
+            }
+            catch (OperationCanceledException) when (!cancellation.IsCancellationRequested)
+            {
+                throw new TimeoutException("UniVPN 登录回应未在限定时间内结束。");
+            }
+            finally { CryptographicOperations.ZeroMemory(tail); }
             return session;
         }
         finally { CryptographicOperations.ZeroMemory(response); }
@@ -55,22 +75,51 @@ internal static class UniVpnLegacyProtocol
         Stream stream, uint session, CancellationToken cancellation)
     {
         await WriteFrameAsync(stream, session, Acl, new byte[4], cancellation).ConfigureAwait(false);
-        Frame acl = await ReadReplyAsync(stream, Acl, cancellation).ConfigureAwait(false);
-        CryptographicOperations.ZeroMemory(acl.Payload);
+        // ACL 回包存在两种长度字节序。顺序发送两个独立请求，以后续 REQVIP 的真实帧边界消除歧义，
+        // 不能用“长度是否超过 4096”猜测，否则短 ACL 会被误读成几千字节并一直等到网关关闭。
         await WriteFrameAsync(stream, session, RequestAddress, ReadOnlyMemory<byte>.Empty, cancellation).ConfigureAwait(false);
-        Frame lease = await ReadReplyAsync(stream, RequestAddress, cancellation).ConfigureAwait(false);
-        try { return ParseLease(lease.Payload); }
-        finally { CryptographicOperations.ZeroMemory(lease.Payload); }
+        byte[] header = new byte[16];
+        await stream.ReadExactlyAsync(header, cancellation).ConfigureAwait(false);
+        if (HasHeader(header, Revoked)) throw new AuthenticationException("UniVPN 网关已撤销会话。");
+        if (!HasHeader(header, Acl)) throw new InvalidDataException("UniVPN 网关未返回有效的访问策略响应。");
+        int big = BinaryPrimitives.ReadUInt16BigEndian(header.AsSpan(14));
+        int little = BinaryPrimitives.ReadUInt16LittleEndian(header.AsSpan(14));
+        int shorter = Math.Min(big, little), longer = Math.Max(big, little);
+        byte[] boundary = new byte[longer + 16];
+        try
+        {
+            await stream.ReadExactlyAsync(boundary.AsMemory(0, shorter + 16), cancellation).ConfigureAwait(false);
+            int offset = shorter;
+            if (HasHeader(boundary.AsSpan(offset, 16), Revoked))
+                throw new AuthenticationException("UniVPN 网关已撤销会话。");
+            if (!IsLeaseHeader(boundary.AsSpan(offset, 16)) && shorter != longer)
+            {
+                await stream.ReadExactlyAsync(boundary.AsMemory(shorter + 16, longer - shorter), cancellation).ConfigureAwait(false);
+                offset = longer;
+            }
+            if (HasHeader(boundary.AsSpan(offset, 16), Revoked))
+                throw new AuthenticationException("UniVPN 网关已撤销会话。");
+            if (!IsLeaseHeader(boundary.AsSpan(offset, 16)))
+                throw new InvalidDataException("UniVPN 访问策略与地址分配响应的帧边界无效。");
+            int size = BinaryPrimitives.ReadUInt16BigEndian(boundary.AsSpan(offset + 14));
+            byte[] lease = new byte[size];
+            try
+            {
+                await stream.ReadExactlyAsync(lease, cancellation).ConfigureAwait(false);
+                return ParseLease(lease);
+            }
+            finally { CryptographicOperations.ZeroMemory(lease); }
+        }
+        finally { CryptographicOperations.ZeroMemory(boundary); }
     }
 
-    private static async Task<Frame> ReadReplyAsync(Stream stream, ushort command, CancellationToken cancellation)
-    {
-        Frame frame = await ReadFrameAsync(stream, cancellation).ConfigureAwait(false);
-        if (frame.Command == command) return frame;
-        CryptographicOperations.ZeroMemory(frame.Payload);
-        if (frame.Command == Revoked) throw new AuthenticationException("UniVPN 网关已撤销会话。");
-        throw new NotSupportedException("UniVPN 旧版网关返回此阶段不支持的消息。");
-    }
+    private static bool HasHeader(ReadOnlySpan<byte> header, ushort command) =>
+        BinaryPrimitives.ReadUInt32BigEndian(header) == 0xfefcefbe &&
+        BinaryPrimitives.ReadUInt32BigEndian(header[4..]) == 0xc192a4d6 &&
+        BinaryPrimitives.ReadUInt16BigEndian(header[12..]) == command;
+
+    private static bool IsLeaseHeader(ReadOnlySpan<byte> header) => HasHeader(header, RequestAddress) &&
+        BinaryPrimitives.ReadUInt16BigEndian(header[14..]) >= 188;
 
     internal static async Task<Frame> ReadFrameAsync(Stream stream, CancellationToken cancellation)
     {
@@ -97,14 +146,24 @@ internal static class UniVpnLegacyProtocol
         ReadOnlyMemory<byte> payload, CancellationToken cancellation)
     {
         if (payload.Length > ushort.MaxValue) throw new ArgumentException("UniVPN 帧负载过长。");
-        byte[] header = new byte[16];
-        BinaryPrimitives.WriteUInt32BigEndian(header, 0xfefcefbe);
-        BinaryPrimitives.WriteUInt32BigEndian(header.AsSpan(4), 0xc192a4d6);
-        BinaryPrimitives.WriteUInt32BigEndian(header.AsSpan(8), session);
-        BinaryPrimitives.WriteUInt16BigEndian(header.AsSpan(12), command);
-        BinaryPrimitives.WriteUInt16BigEndian(header.AsSpan(14), (ushort)payload.Length);
-        await stream.WriteAsync(header, cancellation).ConfigureAwait(false);
-        if (!payload.IsEmpty) await stream.WriteAsync(payload, cancellation).ConfigureAwait(false);
+        int size = 16 + payload.Length;
+        byte[] frame = ArrayPool<byte>.Shared.Rent(size);
+        try
+        {
+            BinaryPrimitives.WriteUInt32BigEndian(frame, 0xfefcefbe);
+            BinaryPrimitives.WriteUInt32BigEndian(frame.AsSpan(4), 0xc192a4d6);
+            BinaryPrimitives.WriteUInt32BigEndian(frame.AsSpan(8), session);
+            BinaryPrimitives.WriteUInt16BigEndian(frame.AsSpan(12), command);
+            BinaryPrimitives.WriteUInt16BigEndian(frame.AsSpan(14), (ushort)payload.Length);
+            payload.CopyTo(frame.AsMemory(16));
+            // 完整短帧一次交给 TLS，避免主动把头和负载拆成独立记录。
+            await stream.WriteAsync(frame.AsMemory(0, size), cancellation).ConfigureAwait(false);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(frame.AsSpan(0, size));
+            ArrayPool<byte>.Shared.Return(frame);
+        }
     }
 
     internal static UniVpnProtocol.AddressAssignment ParseLease(ReadOnlySpan<byte> payload)

@@ -1,5 +1,6 @@
 using System;
 using System.Buffers.Binary;
+using System.Buffers;
 using System.Collections.Generic;
 using System.IO;
 using System.Net;
@@ -167,14 +168,22 @@ namespace RoutingStudio
             if (payload.Length > ushort.MaxValue)
                 throw new ArgumentException("UniVPN 帧负载过长。", nameof(payload));
 
-            byte[] header = new byte[HeaderSize];
-            BinaryPrimitives.WriteUInt32BigEndian(header, Magic);
-            header[4] = 1;
-            header[5] = command;
-            BinaryPrimitives.WriteUInt16BigEndian(header.AsSpan(6), (ushort)payload.Length);
-            await stream.WriteAsync(header, cancellation).ConfigureAwait(false);
-            if (!payload.IsEmpty)
-                await stream.WriteAsync(payload, cancellation).ConfigureAwait(false);
+            int size = HeaderSize + payload.Length;
+            byte[] frame = ArrayPool<byte>.Shared.Rent(size);
+            try
+            {
+                BinaryPrimitives.WriteUInt32BigEndian(frame, Magic);
+                frame[4] = 1;
+                frame[5] = command;
+                BinaryPrimitives.WriteUInt16BigEndian(frame.AsSpan(6), (ushort)payload.Length);
+                payload.CopyTo(frame.AsMemory(HeaderSize));
+                await stream.WriteAsync(frame.AsMemory(0, size), cancellation).ConfigureAwait(false);
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(frame.AsSpan(0, size));
+                ArrayPool<byte>.Shared.Return(frame);
+            }
         }
 
         internal static bool IsCompleteIPv4(ReadOnlySpan<byte> packet)
