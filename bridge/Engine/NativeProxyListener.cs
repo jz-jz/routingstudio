@@ -569,11 +569,11 @@ internal sealed class NativeProxyListener : IAsyncDisposable
     internal static bool IsHttpProxyPrefix(ReadOnlySpan<byte> prefix)
     {
         int end = prefix.IndexOf("\r\n"u8);
-        if (end < 0) return false;
-        var line = prefix[..end];
+        var line = end < 0 ? prefix : prefix[..end];
         if (line.StartsWith("CONNECT "u8)) return true;
         int space = line.IndexOf((byte)' ');
-        return space > 0 && line[(space + 1)..].StartsWith("http://"u8);
+        return space > 0 && line.Length >= space + 8 &&
+            Encoding.ASCII.GetString(line.Slice(space + 1, 7)).Equals("http://", StringComparison.OrdinalIgnoreCase);
     }
 
     // 接管显式 HTTP 代理请求时复用入口协议解析，不能将旧代理地址当成网站目标。

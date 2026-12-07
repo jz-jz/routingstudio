@@ -385,6 +385,10 @@ internal static class NativeRoutingPlanTest
 
     static async Task ApplicationProxyAsync(CancellationToken token)
     {
+        Check(NativeProxyListener.IsHttpProxyPrefix("CONNECT application.invalid:443 HTTP/1.1\r\n"u8) &&
+            NativeProxyListener.IsHttpProxyPrefix("GET HTTP://application.invalid/"u8) &&
+            !NativeProxyListener.IsHttpProxyPrefix("GET /path HTTP/1.1\r\nHost: application.invalid\r\n"u8),
+            "proxy classification distinguishes CONNECT and absolute URLs from an ordinary website request");
         using var upstream = Server();
         using var downstream = Server();
         int port = ProxyEngine.AvailablePorts(1, new HashSet<int>())[0];
@@ -425,7 +429,7 @@ internal static class NativeRoutingPlanTest
         using (var accepted = await downstream.AcceptTcpClientAsync(token))
         {
             var relay = engine.RelayTcpAsync(accepted.GetStream(), source, token, httpProxy: true);
-            await SendAsync(client.GetStream(), "GET http://application.invalid/path HTTP/1.1\r\n" +
+            await SendAsync(client.GetStream(), "GET HTTP://application.invalid/path HTTP/1.1\r\n" +
                 "Host: application.invalid\r\nProxy-Authorization: Basic aW5ib3VuZA==\r\n\r\n", token);
             using var peer = await upstream.AcceptTcpClientAsync(token);
             await VerifyUpstreamHttpAsync(peer.GetStream(), "application.invalid:80", false, token);
