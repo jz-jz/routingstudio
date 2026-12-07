@@ -34,6 +34,9 @@ internal static class NativeProcessTreeTest
         using var parent = Process.Start(start) ?? throw new InvalidOperationException("无法启动测试父进程。");
         try
         {
+            using var current = Process.GetCurrentProcess();
+            if (!NativeProcessTree.IsChildOf(parent, current) || NativeProcessTree.IsChildOf(current, parent))
+                throw new InvalidOperationException("只能把已核实的实际子进程归入本轮更新清理范围。");
             var output = parent.StandardOutput.ReadToEndAsync();
             // Windows 的创建时间可能同刻，等父进程的时间戳过去后再让它创建子进程。
             DateTime parentCreated = parent.StartTime.ToUniversalTime();
@@ -52,7 +55,7 @@ internal static class NativeProcessTreeTest
 
             if (NativeProcessTree.Ancestors(parent.Id).Length != 0)
                 throw new InvalidOperationException("已退出的进程不应返回祖先。");
-            return 3;
+            return 5;
         }
         finally
         {

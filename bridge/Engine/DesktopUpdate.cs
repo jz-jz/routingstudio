@@ -210,9 +210,9 @@ internal sealed class DesktopUpdate : IAsyncDisposable
         prepared = null;
     }
 
-    internal async Task CompleteStartupAsync()
+    internal async Task CompleteStartupAsync(CancellationToken cancellation = default)
     {
-        try { await CompleteStartupCoreAsync(); }
+        try { await CompleteStartupCoreAsync(cancellation); }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or Win32Exception
             or ArgumentException or TimeoutException or JsonException or OperationCanceledException)
         {
@@ -222,8 +222,9 @@ internal sealed class DesktopUpdate : IAsyncDisposable
         }
     }
 
-    private async Task CompleteStartupCoreAsync()
+    private async Task CompleteStartupCoreAsync(CancellationToken cancellation)
     {
+        cancellation.ThrowIfCancellationRequested();
         string marker = Path.Combine(application, ".routingstudio-update.json");
         if (!File.Exists(marker)) { await CleanupAbandonedAsync(); return; }
         UpdateFiles.RegularFile(marker);
@@ -242,7 +243,8 @@ internal sealed class DesktopUpdate : IAsyncDisposable
             throw new InvalidDataException("更新启动阶段与当前工作台不符。");
         WorkspaceSettings.Write(Path.Combine(plan.Stage, "ready.json"),
             new UpdateStartupMarker(plan.Stage, plan.Nonce));
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(120));
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
+        timeout.CancelAfter(TimeSpan.FromSeconds(120));
         while (!timeout.IsCancellationRequested)
         {
             await Task.Delay(300, timeout.Token);
@@ -454,6 +456,7 @@ internal sealed class DesktopUpdate : IAsyncDisposable
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or Win32Exception
             or InvalidOperationException or TimeoutException or JsonException or FormatException or ArgumentException or KeyNotFoundException)
         {
+            Console.Error.WriteLine($"UPDATE failed: phase={plan?.Phase}; kind={error.GetType().Name}; hresult=0x{error.HResult:X8}");
             if (recoveringInterrupted && plan != null)
             {
                 plan.Phase = "recovery-required";
@@ -463,6 +466,7 @@ internal sealed class DesktopUpdate : IAsyncDisposable
             try
             {
                 if (launched != null && !launched.HasExited) { launched.Kill(true); launched.WaitForExit(15000); }
+                if (launched != null) StopProvisionalBridge(launched, plan.Target);
                 if (transaction != 0) { WindowsUpdatePackage.EndTransaction(false); WindowsUpdatePackage.Close(transaction); transaction = 0; }
                 if (renamed && plan != null)
                 {
@@ -485,6 +489,7 @@ internal sealed class DesktopUpdate : IAsyncDisposable
             catch (Exception recovery) when (recovery is IOException or UnauthorizedAccessException
                 or Win32Exception or InvalidOperationException)
             {
+                Console.Error.WriteLine($"UPDATE rollback failed: kind={recovery.GetType().Name}; hresult=0x{recovery.HResult:X8}");
                 if (plan != null) { plan.Phase = "recovery-required"; UpdateFiles.WritePlan(plan); }
             }
             return 1;
@@ -497,6 +502,19 @@ internal sealed class DesktopUpdate : IAsyncDisposable
         }
     }
 
+
+    private static void StopProvisionalBridge(Process application, string target)
+    {
+        foreach (var process in Process.GetProcessesByName("RoutingBridge"))
+            using (process)
+            {
+                if (!NativeProcessTree.IsChildOf(process, application)) continue;
+                if (!string.Equals(process.MainModule?.FileName, Path.Combine(target, "bridge", "RoutingBridge.exe"),
+                    StringComparison.OrdinalIgnoreCase)) continue;
+                if (!process.HasExited) process.Kill(true);
+                if (!process.WaitForExit(15000)) throw new IOException("新版桥接子进程尚未退出，保留升级备份。");
+            }
+    }
 
     private static bool RecoverInterrupted(DesktopUpdatePlan plan)
     {

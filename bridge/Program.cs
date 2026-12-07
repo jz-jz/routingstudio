@@ -33,6 +33,7 @@ var startupRegistration = StartupRegistration.ForApplication(applicationDirector
 bool maintenanceReady = false, maintenanceAcknowledged = false, installOnExit = false;
 int applicationPid = 0;
 Task maintenanceTask = Task.CompletedTask;
+using var maintenanceLifetime = new CancellationTokenSource();
 var detectedClash = ClashVergeDiscovery.Find(workspaceId);
 (Profile Profile, string DetectedUid, string SubscriptionName, IReadOnlyDictionary<string, string> PolicySelections) clashPreview = default;
 var detectedUniVpn = UniVpnDiscovery.Find();
@@ -62,6 +63,7 @@ async Task<int> Receive()
     }
     finally
     {
+        maintenanceLifetime.Cancel();
         try { recovered = await workspace.CloseAsync(); }
         catch (Exception) { recovered = false; }
         try
@@ -90,8 +92,8 @@ async Task CompleteMaintenance()
     {
         await workspace.RecoveryCheck;
         if (workspace.RecoveryIssue != null) return;
-        await updates.CompleteStartupAsync();
-        if (!updates.RecoveryBlocked && updates.Automatic) updates.Check();
+        await updates.CompleteStartupAsync(maintenanceLifetime.Token);
+        if (!maintenanceLifetime.IsCancellationRequested && !updates.RecoveryBlocked && updates.Automatic) updates.Check();
     }
     finally { maintenanceReady = true; }
 }

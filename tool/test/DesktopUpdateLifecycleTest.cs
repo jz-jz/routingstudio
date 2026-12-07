@@ -128,10 +128,14 @@ internal static class DesktopUpdateLifecycleTest
             if (crash && (!crashed || helper.ExitCode != 1) || !crash && helper.ExitCode != 0)
                 throw new IOException("更新助手提交/回滚结果不符。");
             Version expected = crash ? new Version(3, 6, 0) : releaseVersion;
-            if (DesktopUpdate.ReadProductVersion(target) != expected ||
-                File.ReadAllText(Path.Combine(workspace, "workspace.json"), Encoding.UTF8) != settings ||
-                File.ReadAllText(Path.Combine(target, "user-preserve.txt"), Encoding.UTF8) != "保留用户内容")
-                throw new IOException("版本切换或用户数据保留验收失败。");
+            Version actual = DesktopUpdate.ReadProductVersion(target);
+            bool settingsMatch = File.ReadAllText(Path.Combine(workspace, "workspace.json"), Encoding.UTF8) == settings;
+            bool userMatch = File.ReadAllText(Path.Combine(target, "user-preserve.txt"), Encoding.UTF8) == "保留用户内容";
+            if (actual != expected || !settingsMatch || !userMatch)
+            {
+                string phase = File.Exists(Path.Combine(updateStage, "plan.json")) ? UpdateFiles.ReadPlan(updateStage).Phase : "cleaned";
+                throw new IOException($"{label}：版本={actual}/{expected}，设置一致={settingsMatch}，用户文件一致={userMatch}，阶段={phase}。");
+            }
             await WaitTargetWindow(target);
             Console.WriteLine("PASS " + label + "：实际 GUI 启动确认、版本、工作区与未知文件保留");
         }
