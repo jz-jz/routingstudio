@@ -18,6 +18,7 @@ $testSources = @(
     'ClashYamlTest.cs'
     'NativeIpPacketTest.cs'
     'NativeNatTableTest.cs'
+    'NativeProcessTreeTest.cs'
     'NativeTunCaptureTest.cs'
     'NativeEgressTest.cs'
     'NativeProxyListenerTest.cs'
@@ -39,13 +40,17 @@ internal static class NativeTestEntry
 {
     private const BindingFlags StaticMethods = BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
 
-    internal static async Task<int> Main()
+    internal static async Task<int> Main(string[] args)
     {
+        if (args is [NativeProcessTreeTest.ChildArgument])
+            return NativeProcessTreeTest.RunChild();
+
         (string Suite, Type Type, string Method)[] suites =
         [
             (nameof(ClashYamlTest), typeof(ClashYamlTest), nameof(ClashYamlTest.Run)),
             (nameof(NativeIpPacketTest), typeof(NativeIpPacketTest), nameof(NativeIpPacketTest.Run)),
             (nameof(NativeNatTableTest), typeof(NativeNatTableTest), nameof(NativeNatTableTest.Run)),
+            (nameof(NativeProcessTreeTest), typeof(NativeProcessTreeTest), nameof(NativeProcessTreeTest.Run)),
             ("NativeTunCaptureTest", typeof(NativeTunCapture), nameof(NativeTunCapture.AssertCaptureInterfaceWriteContract)),
             ("NativeEgressTest", typeof(NativeEgress), "Main"),
             (nameof(NativeProxyListenerTest), typeof(NativeProxyListenerTest), "Main"),

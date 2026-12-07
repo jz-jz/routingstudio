@@ -86,6 +86,7 @@ internal sealed class ProxyEngine : IDisposable
     internal ProxyEndpoints Endpoints => Volatile.Read(ref runtime)?.Endpoints ?? initialEndpoints;
     internal bool EndpointsKnown => true;
     internal int ProcessId => Environment.ProcessId;
+    internal bool AllowIpv6 => Volatile.Read(ref runtime)?.Plan.AllowIpv6 ?? false;
     internal bool HasExited => Volatile.Read(ref disposed) || Volatile.Read(ref stopped) || Failure != null;
     internal string Failure => Volatile.Read(ref listenerIssue)?.Message;
     internal Exception ListenerFault => Volatile.Read(ref listenerIssue)?.Cause;
@@ -290,41 +291,49 @@ internal sealed class ProxyEngine : IDisposable
 
     // 下游流由调用方持有；本方法结束时调用方应关闭它。非 NetworkStream 的双工流需支持写半关闭。
     internal Task RelayTcpAsync(Stream downstream, ProxyRequest request, CancellationToken cancellation,
-        NativeRouteDecision selected = null) => TrackTransparentAsync(async (current, token) =>
+        NativeRouteDecision selected = null, bool httpProxy = false) => TrackTransparentAsync(async (current, token) =>
     {
         var plan = PlanForPacket(current, request, selected, udp: false);
         var info = new RouteInfo(Guid.NewGuid()) { Decision = selected };
+        var target = request;
         try
         {
-            Stream upstream;
-            using (var deadline = CancellationTokenSource.CreateLinkedTokenSource(token))
+            var counter = new object();
+            long uploaded = 0, downloaded = 0;
+            void Count(int count, bool upload)
             {
-                deadline.CancelAfter(TimeSpan.FromSeconds(30));
-                upstream = await ConnectTcpAsync(current, request, info, deadline.Token, plan).ConfigureAwait(false);
+                lock (counter)
+                {
+                    if (upload) uploaded += count;
+                    else downloaded += count;
+                    PublishActive(target, info, uploaded, downloaded);
+                }
             }
-            await using (upstream.ConfigureAwait(false))
+            if (httpProxy)
             {
-                var counter = new object();
-                long uploaded = 0, downloaded = 0;
-                try
+                await NativeProxyListener.RelayHttpProxyAsync(downstream, request, async (parsed, ct) =>
                 {
-                    await NativeProxyListener.RelayStreamAsync(downstream, upstream, (count, upload) =>
-                    {
-                        lock (counter)
-                        {
-                            if (upload) uploaded += count;
-                            else downloaded += count;
-                            PublishActive(request, info, uploaded, downloaded);
-                        }
-                    }, token).ConfigureAwait(false);
-                }
-                catch (Exception error) when (IsFlowFailure(error))
+                    target = parsed;
+                    return await ConnectTcpAsync(current, parsed, info, ct, plan).ConfigureAwait(false);
+                }, Count, token).ConfigureAwait(false);
+            }
+            else
+            {
+                Stream connected;
+                using (var deadline = CancellationTokenSource.CreateLinkedTokenSource(token))
                 {
-                    AddLog("warning", "透明 TCP 已结束：" + Describe(error));
-                    throw;
+                    deadline.CancelAfter(TimeSpan.FromSeconds(30));
+                    connected = await ConnectTcpAsync(current, request, info, deadline.Token, plan).ConfigureAwait(false);
                 }
+                await using var upstream = connected;
+                await NativeProxyListener.RelayStreamAsync(downstream, upstream, Count, token).ConfigureAwait(false);
             }
             return true;
+        }
+        catch (Exception error) when (IsFlowFailure(error))
+        {
+            if (info.Connected) Record(target, info.Decision, Describe(error), info.Network);
+            throw;
         }
         finally { active.TryRemove(info.Id, out _); }
     }, cancellation);
@@ -533,7 +542,7 @@ internal sealed class ProxyEngine : IDisposable
         AuthenticationException => "TLS 身份校验失败",
         UnauthorizedAccessException => "规则拒绝连接",
         InvalidDataException invalid => invalid.Message,
-        _ => "出口连接中断"
+        _ => "出口连接中断（" + NativeProxyListener.FailureCode(error) + "）"
     };
 
     private void Record(ProxyRequest request, NativeRouteDecision decision, string problem, string network)
@@ -545,7 +554,7 @@ internal sealed class ProxyEngine : IDisposable
         events.Enqueue(new ConnectionRecord(target, outlet, problem, rule, network));
         if (Interlocked.Increment(ref eventCount) > 256 && events.TryDequeue(out _)) Interlocked.Decrement(ref eventCount);
         AddLog(problem == null ? "info" : "warning", network + " " + target + " → " + outlet + " · " +
-            (problem ?? "已建立出口") + " · " + rule);
+            (problem ?? "已建立出口") + " · " + rule + " · 来源 " + (request.Process ?? "未识别"));
     }
 
     private void Observe(int port, ProxyStreamEvent entry)

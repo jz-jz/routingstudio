@@ -14,6 +14,7 @@ namespace RoutingStudio;
 internal sealed record ProxyRequest(string Host, int Port, string Process, int EntryPort, IPAddress OriginalAddress = null)
 {
     internal string DialHost => OriginalAddress?.ToString() ?? Host;
+    internal string[] ProcessAncestors { get; init; } = [];
 }
 internal sealed record ProxyStreamEvent(Guid Id, ProxyRequest Request, long Uploaded, long Downloaded,
     bool Closed, string Problem);
@@ -345,7 +346,7 @@ internal sealed class NativeProxyListener : IAsyncDisposable
         return reply;
     }
 
-    static async Task ReplyFailureAsync(NetworkStream stream, Protocol protocol, string phase, Exception error,
+    static async Task ReplyFailureAsync(Stream stream, Protocol protocol, string phase, Exception error,
         CancellationToken token)
     {
         byte[] reply;
@@ -565,6 +566,57 @@ internal sealed class NativeProxyListener : IAsyncDisposable
     }
 
 
+    internal static bool IsHttpProxyPrefix(ReadOnlySpan<byte> prefix)
+    {
+        int end = prefix.IndexOf("\r\n"u8);
+        if (end < 0) return false;
+        var line = prefix[..end];
+        if (line.StartsWith("CONNECT "u8)) return true;
+        int space = line.IndexOf((byte)' ');
+        return space > 0 && line[(space + 1)..].StartsWith("http://"u8);
+    }
+
+    // 接管显式 HTTP 代理请求时复用入口协议解析，不能将旧代理地址当成网站目标。
+    internal static async Task RelayHttpProxyAsync(Stream downstream, ProxyRequest source,
+        Func<ProxyRequest, CancellationToken, Task<Stream>> connect, Action<int, bool> count,
+        CancellationToken token)
+    {
+        var reader = new WireReader(downstream);
+        bool replied = false;
+        string phase = "handshake";
+        try
+        {
+            HttpRequest http;
+            using (var header = CancellationTokenSource.CreateLinkedTokenSource(token))
+            {
+                header.CancelAfter(HeaderTimeout);
+                http = ParseHttp(await reader.ReadDelimitedAsync(HeaderEnd, MaxHttpHeader,
+                    "http_header_too_large", header.Token).ConfigureAwait(false));
+            }
+            var target = source with
+            {
+                Host = http.Destination.Host, Port = http.Destination.Port, OriginalAddress = null
+            };
+            phase = "outbound_connect";
+            Stream connected;
+            using (var deadline = CancellationTokenSource.CreateLinkedTokenSource(token))
+            {
+                deadline.CancelAfter(ConnectTimeout);
+                connected = await connect(target, deadline.Token).ConfigureAwait(false);
+            }
+            await using var upstream = connected;
+            if (http.IsTunnel)
+                await downstream.WriteAsync(HttpConnected, token).ConfigureAwait(false);
+            replied = true;
+            await RelayAsync(reader.ReadAsync, downstream, upstream, http, reader, count, token).ConfigureAwait(false);
+        }
+        catch (Exception error) when (IsConnectionFailure(error))
+        {
+            if (!replied) await ReplyFailureAsync(downstream, Protocol.Http, phase, error, token).ConfigureAwait(false);
+            throw;
+        }
+    }
+
     internal static Task RelayStreamAsync(Stream client, Stream upstream, Action<int, bool> count,
         CancellationToken cancellation) =>
         RelayAsync(client.ReadAsync, client, upstream, null, null, count, cancellation);
@@ -747,6 +799,8 @@ internal sealed class NativeProxyListener : IAsyncDisposable
 
     static bool IsConnectionFailure(Exception error) => error is IOException or SocketException or
         AuthenticationException or OperationCanceledException or InvalidDataException or UnauthorizedAccessException or TimeoutException;
+
+    internal static string FailureCode(Exception error) => Describe("transport", error);
 
     static string Describe(string phase, Exception error) => error switch
     {

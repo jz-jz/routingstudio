@@ -230,6 +230,8 @@ internal sealed class NativeTestEntry
     private static readonly IPAddress Target4 = IPAddress.Parse("198.51.100.83");
     private static readonly IPAddress Target6 = IPAddress.Parse("2001:db8::83");
     private const int TcpPort = 47281, UdpPort = 47282, StunPort = 19302;
+    private const string ConnectHost = "capture-site.test";
+    private const int ConnectPort = 8443;
     private const uint StunCookie = 0x2112A442;
     private const string LeaseReady = "LEASE_READY ";
     private const string CaptureReady = "CAPTURE_READY";
@@ -612,12 +614,16 @@ internal sealed class NativeTestEntry
             try
             {
                 string processRule = $"AND,((PROCESS-NAME,curl.exe),(IP-CIDR,{Target4}/32,no-resolve),(DST-PORT,{TcpPort}))";
+                // 真正发包的是 curl.exe；只有它继承测试宿主的进程名规则，才会匹配此出口。
+                string parentRule = $"AND,((PROCESS-NAME,{Path.GetFileName(Environment.ProcessPath)})," +
+                    $"(DOMAIN,{ConnectHost}),(DST-PORT,{ConnectPort}))";
                 string stunRule = $"AND,((NETWORK,udp),(IP-CIDR,{stun.Address}/32,no-resolve),(DST-PORT,{StunPort}))";
                 var plan = new JsonObject
                 {
                     ["proxies"] = new JsonArray(EchoProxy("ci-echo", physical.Address4, echoPort),
-                        EchoProxy("ci-curl", physical.Address4, echoPort)),
-                    ["rules"] = new JsonArray(processRule + ",ci-curl", stunRule + ",DIRECT",
+                        EchoProxy("ci-curl", physical.Address4, echoPort),
+                        EchoProxy("ci-connect", physical.Address4, echoPort)),
+                    ["rules"] = new JsonArray(parentRule + ",ci-connect", processRule + ",ci-curl", stunRule + ",DIRECT",
                         $"IP-CIDR,{Target4}/32,ci-echo", $"IP-CIDR6,{Target6}/128,ci-echo", "MATCH,REJECT")
                 };
                 await engine.SubmitAsync(plan.ToJsonString(), validate: false, token);
@@ -655,9 +661,11 @@ internal sealed class NativeTestEntry
                 await VerifyOwnedHttpsAsync(ownedHttps, token);
                 await ExerciseAsync("IPv4", Target4, capture.Address4, v4.Mtu, token);
                 await ExerciseAsync("IPv6", Target6, capture.Address6, v6.Mtu, token);
-                await VerifyCurlAsync(engine, processRule, token);
+                await VerifyCurlAsync(engine, processRule, "ci-curl", token);
                 await VerifyStunAsync(engine, stun, stunRule, token);
                 await ExerciseAsync("绑定物理 IPv4", Target4, physical.Address4, v4.Mtu, token, physicalIndex: physical.Index4);
+                await VerifyVirtualDnsAsync(engine, plan, token);
+                await VerifyCurlAsync(engine, parentRule, "ci-connect", token, throughLegacyProxy: true);
                 if (capture.Completion.IsCompleted)
                     throw new IOException("验证期间 Capture 提前退出。", capture.Completion.Exception);
             }
@@ -770,9 +778,14 @@ internal sealed class NativeTestEntry
 
     }
 
-    private async Task VerifyCurlAsync(ProxyEngine engine, string rule, CancellationToken cancellation)
+    private async Task VerifyCurlAsync(ProxyEngine engine, string rule, string outlet, CancellationToken cancellation,
+        bool throughLegacyProxy = false)
     {
-        Console.WriteLine("RUN TUN 真实 curl.exe 进程规则");
+        string label = throughLegacyProxy ? "旧 HTTP 代理 CONNECT 改按最终目标选路并继承父进程规则" : "真实 curl.exe 进程规则";
+        Console.WriteLine($"RUN TUN {label}");
+        string capturedEndpoint = new IPEndPoint(Target4, TcpPort).ToString();
+        string authority = throughLegacyProxy ? $"{ConnectHost}:{ConnectPort}" : capturedEndpoint;
+        string resource = throughLegacyProxy ? "/capture-connect" : "/capture-process";
         NativeEgress.AssertCaptureRoute(Target4, capture.Address4, capture.InterfaceIndex);
         using var scenario = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
         scenario.CancelAfter(TimeSpan.FromSeconds(12));
@@ -781,9 +794,12 @@ internal sealed class NativeTestEntry
         {
             RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true
         };
-        foreach (string arg in new[] { "-q", "-fsS", "--noproxy", "*", "--proxy", "", "--max-time", "10",
-            "--interface", capture.Address4.ToString(), "--http1.1", $"http://{Target4}:{TcpPort}/capture-process" })
+        foreach (string arg in new[] { "-q", "-fsS", "--noproxy", throughLegacyProxy ? "" : "*",
+            "--proxy", throughLegacyProxy ? $"http://{capturedEndpoint}" : "", "--max-time", "10",
+            "--interface", capture.Address4.ToString(), "--http1.1" })
             start.ArgumentList.Add(arg);
+        if (throughLegacyProxy) start.ArgumentList.Add("--proxytunnel");
+        start.ArgumentList.Add($"http://{authority}{resource}");
         using var curl = Process.Start(start) ?? throw new IOException("无法启动真实 curl.exe。");
         try
         {
@@ -792,24 +808,78 @@ internal sealed class NativeTestEntry
             await Task.WhenAll(ServeCurlAsync(), curl.WaitForExitAsync(token), output, error);
             if (curl.ExitCode != 0 || output.Result != "curl-ok")
                 throw new IOException($"curl 未从本机测试出口返回预期结果（退出码 {curl.ExitCode}）。");
-            AssertRuleRecord(engine, new IPEndPoint(Target4, TcpPort), "tcp", rule, "ci-curl");
+            AssertRuleRecord(engine, authority, "tcp", rule, outlet);
         }
         finally
         {
             if (!curl.HasExited) curl.Kill(entireProcessTree: false);
             await curl.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5));
         }
-        Console.WriteLine("PASS TUN 真实 curl.exe 命中进程规则，到达本机 HTTP 测试出口");
+        Console.WriteLine($"PASS TUN {label}：上游目标、双向传输和选路记录符合预期");
 
         async Task ServeCurlAsync()
         {
             using var peer = await tcpEcho.AcceptTcpClientAsync(token);
             var stream = peer.GetStream();
-            await ConfirmConnectAsync(stream, Target4, token);
-            if (!(await ReadHttpHeaderAsync(stream, token)).StartsWith("GET /capture-process HTTP/1.1\r\n", StringComparison.Ordinal))
+            await ConfirmConnectAsync(stream, authority, token);
+            // 握手后必须直接收到隧道内容；旧代理的 CONNECT 不得再作为负载透传。
+            if (!(await ReadHttpHeaderAsync(stream, token)).StartsWith($"GET {resource} HTTP/1.1\r\n", StringComparison.Ordinal))
                 throw new IOException("未收到经过透明出口的 curl HTTP 请求。");
             await stream.WriteAsync("HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\ncurl-ok"u8.ToArray(), token);
             peer.Client.Shutdown(SocketShutdown.Send);
+        }
+    }
+
+    private async Task VerifyVirtualDnsAsync(ProxyEngine engine, JsonObject plan, CancellationToken cancellation)
+    {
+        Console.WriteLine("RUN TUN 虚拟 DNS：双栈基线，热更新禁用 IPv6 后验证 AAAA NODATA 和 A");
+        var destination = new IPEndPoint(capture.VirtualDns4, 53);
+        NativeEgress.AssertCaptureRoute(destination.Address, capture.Address4, capture.InterfaceIndex);
+        using var scenario = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
+        scenario.CancelAfter(TimeSpan.FromSeconds(20));
+        CancellationToken token = scenario.Token;
+        using var client = new UdpClient(new IPEndPoint(capture.Address4, 0));
+        client.Connect(destination);
+        var bound = (IPEndPoint)client.Client.LocalEndPoint;
+        await QueryAsync(28);
+        plan["ipv6"] = false;
+        await engine.ReloadAsync(plan.ToJsonString(), engine.Endpoints, token, cancellation);
+        await QueryAsync(28, expectNoData: true);
+        await QueryAsync(1);
+        if (!capture.TestObservedUdp(bound, destination, physicalIndex: null))
+            throw new IOException("未在 TUN 上观察到虚拟 DNS 查询的实际五元组。");
+        Console.WriteLine("PASS TUN 虚拟 DNS：同一双栈域名的 AAAA 改为 NOERROR 空答复，A 仍返回公网 IPv4");
+
+        async Task QueryAsync(ushort type, bool expectNoData = false)
+        {
+            // 双栈域名先验收非空 AAAA，避免真实上游本来无记录时误判禁用策略已生效。
+            ReadOnlySpan<byte> name = "\u0003www\u0006google\u0003com\0"u8;
+            var query = new byte[12 + name.Length + 4];
+            RandomNumberGenerator.Fill(query.AsSpan(0, 2));
+            query[2] = 1;
+            query[5] = 1;
+            name.CopyTo(query.AsSpan(12));
+            BinaryPrimitives.WriteUInt16BigEndian(query.AsSpan(query.Length - 4), type);
+            query[^1] = 1;
+            var question = NativeEgress.ReadDnsQuestion(query);
+
+            await client.SendAsync(query.AsMemory(), token);
+            UdpReceiveResult received = await client.ReceiveAsync(token);
+            byte[] reply = received.Buffer;
+            if (!received.RemoteEndPoint.Equals(destination) || reply.Length < 12 ||
+                !reply.AsSpan(0, 2).SequenceEqual(query.AsSpan(0, 2)) || (reply[2] & 0x82) != 0x80 ||
+                (reply[3] & 0x0f) != 0)
+                throw new IOException($"虚拟 DNS 回包来源、事务号或 NOERROR 状态不符（QTYPE={type}）。");
+            IPAddress[] answers = NativeEgress.ReadAddressAnswers(reply, question, out _);
+            if (expectNoData)
+            {
+                if (answers.Length != 0 || reply.Length != query.Length ||
+                    reply.AsSpan(6, 6).IndexOfAnyExcept((byte)0) >= 0 ||
+                    !reply.AsSpan(12).SequenceEqual(query.AsSpan(12)))
+                    throw new IOException("禁用 IPv6 后，AAAA 未返回保留原问题的合法 NODATA。");
+            }
+            else if (type == 1 ? !answers.Any(IsPublicIpv4) : !answers.Any(address => address.AddressFamily == AddressFamily.InterNetworkV6))
+                throw new IOException($"虚拟 DNS 未返回可用地址（QTYPE={type}）。");
         }
     }
 
@@ -842,7 +912,7 @@ internal sealed class NativeTestEntry
                     after.NatReplyPackets >= before.NatReplyPackets + 2) break;
                 await Task.Delay(10, token);
             } while (true);
-            AssertRuleRecord(engine, target, "udp", rule, "DIRECT");
+            AssertRuleRecord(engine, target.ToString(), "udp", rule, "DIRECT");
 
             async Task<IPEndPoint> BindAsync()
             {
@@ -893,12 +963,12 @@ internal sealed class NativeTestEntry
         return mapped ?? throw new IOException("STUN 响应没有 IPv4 XOR 映射。");
     }
 
-    private static void AssertRuleRecord(ProxyEngine engine, IPEndPoint target, string network, string rule, string outlet)
+    private static void AssertRuleRecord(ProxyEngine engine, string target, string network, string rule, string outlet)
     {
         var records = new List<ConnectionRecord>();
         while (engine.TryReadConnection(out ConnectionRecord entry))
         {
-            if (entry.Target == target.ToString() && entry.Network == network && entry.MatchedRule == rule &&
+            if (entry.Target == target && entry.Network == network && entry.MatchedRule == rule &&
                 entry.Outlet == outlet && entry.Problem == null) return;
             records.Add(entry);
         }
@@ -1022,7 +1092,7 @@ internal sealed class NativeTestEntry
             var stream = peer.GetStream();
             echoRemote = peer.Client.RemoteEndPoint.ToString();
             echoStage = "read-CONNECT";
-            await ConfirmConnectAsync(stream, target, token, matched =>
+            await ConfirmConnectAsync(stream, new IPEndPoint(target, TcpPort).ToString(), token, matched =>
             {
                 connectMatched = matched;
                 if (matched) echoStage = "write-CONNECT-200";
@@ -1057,14 +1127,14 @@ internal sealed class NativeTestEntry
         }
     }
 
-    private static async Task ConfirmConnectAsync(Stream stream, IPAddress target, CancellationToken token,
+    private static async Task ConfirmConnectAsync(Stream stream, string authority, CancellationToken token,
         Action<bool> onCheck = null)
     {
         string header = await ReadHttpHeaderAsync(stream, token);
-        bool matched = header.StartsWith($"CONNECT {new IPEndPoint(target, TcpPort)} HTTP/1.1\r\n", StringComparison.Ordinal);
+        bool matched = header.StartsWith($"CONNECT {authority} HTTP/1.1\r\n", StringComparison.Ordinal);
         onCheck?.Invoke(matched);
         if (!matched)
-            throw new IOException("透明 TCP 出口未携带原始目标。");
+            throw new IOException($"透明 TCP 出口没有向上游请求预期目标 {authority}。");
         await stream.WriteAsync("HTTP/1.1 200 Connection Established\r\n\r\n"u8.ToArray(), token);
     }
 
