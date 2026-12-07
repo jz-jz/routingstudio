@@ -59,6 +59,9 @@ internal sealed class DesktopWorkspace
     internal string ClashSubscriptionName => Profile == null ? null : settings.ClashSubscriptionName;
     internal string CoreName => "RoutingStudio 自研核心";
     internal string CaptureMode => settings.CaptureMode;
+        internal bool? EnableIpv6 => settings.EnableIpv6;
+        internal bool? ConfiguredIpv6 => Profile?.ConfiguredIpv6;
+        internal bool? EffectiveIpv6 => Running ? engine.AllowIpv6 : settings.EnableIpv6 ?? Profile?.ConfiguredIpv6;
     internal bool CaptureActive => capture?.Active == true;
     internal NativeTunCaptureStats CaptureStats => capture?.Stats;
     internal void SetCaptureMode(string mode)
@@ -67,6 +70,12 @@ internal sealed class DesktopWorkspace
         settings.SetCaptureMode(mode);
         Validated = false;
     }
+        internal void SetIpv6Enabled(bool? enabled)
+        {
+            settings.SetIpv6Enabled(enabled);
+            runtimePending = Running;
+            Validated = false;
+        }
     internal string RulesPath { get; private set; }
     internal string RulesRestoreIssue { get; private set; }
     internal string RecoveryIssue => recoveryFailure == null ? null : RecoveryMessage;
@@ -540,7 +549,7 @@ internal sealed class DesktopWorkspace
                 ProxyEngine.CheckPort(port);
             var profile = Profile;
             string configuration = await profile.RuntimeConfigAsync(rules, endpoints, cancellation.Token,
-                settings.PolicyChoices(profile.ContentFingerprint));
+                settings.PolicyChoices(profile.ContentFingerprint), settings.EnableIpv6);
             using (var validation = new ProxyEngine(endpoints))
             {
                 if (!await validation.SubmitAsync(configuration, true, cancellation.Token))
@@ -775,7 +784,7 @@ internal sealed class DesktopWorkspace
         }
         var profile = Profile;
         string configuration = await profile.RuntimeConfigAsync(rules, endpoints, cancellation,
-            settings.PolicyChoices(profile.ContentFingerprint)).ConfigureAwait(false);
+                settings.PolicyChoices(profile.ContentFingerprint), settings.EnableIpv6).ConfigureAwait(false);
         cancellation.ThrowIfCancellationRequested();
         var candidate = new ProxyEngine(endpoints);
         try

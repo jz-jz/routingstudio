@@ -1069,6 +1069,17 @@ class _StudioState extends State<Studio> {
         ],
       ),
     );
+    final captureState = data['capture'] as Json? ?? const {};
+    final ipv6Profile = switch (captureState['configuredIpv6']) {
+      true => '启用',
+      false => '禁用',
+      _ => '未配置',
+    };
+    final ipv6Current = switch (captureState['effectiveIpv6']) {
+      true => '启用',
+      false => '禁用',
+      _ => '未就绪',
+    };
     final coreCard = _setting(
       Icons.memory_outlined,
       '分流与接入',
@@ -1100,6 +1111,33 @@ class _StudioState extends State<Studio> {
             onChanged: running || data['busy'] == true || widget.working
                 ? null
                 : (mode) => _perform('setCaptureMode', {'value': mode}),
+          ),
+          const SizedBox(height: 12),
+          DropdownButtonFormField<String>(
+            key: ValueKey('ipv6-${captureState['ipv6Override']}'),
+            initialValue: switch (captureState['ipv6Override']) {
+              true => 'enabled',
+              false => 'disabled',
+              _ => 'profile',
+            },
+            isExpanded: true,
+            decoration: InputDecoration(
+              labelText: 'IPv6 转发',
+              helperText:
+                  '导入配置：$ipv6Profile。'
+                  '${running ? '当前运行：$ipv6Current；修改后保存并应用。' : '只影响本工作区，不改原配置。'}',
+              helperMaxLines: 4,
+            ),
+            items: const [
+              DropdownMenuItem(value: 'profile', child: Text('跟随导入配置')),
+              DropdownMenuItem(value: 'enabled', child: Text('启用 IPv6')),
+              DropdownMenuItem(value: 'disabled', child: Text('禁用 IPv6')),
+            ],
+            onChanged: data['busy'] == true || widget.working
+                ? null
+                : (mode) => _perform('setIpv6Enabled', {
+                    'enabled': mode == 'profile' ? null : mode == 'enabled',
+                  }),
           ),
           const SizedBox(height: 8),
           const _HelpDetails(

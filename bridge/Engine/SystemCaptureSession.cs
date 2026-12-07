@@ -276,7 +276,7 @@ internal sealed class SystemCaptureSession : IAsyncDisposable
     private async Task<Stream> ConnectUniVpnAsync(NativeRouteDecision decision, ProxyRequest request, CancellationToken cancellation)
     {
         var (session, target) = await FindSessionAsync(decision, cancellation).ConfigureAwait(false);
-        return await outlets.ConnectAsync(session, request.OriginalAddress?.ToString() ?? request.Host,
+        return await outlets.ConnectAsync(session, request.UniVpnDialHost,
             request.Port, target.Address4, cancellation).ConfigureAwait(false);
     }
 
@@ -300,7 +300,7 @@ internal sealed class SystemCaptureSession : IAsyncDisposable
             .ConfigureAwait(false);
         if (!engine.IsUniVpn(decision)) return false;
         if (info.IpVersion != 4)
-            throw new InvalidDataException("当前 UniVPN 协议仅支持 IPv4，已拒绝此 IPv6 流量。");
+            throw new UniVpnIpv4TargetException("所选 UniVPN 通道仅支持 IPv4，不能承载原始 IPv6 数据报 [univpn_ipv6_unsupported]。");
         (session, _) = await FindSessionAsync(decision, cancellation).ConfigureAwait(false);
         await SendUniVpnAsync(session, packet, cancellation).ConfigureAwait(false);
         return true;

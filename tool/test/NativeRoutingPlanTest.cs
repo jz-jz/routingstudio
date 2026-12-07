@@ -53,6 +53,7 @@ internal static class NativeRoutingPlanTest
             return;
         }
         await ValidateAsync(token);
+        await UniVpnDomainAsync(token);
         await RunIpv4OnlyAsync(token);
         await OriginalDestinationAsync(token);
         await ApplicationProxyAsync(token);
@@ -62,6 +63,93 @@ internal static class NativeRoutingPlanTest
         await RunEngineAsync(token);
         await ObserverFaultAsync(token);
         Console.WriteLine("PASS: native plan, authenticated upstreams, reload, retired cancellation and observer failure.");
+    }
+
+    static async Task UniVpnDomainAsync(CancellationToken token)
+    {
+        var gateway = new UniVpnGateway("vpn.example.test", 443, "user");
+        var profile = Profile.ForUniVpn([gateway]);
+        string policy = Profile.UniVpnPolicy(gateway);
+        int[] ports = ProxyEngine.AvailablePorts(3, new HashSet<int>());
+        var endpoints = new ProxyEndpoints(ports[0], ports[1], new() { ["selected.exe"] = ports[2] });
+        var ipv6 = new ProxyRequest("dual.example.test", 443, "selected.exe", 0, IPAddress.Parse("2001:db8::42"))
+            { AllowProxyDomainResolution = true };
+        var defaultPlan = NativeRoutingPlan.Parse(await profile.RuntimeConfigAsync([], endpoints, token));
+        Check((await defaultPlan.SelectAsync(ipv6, token)).Outlet == "DIRECT",
+            "导入 UniVPN 只增加可选出口，不产生全局 VPN 规则");
+        var rules = new[] { new RouteRule(RuleKind.Application, "selected.exe", "", policy) };
+        string configuration = await profile.RuntimeConfigAsync(rules, endpoints, token);
+        var plan = NativeRoutingPlan.Parse(configuration);
+        Check(NativeRoutingPlan.IsUniVpn(await plan.SelectAsync(ipv6, token)) &&
+            (await plan.SelectAsync(ipv6 with { Process = "other.exe" }, token)).Outlet == "DIRECT",
+            "仅指定应用使用 UniVPN，其余应用保留默认直连");
+        var ipv4Only = JsonNode.Parse(configuration).AsObject();
+        ipv4Only["ipv6"] = false;
+        Check(NativeRoutingPlan.IsUniVpn(await NativeRoutingPlan.Parse(ipv4Only.ToJsonString()).SelectAsync(ipv6, token)),
+            "IPv4 UniVPN 可使用可信域名，不因缓存 IPv6 地址而错误拒绝双栈站点");
+        Check(ipv6.UniVpnDialHost == ipv6.Host &&
+            ipv6.WithSniffedHost("DUAL.EXAMPLE.TEST.", false).UniVpnDialHost == "DUAL.EXAMPLE.TEST." &&
+            ipv6.WithSniffedHost("different.example.test", false).UniVpnDialHost == ipv6.OriginalAddress.ToString() &&
+            ipv6.WithSniffedHost("sni.example.test", true).UniVpnDialHost == "sni.example.test",
+            "可信 DNS/SNI 域名可选择 A 记录，未核验 HTTP Host 不能替换原目标");
+        Check((ipv6 with { OriginalAddress = IPAddress.Parse("192.0.2.42") }).UniVpnDialHost == "192.0.2.42" &&
+            (ipv6 with { AllowProxyDomainResolution = false }).UniVpnDialHost == "2001:db8::42",
+            "IPv4 目标保持原地址，无可信域名的 IPv6 不伪造目标");
+        var blocked = JsonNode.Parse(configuration).AsObject();
+        ((JsonArray)blocked["rules"]).Insert(0, "IP-CIDR6,2001:db8::/32,REJECT");
+        Check((await NativeRoutingPlan.Parse(blocked.ToJsonString()).SelectAsync(ipv6, token)).Outlet == "REJECT",
+            "域名转 IPv4 仍先执行原始 IPv6 CIDR 拒绝规则");
+        try
+        {
+            await UniVpnPacketOutlet.ResolveIpv4Async("2001:db8::42", token);
+            throw new Exception("纯 IPv6 字面目标被 IPv4 UniVPN 接受");
+        }
+        catch (UniVpnIpv4TargetException error) when (error.Message.Contains("univpn_ipv6_unsupported")) { }
+
+        using var downstream = Server();
+        using var engine = new ProxyEngine(endpoints);
+        await engine.SubmitAsync(configuration, false, token);
+        engine.UniVpnConnect = (_, _, _) => Task.FromException<Stream>(new UniVpnIpv4TargetException(
+            "目标无可用 A 记录 [univpn_no_a_record]"));
+        using (var client = await ClientAsync(Port(downstream), token))
+        using (var accepted = await downstream.AcceptTcpClientAsync(token))
+        {
+            try { await engine.RelayTcpAsync(accepted.GetStream(), ipv6, token); throw new Exception("失败出口被伪装为成功"); }
+            catch (UniVpnIpv4TargetException) { }
+        }
+        var failures = new List<RuntimeLog>();
+        while (engine.TryReadLog(out var log))
+            if (log.message.Contains("univpn_no_a_record")) failures.Add(log);
+        Check(failures.Count == 1 && failures[0].host == ipv6.Host && failures[0].process == "selected.exe",
+            "同一 TCP 出口故障只记录一次，并保留可操作错误码与快捷规则元数据");
+
+        if (Socket.OSSupportsIPv6)
+        {
+            using var listener = new TcpListener(IPAddress.IPv6Loopback, 0);
+            listener.Start();
+            var direct = new ProxyRequest("::1", Port(listener), "other.exe", 0, IPAddress.IPv6Loopback);
+            await using var stream = await defaultPlan.ConnectAsync(await defaultPlan.SelectAsync(direct, token), direct, token);
+            using var peer = await listener.AcceptTcpClientAsync(token);
+            await SendAsync(stream, "v6", token);
+            Check(await TextAsync(peer.GetStream(), 2, token) == "v6", "UniVPN 导入不限制其他出口的真实 IPv6 连接");
+        }
+
+        string file = Path.Combine(AppContext.BaseDirectory, "ipv6-source.yml");
+        const string yaml = "ipv6: false\nrules:\n  - MATCH,DIRECT\n";
+        File.WriteAllText(file, yaml, new UTF8Encoding(false));
+        var imported = new Profile(file, "ipv6-override");
+        Check(imported.ConfiguredIpv6 == false &&
+            !NativeRoutingPlan.Parse(await imported.RuntimeConfigAsync([], endpoints, token)).AllowIpv6 &&
+            NativeRoutingPlan.Parse(await imported.RuntimeConfigAsync([], endpoints, token, enableIpv6: true)).AllowIpv6 &&
+            File.ReadAllText(file, Encoding.UTF8) == yaml,
+            "工作区可显式启用 IPv6，跟随模式仍尊重配置且不改原文件");
+        var settings = new WorkspaceSettings(file + ".json");
+        settings.SetIpv6Enabled(true);
+        settings.SetAutomaticUpdate(true);
+        Check(new WorkspaceSettings(file + ".json").EnableIpv6 == true,
+            "IPv6 选择持久化且其他设置保存不会丢失它");
+        settings.SetIpv6Enabled(null);
+        Check(new WorkspaceSettings(file + ".json").EnableIpv6 == null, "可恢复跟随导入配置");
     }
 
     static async Task ValidateAsync(CancellationToken token)

@@ -49,6 +49,7 @@ internal sealed class ProxyEngine : IDisposable
         internal readonly string Network = network;
         internal NativeRouteDecision Decision;
         internal bool Connected;
+        internal bool FailureRecorded;
         internal readonly string StartedAt = DateTime.Now.ToString("HH:mm:ss");
     }
 
@@ -336,7 +337,7 @@ internal sealed class ProxyEngine : IDisposable
         }
         catch (Exception error) when (IsFlowFailure(error))
         {
-            if (info.Connected) Record(target, info.Decision, Describe(error), info.Network);
+            if (!info.FailureRecorded) Record(target, info.Decision, Describe(error), info.Network);
             throw;
         }
         finally { active.TryRemove(info.Id, out _); }
@@ -520,6 +521,7 @@ internal sealed class ProxyEngine : IDisposable
         catch (Exception error) when (IsFlowFailure(error))
         {
             Record(request, info.Decision, Describe(error), info.Network);
+            info.FailureRecorded = true;
             throw;
         }
         finally
@@ -535,12 +537,14 @@ internal sealed class ProxyEngine : IDisposable
     {
         OperationCanceledException => "连接超时或已取消",
         TimeoutException => "出口连接超时",
+        UniVpnIpv4TargetException known => known.Message,
         SocketException socket => socket.SocketErrorCode switch
         {
             SocketError.HostNotFound or SocketError.NoData => "目标域名解析失败",
             SocketError.ConnectionRefused => "目标拒绝连接",
             SocketError.NetworkUnreachable or SocketError.HostUnreachable => "网络不可达",
             SocketError.TimedOut => "出口连接超时",
+            SocketError.AddressFamilyNotSupported => "所选出口不支持目标地址族 [socket_address_family_unsupported]",
             _ => "网络连接失败"
         },
         AuthenticationException => "TLS 身份校验失败",

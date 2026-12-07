@@ -110,6 +110,44 @@ void main() {
   }
 
   testWidgets(
+    'IPv6 override exposes imported setting and sends an explicit choice',
+    (tester) async {
+      final state = sample('ready')
+        ..['capture'] = {
+          'mode': 'tun',
+          'active': false,
+          'configuredIpv6': false,
+          'ipv6Override': null,
+          'effectiveIpv6': false,
+        };
+      final actions = <Json>[];
+      await show(
+        tester,
+        state,
+        page: 3,
+        size: const Size(480, 800),
+        command: (name, [parameters = const {}]) async {
+          actions.add({'command': name, ...parameters});
+          (state['capture'] as Json)['ipv6Override'] = parameters['enabled'];
+          return null;
+        },
+      );
+      final field = find.byKey(const ValueKey('ipv6-null'));
+      await tester.ensureVisible(field);
+      expect(find.textContaining('导入配置：禁用'), findsOneWidget);
+      await tester.tap(field);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('启用 IPv6').last);
+      await tester.pumpAndSettle();
+      expect(actions, [
+        {'command': 'setIpv6Enabled', 'enabled': true},
+      ]);
+      expect((state['capture'] as Json)['configuredIpv6'], false);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
     'three connection views create a priority route from structured identity',
     (tester) async {
       for (final mode in ['history', 'live', 'logs']) {

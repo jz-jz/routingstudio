@@ -63,6 +63,12 @@ Gradle 只输出未签名 APK。正式密钥保留在本机受保护目录，不
 
 ### UniVPN
 
+导入账号仅增加规则可选出口；纯 UniVPN 工作区未匹配流量使用 DIRECT，不生成全局 UniVPN 规则。已有 YAML 的默认规则保持不变。
+
+当前 UniVPN 通道是已验证的 IPv4 子集。已核对的 [Legacy/V1 观察记录](https://github.com/NixaVulpi/UniSpoke/blob/e8df112053ba3e8585109cbc8fee6c66561e4d29/docs/protocol.md) 和 [V1 文档](https://github.com/Bruce-lhq/univpn-connect/blob/b66035ccbeec739bc4a079dc19ee8471e2d385d8/docs/protocol.md) 未定义或验证 IPv6 租约、路由及数据协商；不能据此推定厂商完整协议不支持 IPv6，也不能把网关外层 TLS 使用 IPv6 等同于承载内层 IPv6。仅放宽包格式检查无法提供原生 IPv6。
+
+透明 IPv6 TCP 的原始地址仍参与规则判断。仅当域名来自无歧义且未过期的 DNS 记录或有效 TLS SNI，才允许在选定 UniVPN 会话中连接其 A 记录；未核验 HTTP Host 不改写原始目标。纯 IPv6 字面目标或无 A 记录名称显示明确能力码，不伪造 IPv4 地址或静默直连。其他出口的 IPv6 支持独立于此限制，工作区可显式覆盖导入配置的 IPv6 开关，原 YAML 不变。
+
 Windows 已实现公开记录的 Legacy HTTPS 登录和 v1 双 TLS 通道 IPv4 子集。受控实际 Legacy 网关验证包括账号认证、IPv4 参数分配及数据通道 DNS 往返，验证未改变本机网络。不能据此声称完整企业 VPN 或所有网关兼容；额外认证与终端合规要求未实现时明确失败。
 
 UniVPN 出口需要 TUN 就绪、网关已认证并命中规则；数据通道仅承载 IPv4，匹配它的 IPv6 不会经网关转发。手动连接保持到主动断开，按需连接命中时认证、五分钟无流量断开，失败后暂停而不反复认证。密码和验证码不持久化，关闭按需、停止代理与退出时清除。

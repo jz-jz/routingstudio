@@ -16,6 +16,17 @@ internal sealed record ProxyRequest(string Host, int Port, string Process, int E
     internal string DialHost => OriginalAddress?.ToString() ?? Host;
     internal string[] ProcessAncestors { get; init; } = [];
     internal bool AllowProxyDomainResolution { get; init; }
+    internal string UniVpnDialHost => OriginalAddress is
+        { AddressFamily: AddressFamily.InterNetworkV6, IsIPv4MappedToIPv6: false } &&
+        AllowProxyDomainResolution && !IPAddress.TryParse(Host, out _) ? Host : DialHost;
+
+    internal ProxyRequest WithSniffedHost(string host, bool tls) => this with
+    {
+        Host = host,
+        // HTTP Host 只有与已核验 DNS 名称一致时才能替代原地址；TLS SNI 由握手解析确认。
+        AllowProxyDomainResolution = tls || AllowProxyDomainResolution &&
+            Host.TrimEnd('.').Equals(host.TrimEnd('.'), StringComparison.OrdinalIgnoreCase)
+    };
 }
 internal sealed record ProxyStreamEvent(Guid Id, ProxyRequest Request, long Uploaded, long Downloaded,
     bool Closed, string Problem);

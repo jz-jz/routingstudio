@@ -62,7 +62,8 @@ internal static class DesktopUpdateLifecycleTest
         string label = (installed ? "installed" : "portable") + (crash ? "-rollback" : "-commit");
         Version releaseVersion = DesktopUpdate.ParseVersion(Path.GetFileName(package).Split('-')[1]);
         Console.WriteLine("RUN  3.6.0 → " + releaseVersion.ToString(3) + " " + label);
-        string target = Directory.CreateDirectory(Path.Combine(root, label)).FullName;
+        string scenario = Directory.CreateDirectory(Path.Combine(root, label)).FullName;
+        string target = Directory.CreateDirectory(Path.Combine(scenario, "app")).FullName;
         string updateStage = null;
         Process old = null;
         try

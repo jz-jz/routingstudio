@@ -54,7 +54,7 @@ class _UniVpnSettings extends StatelessWidget {
                     ),
                     Text('已保存 $saved 个站点'),
                     const Text(
-                      '导入站点后可认证网关。网关连接与系统流量接入分别显示。',
+                      '导入只增加可选出口，请在规则中指定应用或域名使用它。认证不会自动全局接管。',
                       style: TextStyle(color: gray),
                     ),
                   ],

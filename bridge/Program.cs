@@ -168,6 +168,11 @@ void Reply(string line)
                 RequireAvailable();
                 workspace.SetCaptureMode(value);
                 break;
+            case "setIpv6Enabled":
+                RequireAvailable();
+                var ipv6 = request.GetProperty("enabled");
+                workspace.SetIpv6Enabled(ipv6.ValueKind == JsonValueKind.Null ? null : ipv6.GetBoolean());
+                break;
             case "validate": RequireAvailable(); _ = workspace.Start(true); break;
             case "stop": _ = workspace.StopRunning(); break;
             case "cancel": workspace.Cancel(); break;
@@ -453,6 +458,8 @@ void Send(int id, string error, IEnumerable<string> importedRules = null, Deskto
             capture = new
             {
                 mode = workspace.CaptureMode, active = workspace.CaptureActive,
+                ipv6Override = workspace.EnableIpv6, configuredIpv6 = workspace.ConfiguredIpv6,
+                effectiveIpv6 = workspace.EffectiveIpv6,
                 receivedPackets = workspace.CaptureStats?.ReadPackets ?? 0,
                 returnedPackets = (workspace.CaptureStats?.NatReplyPackets ?? 0) +
                     (workspace.CaptureStats?.RawInjectedPackets ?? 0),

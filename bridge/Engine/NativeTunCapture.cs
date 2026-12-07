@@ -364,10 +364,9 @@ internal sealed partial class NativeTunCapture : IAsyncDisposable
         Drop();
         string problem = error switch
         {
+            UniVpnIpv4TargetException known => known.Message,
             InvalidDataException known when known.Message.StartsWith("所选 UniVPN 账号未连接", StringComparison.Ordinal)
                 => "所选 UniVPN 账号尚未认证",
-            InvalidDataException known when known.Message.StartsWith("当前 UniVPN 协议仅支持 IPv4", StringComparison.Ordinal)
-                => "UniVPN 出口不支持 IPv6",
             InvalidDataException known when known.Message.Contains("不支持 UDP", StringComparison.Ordinal)
                 => "所选出口不支持 UDP",
             InvalidDataException known when known.Message.StartsWith("规则拒绝", StringComparison.Ordinal)
@@ -613,7 +612,8 @@ internal sealed partial class NativeTunCapture : IAsyncDisposable
                 string process = state.BypassRaw ? null : FindProcess(key, out ancestors);
                 string host = state.BypassRaw || IsDns(key) ? null : DomainFor(key.DestinationAddress);
                 state.Request = new ProxyRequest(host ?? key.DestinationAddress.ToString(),
-                    key.DestinationPort, process, 0, key.DestinationAddress) { ProcessAncestors = ancestors };
+                    key.DestinationPort, process, 0, key.DestinationAddress)
+                    { ProcessAncestors = ancestors, AllowProxyDomainResolution = host != null };
                 if (state.BypassRaw) state.Path = PathKind.Nat;
                 else
                 {
@@ -713,6 +713,7 @@ internal sealed partial class NativeTunCapture : IAsyncDisposable
             NativeNatFlow key = entry.OriginalFlow;
             state.Active = true;
             Interlocked.Increment(ref tcpAccepted);
+            bool engineRelay = false;
             try
             {
                 client.NoDelay = true;
@@ -727,10 +728,9 @@ internal sealed partial class NativeTunCapture : IAsyncDisposable
                 else
                 {
                     var (prefix, host) = await ReadPrefixAsync(stream, token).ConfigureAwait(false);
-                    ProxyRequest request = host == null ? state.Request : state.Request with { Host = host };
-                    if (host != null && prefix[0] == 22)
-                        request = request with { AllowProxyDomainResolution = true };
+                    ProxyRequest request = host == null ? state.Request : state.Request.WithSniffedHost(host, prefix[0] == 22);
                     Interlocked.Increment(ref tcpRelayStarted);
+                    engineRelay = true;
                     if (prefix.Length == 0)
                         await engine.RelayTcpAsync(stream, request, token).ConfigureAwait(false);
                     else
@@ -744,7 +744,11 @@ internal sealed partial class NativeTunCapture : IAsyncDisposable
                 }
             }
             catch (Exception error) when (IsFlowFailure(error) || error is ArgumentException && IsDns(key))
-            { FlowFailure(IsDns(key) ? "TCP DNS" : "透明 TCP", key, error); }
+            {
+                // 核心已记录目标、规则和出口；此层只统计丢弃，避免同一故障再写一条泛化日志。
+                if (engineRelay) Drop();
+                else FlowFailure(IsDns(key) ? "TCP DNS" : "透明 TCP", key, error);
+            }
             finally
             {
                 // Relay 只结束用户态 I/O。保留原流向，后续 ACK 可进入 NAT 并送给 Windows TCP。

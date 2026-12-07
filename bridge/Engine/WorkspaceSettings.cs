@@ -55,6 +55,7 @@ namespace RoutingStudio
         internal string DefaultRulesPath => Path.Combine(Path.GetDirectoryName(path), "rules.json");
         internal bool UniVpnAutoImport => data.UniVpnAutoImport;
         internal string CaptureMode => data.CaptureMode;
+        internal bool? EnableIpv6 => data.EnableIpv6;
         internal bool AutomaticUpdate => data.AutomaticUpdate;
 
         internal void SetAutomaticUpdate(bool enabled)
@@ -101,6 +102,13 @@ namespace RoutingStudio
                 throw new InvalidDataException("请选择系统分流或仅本地入口。");
             SettingsData updated = data.Copy();
             updated.CaptureMode = mode;
+            Save(updated);
+        }
+
+        internal void SetIpv6Enabled(bool? enabled)
+        {
+            SettingsData updated = data.Copy();
+            updated.EnableIpv6 = enabled;
             Save(updated);
         }
         internal UniVpnGateway[] UniVpnGateways => data.UniVpnGateways ?? Array.Empty<UniVpnGateway>();
@@ -254,6 +262,7 @@ namespace RoutingStudio
         public UniVpnGateway[] UniVpnGateways { get; set; }
         public Dictionary<string, SavedPolicyChoices> PolicySelections { get; set; } = new(StringComparer.Ordinal);
         public string CaptureMode { get; set; } = "tun";
+        public bool? EnableIpv6 { get; set; }
 
         internal SettingsData Copy()
         {
