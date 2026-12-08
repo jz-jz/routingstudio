@@ -7,6 +7,7 @@ fun main() {
     testUniVpnSite()
     checkAndroidTunPacketsAndDns()
     checkAndroidProxyRejection()
+    checkAndroidAppUpdatePolicy()
 }
 
 private fun testTunnelScope() {

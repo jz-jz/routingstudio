@@ -21,8 +21,14 @@ $packet = Join-Path $native 'AndroidTunPacket.kt'
 $dns = Join-Path $native 'AndroidTunDns.kt'
 $egress = Join-Path $native 'AndroidTcpEgress.kt'
 $engine = Join-Path $native 'AndroidNativeVpnEngine.kt'
+$connections = Join-Path $native 'AndroidConnectionEvents.kt'
 $service = Join-Path $native 'RoutingVpnService.kt'
 $profileStore = Join-Path $native 'VpnProfileStore.kt'
+$updates = Join-Path $native 'AppUpdates.kt'
+$updatePolicy = Join-Path $native 'UpdateReleasePolicy.kt'
+$updateProvider = Join-Path $native 'UpdatePackageProvider.kt'
+$bootReceiver = Join-Path $native 'BootReceiver.kt'
+$updateTest = Join-Path $PSScriptRoot 'test/AndroidAppUpdatePolicyTest.kt'
 $appTest = Join-Path $PSScriptRoot 'test/AndroidTunnelAppsTest.kt'
 $sessionTest = Join-Path $PSScriptRoot 'test/AndroidTunnelSessionTest.kt'
 $serviceTest = Join-Path $PSScriptRoot 'test/AndroidVpnServiceLifecycleTest.kt'
@@ -36,12 +42,12 @@ try {
     [void][IO.Directory]::CreateDirectory($out)
     $env:JAVA_HOME = (Resolve-Path -LiteralPath $JavaHome).Path
     & $kotlinc -Werror -jvm-target 17 -classpath $android $scope $tunnel $session $lifecycle `
-        $profile $packet $dns $egress $engine $service $profileStore -d (Join-Path $out 'adapter.jar')
+        $profile $packet $dns $egress $engine $connections $service $profileStore $updates $updatePolicy $updateProvider $bootReceiver -d (Join-Path $out 'adapter.jar')
     if ($LASTEXITCODE) { throw 'Android tunnel adapter compilation failed.' }
-    & $kotlinc -Werror -jvm-target 17 -classpath $android $scope $session $lifecycle $uniVpn $profile $packet $dns $egress `
-        $appTest $sessionTest $serviceTest $uniVpnTest $packetTest $proxyTest -include-runtime -d $testJar
+    & $kotlinc -Werror -jvm-target 17 -classpath $android $scope $session $lifecycle $uniVpn $profile $packet $dns $egress $connections `
+        $appTest $sessionTest $serviceTest $uniVpnTest $packetTest $proxyTest $updatePolicy $updateTest -include-runtime -d $testJar
     if ($LASTEXITCODE) { throw 'Android tunnel test compilation failed.' }
-    & $java -jar $testJar
+    & $java "-Djava.io.tmpdir=$out" -jar $testJar
     if ($LASTEXITCODE) { throw 'Android tunnel tests failed.' }
 } finally {
     $env:JAVA_HOME = $previousJavaHome

@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
 using Microsoft.Win32.SafeHandles;
@@ -65,6 +66,23 @@ internal static class NativeProcessTree
             childCreated = created;
         }
         return names.ToArray();
+    }
+
+    internal static bool IsChildOf(Process child, Process parent)
+    {
+        if (child.HasExited) return false;
+        if (!GetProcessTimes(child.SafeHandle, out long created, out _, out _, out _) ||
+            !GetProcessTimes(parent.SafeHandle, out long parentCreated, out _, out _, out _))
+            throw new Win32Exception(Marshal.GetLastPInvokeError());
+        int status = NtQueryInformationProcess(child.SafeHandle, 0, out ProcessBasicInformation info,
+            BasicInformationSize, out _);
+        if (status != 0)
+        {
+            if (status == StatusProcessIsTerminating || child.HasExited) return false;
+            throw new InvalidOperationException($"核对更新子进程失败（NTSTATUS 0x{status:X8}）。");
+        }
+        // 调用方持有父进程句柄；即使父进程已退出，也可排除其 PID 被复用的情况。
+        return info.ParentProcessId == (nuint)parent.Id && created > parentCreated;
     }
 
     private static bool TryReadImage(SafeProcessHandle process, StringBuilder image)

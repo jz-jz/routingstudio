@@ -74,6 +74,18 @@ class StudioBridge {
     } on TimeoutException {
       throw const BridgeFailure('后台仍在关闭连接并恢复网络设置，请稍后重试退出。');
     }
+    if (result == 4) {
+      throw const BridgeFailure(
+        '网络已恢复，但更新助手未能启动，旧版尚未替换。请重新打开应用后重试。',
+        recoveryUnconfirmed: false,
+      );
+    }
+    if (result == 5) {
+      throw const BridgeFailure(
+        '网络已恢复，但更新暂存文件未能回收。可以退出，重新打开应用后将再次检查清理。',
+        recoveryUnconfirmed: false,
+      );
+    }
     if (result != 0) {
       throw const BridgeFailure('工作区未能确认网络设置已恢复。请重新打开应用检查恢复状态。');
     }
@@ -89,6 +101,7 @@ class StudioBridge {
 }
 
 class BridgeFailure implements Exception {
-  const BridgeFailure(this.message);
+  const BridgeFailure(this.message, {this.recoveryUnconfirmed = true});
   final String message;
+  final bool recoveryUnconfirmed;
 }

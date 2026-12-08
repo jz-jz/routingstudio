@@ -143,7 +143,11 @@ bool TestPortable(const wchar_t* executable) {
     return false;
   }
 
-  if (!Launch(path, directory, desktop_name, session.job, session.process)) {
+  wchar_t startup_directory[MAX_PATH]{};
+  const UINT startup_length = GetSystemDirectoryW(startup_directory, MAX_PATH);
+  if (!Check(startup_length > 0 && startup_length < MAX_PATH,
+             "resolve the unrelated Windows startup working directory") ||
+      !Launch(path, startup_directory, desktop_name, session.job, session.process)) {
     return false;
   }
 

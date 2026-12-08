@@ -16,6 +16,7 @@ if (!(Test-Path -LiteralPath (Join-Path ([Environment]::SystemDirectory) 'curl.e
 
 $testSources = @(
     'ClashYamlTest.cs'
+    'DesktopUpdateTest.cs'
     'NativeIpPacketTest.cs'
     'NativeNatTableTest.cs'
     'NativeProcessTreeTest.cs'
@@ -48,6 +49,7 @@ internal static class NativeTestEntry
         (string Suite, Type Type, string Method)[] suites =
         [
             (nameof(ClashYamlTest), typeof(ClashYamlTest), nameof(ClashYamlTest.Run)),
+            (nameof(DesktopUpdateTest), typeof(DesktopUpdateTest), nameof(DesktopUpdateTest.Run)),
             (nameof(NativeIpPacketTest), typeof(NativeIpPacketTest), nameof(NativeIpPacketTest.Run)),
             (nameof(NativeNatTableTest), typeof(NativeNatTableTest), nameof(NativeNatTableTest.Run)),
             (nameof(NativeProcessTreeTest), typeof(NativeProcessTreeTest), nameof(NativeProcessTreeTest.Run)),

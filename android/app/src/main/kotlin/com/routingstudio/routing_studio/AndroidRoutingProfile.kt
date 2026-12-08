@@ -44,10 +44,12 @@ internal class AndroidRoutingProfile private constructor(
             app.isEmpty() -> "DOMAIN-SUFFIX,$suffix,$outlet"
             else -> "AND,((PROCESS-NAME,$app),(DOMAIN-SUFFIX,$suffix)),$outlet"
         }
-        if (scalar(lines[firstRule].trim().removePrefix("- ")) == rule) {
-            return lines.joinToString("\n").toByteArray()
-        }
-        val updated = lines.toMutableList()
+        val condition = rule.substringBeforeLast(',')
+        val updated = lines.filterIndexed { index, line ->
+            index < firstRule || !line.trim().startsWith("- ") ||
+                scalar(line.trim().removePrefix("- ")).substringBeforeLast(',') != condition
+        }.toMutableList()
+        // 相同条件更新出口并置顶，避免重复点击不断堆叠规则。
         updated.add(firstRule, lines[firstRule].takeWhile { it == ' ' } + "- '$rule'")
         return updated.joinToString("\n").toByteArray().also { parse(it) }
     }

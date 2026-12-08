@@ -2,8 +2,45 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Net.Sockets;
+using System.ComponentModel;
 
 namespace RoutingStudio;
+
+internal enum CaptureStartupStage
+{
+    PhysicalInterface, RecoveryGuard, TunDevice, PhysicalCapture, TunChallenge, PhysicalChallenge, SystemProxy
+}
+
+// 启动边界只发布受控阶段和错误码；原异常仅保留给诊断与测试，不进入界面或内存日志。
+internal sealed class CaptureStartupException(CaptureStartupStage stage, Exception cause)
+    : IOException($"系统分流启动失败 · {StageLabel(stage)}：{FailureLabel(cause)}", cause)
+{
+    internal CaptureStartupStage Stage { get; } = stage;
+
+    private static string StageLabel(CaptureStartupStage value) => value switch
+    {
+        CaptureStartupStage.PhysicalInterface => "物理出口识别",
+        CaptureStartupStage.RecoveryGuard => "网络恢复监护",
+        CaptureStartupStage.TunDevice => "TUN 网卡与监听",
+        CaptureStartupStage.PhysicalCapture => "WinDivert 物理接管",
+        CaptureStartupStage.TunChallenge => "TUN 双向自检",
+        CaptureStartupStage.PhysicalChallenge => "物理接口双向自检",
+        CaptureStartupStage.SystemProxy => "系统代理接管",
+        _ => "系统流量接入"
+    };
+
+    private static string FailureLabel(Exception value) => value switch
+    {
+        NativeDivertValidationException known => known.Message,
+        SocketException socket => $"套接字错误 {socket.NativeErrorCode}。",
+        Win32Exception windows => $"Windows 错误 {windows.NativeErrorCode}。",
+        UnauthorizedAccessException => "权限不足，请检查管理员授权。",
+        TimeoutException => "等待超时。",
+        PlatformNotSupportedException => "当前系统或进程架构不受支持。",
+        InvalidDataException => $"配置或校验未通过（HRESULT 0x{value.HResult:X8}）。",
+        _ => $"操作未完成（HRESULT 0x{value.HResult:X8}）。"
+    };
+}
 
 // 只管理本次接管的资源；每个底层组件仍负责自身失败时的收尾。
 internal sealed class SystemCaptureSession : IAsyncDisposable
@@ -51,12 +88,14 @@ internal sealed class SystemCaptureSession : IAsyncDisposable
         if (!NativeTunDevice.IsElevated)
             throw new UnauthorizedAccessException("系统分流需要 Windows 管理员授权，请重新以管理员身份打开 RoutingStudio。");
         var session = new SystemCaptureSession(engine, accounts, gateways);
+        var stage = CaptureStartupStage.PhysicalInterface;
         try
         {
             cancellation.ThrowIfCancellationRequested();
             var physical = NativeEgress.ReadPhysicalInterface();
             NativeEgress.Activate(physical);
             session.physicalActive = true;
+            stage = CaptureStartupStage.RecoveryGuard;
             var guardian = await Task.Run(() => SystemProxyLease.Prepare(recoveryDirectory,
                 id => StartWatchdog(recoveryDirectory, id), cancellation), cancellation).ConfigureAwait(false);
             session.guardian = guardian;
@@ -64,11 +103,22 @@ internal sealed class SystemCaptureSession : IAsyncDisposable
             string driver = Path.Combine(nativeDirectory, "wintun.dll");
             string divertDll = Path.Combine(nativeDirectory, "WinDivert.dll");
             NativeTunCapture capture;
+            stage = CaptureStartupStage.TunDevice;
             try
             {
                 capture = await NativeTunCapture.StartAsync(driver, engine, session.RouteRawAsync, cancellation, guardian,
-                    openDivert: (index, token) => NativeDivertDevice.StartAsync(divertDll, DivertDllSha256,
-                        DivertDriverSha256, index, token), isOwnEgress: NativeEgress.MatchesOwnedOutbound)
+                    openDivert: async (index, token) =>
+                    {
+                        try
+                        {
+                            return await NativeDivertDevice.StartAsync(divertDll, DivertDllSha256,
+                                DivertDriverSha256, index, token).ConfigureAwait(false);
+                        }
+                        catch (Exception failure) when (failure is not OperationCanceledException)
+                        {
+                            throw new CaptureStartupException(CaptureStartupStage.PhysicalCapture, failure);
+                        }
+                    }, isOwnEgress: NativeEgress.MatchesOwnedOutbound)
                     .ConfigureAwait(false);
             }
             catch (AggregateException)
@@ -78,11 +128,14 @@ internal sealed class SystemCaptureSession : IAsyncDisposable
                 throw;
             }
             session.capture = capture;
+            stage = CaptureStartupStage.TunChallenge;
             var health = await capture.ProbeHealthAsync(cancellation).ConfigureAwait(false);
             if (!health.Healthy) throw new IOException("系统流量接入未通过双向自检。");
+            stage = CaptureStartupStage.PhysicalChallenge;
             await capture.ProbePhysicalHealthAsync(physical, cancellation).ConfigureAwait(false);
             bool CaptureAlive() => !capture.Completion.IsCompleted && !engine.HasExited;
             if (!CaptureAlive()) throw new IOException("系统流量接入在启动完成前已中断。");
+            stage = CaptureStartupStage.SystemProxy;
             await Task.Run(() => guardian.Apply(engine.Endpoints.DefaultPort, cancellation, CaptureAlive), cancellation)
                 .ConfigureAwait(false);
             cancellation.ThrowIfCancellationRequested();
@@ -91,12 +144,15 @@ internal sealed class SystemCaptureSession : IAsyncDisposable
         }
         catch (Exception failure)
         {
+            Exception diagnosed = failure is CaptureStartupException or OperationCanceledException or AggregateException
+                ? failure : new CaptureStartupException(stage, failure);
             try { await session.DisposeAsync().ConfigureAwait(false); }
             catch (Exception cleanup)
             {
-                throw new AggregateException("系统流量接入启动失败，且未能完整恢复。", failure, cleanup);
+                throw new AggregateException("系统流量接入启动失败，且未能完整恢复。", diagnosed, cleanup);
             }
-            throw;
+            if (ReferenceEquals(diagnosed, failure)) throw;
+            throw diagnosed;
         }
     }
 
@@ -220,7 +276,7 @@ internal sealed class SystemCaptureSession : IAsyncDisposable
     private async Task<Stream> ConnectUniVpnAsync(NativeRouteDecision decision, ProxyRequest request, CancellationToken cancellation)
     {
         var (session, target) = await FindSessionAsync(decision, cancellation).ConfigureAwait(false);
-        return await outlets.ConnectAsync(session, request.OriginalAddress?.ToString() ?? request.Host,
+        return await outlets.ConnectAsync(session, request.UniVpnDialHost,
             request.Port, target.Address4, cancellation).ConfigureAwait(false);
     }
 
@@ -244,7 +300,7 @@ internal sealed class SystemCaptureSession : IAsyncDisposable
             .ConfigureAwait(false);
         if (!engine.IsUniVpn(decision)) return false;
         if (info.IpVersion != 4)
-            throw new InvalidDataException("当前 UniVPN 协议仅支持 IPv4，已拒绝此 IPv6 流量。");
+            throw new UniVpnIpv4TargetException("所选 UniVPN 通道仅支持 IPv4，不能承载原始 IPv6 数据报 [univpn_ipv6_unsupported]。");
         (session, _) = await FindSessionAsync(decision, cancellation).ConfigureAwait(false);
         await SendUniVpnAsync(session, packet, cancellation).ConfigureAwait(false);
         return true;

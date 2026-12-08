@@ -87,6 +87,75 @@ using System.Text.Json.Nodes;
 
 namespace RoutingStudio;
 
+internal static partial class NativeDivertService
+{
+    internal static async Task AssertCrossDirectoryReuseAsync(string sourceDll, string dllHash, string driverHash)
+    {
+        string sourceDriver = Path.Combine(Path.GetDirectoryName(sourceDll)!, "WinDivert64.sys");
+        string stage = Directory.CreateDirectory(Path.Combine(Path.GetDirectoryName(sourceDll)!,
+            "reuse-" + Guid.NewGuid().ToString("N"))).FullName;
+        string candidateDll = Path.Combine(stage, "WinDivert.dll");
+        string candidateDriver = Path.Combine(stage, "WinDivert64.sys");
+        File.Copy(sourceDll, candidateDll);
+        File.Copy(sourceDriver, candidateDriver);
+        using (var candidate = new FileStream(candidateDriver, FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            bool existing = VerifyExistingOrAbsent(candidate, driverHash, out var actual);
+            using (actual)
+            {
+                if (!existing || actual == null || !actual.Name.Equals(sourceDriver, StringComparison.OrdinalIgnoreCase))
+                    throw new IOException("没有证明新目录复用了原目录的同版真实驱动。");
+            }
+        }
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        await using (var device = await NativeDivertDevice.StartAsync(candidateDll, dllHash, driverHash, 1, deadline.Token))
+        {
+            AssertImageLocked(sourceDriver);
+        }
+        // 此副本未被内核映射，因此可独立证明共享锁来自校验流，且关闭后会释放。
+        string leasePath = Path.Combine(stage, "lease.sys");
+        File.Copy(sourceDriver, leasePath);
+        using (var lease = VerifyServiceImage(KernelDriver, leasePath, NormalizeImagePath(sourceDriver), driverHash))
+        {
+            if (lease == null) throw new IOException("异目录来源没有返回保留句柄。");
+            AssertImageLocked(leasePath);
+        }
+        File.Move(leasePath, leasePath + ".released");
+        string corruptPath = Path.Combine(stage, "corrupt.sys");
+        File.Copy(sourceDriver, corruptPath);
+        using (var corrupt = new FileStream(corruptPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            int value = corrupt.ReadByte();
+            corrupt.Position = 0;
+            corrupt.WriteByte((byte)(value ^ 1));
+        }
+        bool rejected = false;
+        try { using var invalid = VerifyServiceImage(KernelDriver, corruptPath, NormalizeImagePath(sourceDriver), driverHash); }
+        catch (NativeDivertValidationException error) when (error.Reason == NativeDivertRejection.Fingerprint) { rejected = true; }
+        if (!rejected) throw new IOException("异目录驱动哈希不符时未拒绝复用。");
+        File.Move(corruptPath, corruptPath + ".released");
+        // 全部副本保留在本轮驱动暂存中，由外层 finally 验证服务归属后统一回收。
+        Console.WriteLine("PASS WinDivert 异目录同哈希真实复用、版本核验、只读不可删除句柄及异常释放");
+    }
+
+    private static void AssertImageLocked(string path)
+    {
+        bool writeBlocked = false, moveBlocked = false;
+        try { using var writer = new FileStream(path, FileMode.Open, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete); }
+        catch (IOException) { writeBlocked = true; }
+        string moved = path + ".must-not-move";
+        bool movedUnexpectedly = false;
+        try
+        {
+            File.Move(path, moved);
+            movedUnexpectedly = true;
+        }
+        catch (IOException) { moveBlocked = true; }
+        finally { if (movedUnexpectedly) File.Move(moved, path); }
+        if (!writeBlocked || !moveBlocked) throw new IOException("WinDivert 来源句柄未阻止写入或替换。");
+    }
+}
+
 internal sealed partial class SystemProxyLease
 {
     internal static bool TestJournalCleared(string directory)
@@ -275,7 +344,9 @@ internal sealed class NativeTestEntry
             throw new ArgumentException("缺少 Capture DLL、WinDivert 锁定参数或显式授权参数。");
 
         Console.WriteLine("RUN WinDivert 官方驱动可用性：保持默认防护，Open(false) 后关闭");
-        NativeDivertDevice.Probe(divertDll, divertDllSha256, divertDriverSha256);
+        NativeDivertDevice.Probe(divertDll, divertDllSha256, divertDriverSha256,
+            () => NativeDivertService.AssertCrossDirectoryReuseAsync(divertDll, divertDllSha256, divertDriverSha256)
+                .GetAwaiter().GetResult());
         Console.WriteLine("PASS WinDivert 驱动可加载且探针句柄已关闭；此项不验收流量转发");
         await VerifyProxyLeaseAsync();
         var failures = new List<Exception>();

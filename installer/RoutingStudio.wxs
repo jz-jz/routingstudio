@@ -2,9 +2,16 @@
   <Package Name="RoutingStudio" Manufacturer="RoutingStudio" Version="$(Version)"
            UpgradeCode="4D417A20-1621-4F11-B7D1-4C52660AB5C4"
            Scope="perUser" InstallerVersion="500" Compressed="yes">
-    <MajorUpgrade DowngradeErrorMessage="A newer version of RoutingStudio is already installed." />
+    <MajorUpgrade Schedule="afterInstallInitialize" DowngradeErrorMessage="A newer version of RoutingStudio is already installed." />
     <MediaTemplate EmbedCab="yes" />
     <Property Id="INSTALLFOLDER" Secure="yes" />
+    <CustomAction Id="RemoveRoutingStudioStartup" Directory="BridgeFolder"
+                  ExeCommand="&quot;[BridgeFolder]RoutingBridge.exe&quot; --remove-startup"
+                  Execute="immediate" Return="check" />
+    <InstallExecuteSequence>
+      <Custom Action="RemoveRoutingStudioStartup" Before="RemoveFiles"
+              Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+    </InstallExecuteSequence>
 
     <StandardDirectory Id="LocalAppDataFolder">
       <Directory Id="INSTALLFOLDER" Name="RoutingStudio">

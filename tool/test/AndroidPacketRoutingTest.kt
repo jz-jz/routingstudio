@@ -91,7 +91,18 @@ fun checkAndroidTunPacketsAndDns() {
     check(runCatching {
         AndroidRoutingProfile.parse(String(updated).replace("tls: true", "tls: true\n    skip-cert-verify: true").toByteArray())
     }.exceptionOrNull() is IllegalArgumentException)
-    println("Android IPv4/IPv6 packet, DNS and ordered rule checks passed.")
+    val replaced = AndroidRoutingProfile.parse(updated).prepend("com.example.selected", "example.test", "REJECT")
+    check(AndroidRoutingProfile.parse(replaced).route(destination) == "REJECT")
+    check(String(replaced).lineSequence().count { it.contains("AND,((PROCESS-NAME,com.example.selected),(DOMAIN-SUFFIX,example.test))") } == 1)
+    check(AndroidRoutingProfile.parse(replaced).prepend("com.example.selected", "example.test", "REJECT").contentEquals(replaced))
+    val events = AndroidConnectionEvents()
+    repeat(120) { index -> events.record(destination.copy(domain = "target-$index.example.test"), "DIRECT", "selected") }
+    check(events.snapshot().size == 100 && events.snapshot().first().host == "target-119.example.test")
+    events.record(destination.copy(domain = "target-119.example.test"), "REJECT", "rejected")
+    check(events.snapshot().size == 100 && events.snapshot().first().outcome == "rejected")
+    check(events.snapshot().count { it.host == "target-119.example.test" } == 1)
+    check(events.snapshot().first().app == destination.owner && events.snapshot().first().domain == "target-119.example.test")
+    println("Android IPv4/IPv6 packet, DNS, quick rule replacement and bounded connection event checks passed.")
 }
 
 private fun address(vararg bytes: Int): InetAddress =

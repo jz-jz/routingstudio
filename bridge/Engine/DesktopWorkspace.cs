@@ -59,6 +59,9 @@ internal sealed class DesktopWorkspace
     internal string ClashSubscriptionName => Profile == null ? null : settings.ClashSubscriptionName;
     internal string CoreName => "RoutingStudio 自研核心";
     internal string CaptureMode => settings.CaptureMode;
+        internal bool? EnableIpv6 => settings.EnableIpv6;
+        internal bool? ConfiguredIpv6 => Profile?.ConfiguredIpv6;
+        internal bool? EffectiveIpv6 => Running ? engine.AllowIpv6 : settings.EnableIpv6 ?? Profile?.ConfiguredIpv6;
     internal bool CaptureActive => capture?.Active == true;
     internal NativeTunCaptureStats CaptureStats => capture?.Stats;
     internal void SetCaptureMode(string mode)
@@ -67,6 +70,12 @@ internal sealed class DesktopWorkspace
         settings.SetCaptureMode(mode);
         Validated = false;
     }
+        internal void SetIpv6Enabled(bool? enabled)
+        {
+            settings.SetIpv6Enabled(enabled);
+            runtimePending = Running;
+            Validated = false;
+        }
     internal string RulesPath { get; private set; }
     internal string RulesRestoreIssue { get; private set; }
     internal string RecoveryIssue => recoveryFailure == null ? null : RecoveryMessage;
@@ -104,6 +113,8 @@ internal sealed class DesktopWorkspace
     internal string Message { get; private set; } = "";
     internal bool Warning { get; private set; }
     internal bool UniVpnAutoImport => settings.UniVpnAutoImport;
+    internal bool AutomaticUpdate => settings.AutomaticUpdate;
+    internal void SetAutomaticUpdate(bool enabled) => settings.SetAutomaticUpdate(enabled);
     internal UniVpnGateway[] UniVpnGateways => settings.UniVpnGateways;
     internal bool UniVpnHasSessions => uniVpn.HasSessions;
     internal UniVpnConnectionState UniVpnState(UniVpnGateway gateway) => uniVpn.GetState(gateway);
@@ -232,6 +243,8 @@ internal sealed class DesktopWorkspace
         recovering = true;
         recoveryCheck = ConfirmPreviousRecoveryAsync();
     }
+
+    internal Task RecoveryCheck => recoveryCheck;
 
     private async Task ConfirmPreviousRecoveryAsync()
     {
@@ -409,6 +422,23 @@ internal sealed class DesktopWorkspace
         Validated = false;
     }
 
+    internal void SetQuickRule(RuleKind kind, string target, string policy)
+    {
+        if (Profile == null) throw new InvalidDataException("请先导入配置。");
+        if (RulesRestoreIssue != null) throw new InvalidDataException(RulesRestoreIssue);
+        if (kind is not (RuleKind.Application or RuleKind.Domain))
+            throw new InvalidDataException("快捷分流仅支持应用进程或域名。");
+        if (!Profile.Policies.Contains(policy)) throw new InvalidDataException("请选择配置中的出口。");
+        var rule = new RouteRule(kind, target, "", policy);
+        // 相同条件只保留最新选择；置顶后不会被已有的宽泛规则遮蔽。
+        for (int index = Rules.Count - 1; index >= 0; index--)
+            if (Rules[index].Kind == rule.Kind &&
+                string.Equals(Rules[index].Target, rule.Target, StringComparison.OrdinalIgnoreCase))
+                Rules.RemoveAt(index);
+        Rules.Insert(0, rule);
+        MarkEdited();
+    }
+
     internal void MarkEdited()
     {
         Dirty = true;
@@ -519,7 +549,7 @@ internal sealed class DesktopWorkspace
                 ProxyEngine.CheckPort(port);
             var profile = Profile;
             string configuration = await profile.RuntimeConfigAsync(rules, endpoints, cancellation.Token,
-                settings.PolicyChoices(profile.ContentFingerprint));
+                settings.PolicyChoices(profile.ContentFingerprint), settings.EnableIpv6);
             using (var validation = new ProxyEngine(endpoints))
             {
                 if (!await validation.SubmitAsync(configuration, true, cancellation.Token))
@@ -731,8 +761,9 @@ internal sealed class DesktopWorkspace
             _ = StopRunning("系统流量接入已中断。请检查运行日志后重试。", true);
     }
 
-    private static string StartupError(Exception error) => error switch
+    internal static string StartupError(Exception error) => error switch
     {
+        CaptureStartupException startup => startup.Message,
         InvalidDataException or PlatformNotSupportedException => error.Message,
         SocketException socket => $"无法分配本地端口。Windows 错误 {socket.NativeErrorCode}。",
         Win32Exception windows => $"Windows 无法完成系统流量接入，错误 {windows.NativeErrorCode}。",
@@ -753,7 +784,7 @@ internal sealed class DesktopWorkspace
         }
         var profile = Profile;
         string configuration = await profile.RuntimeConfigAsync(rules, endpoints, cancellation,
-            settings.PolicyChoices(profile.ContentFingerprint)).ConfigureAwait(false);
+                settings.PolicyChoices(profile.ContentFingerprint), settings.EnableIpv6).ConfigureAwait(false);
         cancellation.ThrowIfCancellationRequested();
         var candidate = new ProxyEngine(endpoints);
         try

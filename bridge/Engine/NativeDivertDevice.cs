@@ -163,7 +163,8 @@ internal sealed class NativeDivertDevice : IAsyncDisposable
     }
 
     // 摘要由隔离测试从仓库的依赖锁读取，不从 DLL 所在目录读取。
-    internal static void Probe(string dllPath, string expectedDllSha256, string expectedDriverSha256)
+    internal static void Probe(string dllPath, string expectedDllSha256, string expectedDriverSha256,
+        Action whileOpen = null)
     {
         if (!OperatingSystem.IsWindows() || RuntimeInformation.ProcessArchitecture != Architecture.X64 ||
             RuntimeInformation.OSArchitecture != Architecture.X64)
@@ -174,15 +175,17 @@ internal sealed class NativeDivertDevice : IAsyncDisposable
             Environment.GetEnvironmentVariable("RUNNER_OS") != "Windows")
             throw new InvalidOperationException("只允许在 GitHub 托管的 Windows CI 中调用 WinDivert 探针。");
         using var files = LoadVerifiedModule(dllPath, expectedDllSha256, expectedDriverSha256);
+        using var handle = new DivertHandle(GetExport<CloseDelegate>(files.Library, "WinDivertClose"));
         lock (OpenGate)
         {
             RequireFreshDriver();
-            using var handle = new DivertHandle(GetExport<CloseDelegate>(files.Library, "WinDivertClose"));
             handle.Open(GetExport<OpenDelegate>(files.Library, "WinDivertOpen"), "false", 0);
-            handle.Dispose();
-            if (handle.CloseError is int error)
-                throw Win32Failure("WinDivertClose 关闭探针句柄", error);
         }
+        // 隔离回归在旧目录句柄存活期间打开新目录，不能依赖关闭后驱动恰好仍在。
+        whileOpen?.Invoke();
+        handle.Dispose();
+        if (handle.CloseError is int error)
+            throw Win32Failure("WinDivertClose 关闭探针句柄", error);
     }
 
     internal static Task<NativeDivertDevice> StartAsync(string dllPath, string expectedDllSha256,
@@ -213,7 +216,8 @@ internal sealed class NativeDivertDevice : IAsyncDisposable
                 cancellation.ThrowIfCancellationRequested();
                 if (activeFilter)
                     throw new InvalidOperationException("RoutingStudio 已有 WinDivert 物理接管句柄。");
-                bool existing = NativeDivertService.VerifyExistingOrAbsent(files.Driver, driverHash);
+                bool existing = NativeDivertService.VerifyExistingOrAbsent(files.Driver, driverHash, out var existingSys);
+                files.ExistingDriver = existingSys;
                 handle.Open(GetExport<OpenDelegate>(library, "WinDivertOpen"), BuildFilter(tunInterfaceIndex),
                     existing ? NoInstall : 0);
                 activeFilter = openedFilter = true;
@@ -590,6 +594,7 @@ internal sealed class NativeDivertDevice : IAsyncDisposable
     private sealed class VerifiedModule(FileStream dll, FileStream driver, ModuleHandle library) : IDisposable
     {
         internal FileStream Driver { get; } = driver;
+        internal FileStream ExistingDriver { get; set; }
         internal ModuleHandle Library { get; } = library;
 
         public void Dispose()
@@ -597,8 +602,12 @@ internal sealed class NativeDivertDevice : IAsyncDisposable
             try { Library.Dispose(); }
             finally
             {
-                try { Driver.Dispose(); }
-                finally { dll.Dispose(); }
+                try { ExistingDriver?.Dispose(); }
+                finally
+                {
+                    try { Driver.Dispose(); }
+                    finally { dll.Dispose(); }
+                }
             }
         }
     }
@@ -612,7 +621,7 @@ internal sealed class NativeDivertDevice : IAsyncDisposable
         {
             if (!string.Equals(Convert.ToHexString(SHA256.HashData(stream)), expectedSha256,
                     StringComparison.OrdinalIgnoreCase))
-                throw new InvalidDataException($"{Path.GetFileName(path)} 的 SHA-256 与官方依赖锁不符。");
+                throw new NativeDivertValidationException(NativeDivertRejection.Fingerprint);
             stream.Position = 0;
             return stream;
         }

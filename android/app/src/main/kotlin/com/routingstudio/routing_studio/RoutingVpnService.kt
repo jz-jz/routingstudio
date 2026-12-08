@@ -32,13 +32,21 @@ class RoutingVpnService : VpnService() {
     private var statusReceiver: ResultReceiver? = null
     private var statusObserver: Messenger? = null
     private var currentStatus = VpnStatus.STOPPED
+    private val connections = AndroidConnectionEvents()
     private val statusBinder = Messenger(Handler(Looper.getMainLooper()) { incoming ->
-        if (incoming.what != observeMessage || incoming.sendingUid != Process.myUid()) {
+        if (incoming.sendingUid != Process.myUid()) {
             false
-        } else {
-            statusObserver = incoming.replyTo
-            notifyObserver(currentStatus)
-            true
+        } else when (incoming.what) {
+            observeMessage -> {
+                statusObserver = incoming.replyTo
+                notifyObserver(currentStatus)
+                true
+            }
+            connectionsMessage -> {
+                sendConnections(incoming.replyTo)
+                true
+            }
+            else -> false
         }
     })
     private var tunnel: AndroidTunnel? = null
@@ -99,7 +107,7 @@ class RoutingVpnService : VpnService() {
                     ipv6 = AndroidTunAddress(InetAddresses.parseNumericAddress("fd59:fa73:46fa::1"), 126),
                     dns = InetAddresses.parseNumericAddress("198.19.254.53"),
                     mtu = 1500,
-                    engine = AndroidNativeVpnEngine(profile, ::reserveDnsSlot) {
+                    engine = AndroidNativeVpnEngine(profile, ::reserveDnsSlot, connections::record) {
                         main.post { requestStop(VpnStatus.STARTUP_FAILED) }
                     },
                 )
@@ -227,6 +235,29 @@ class RoutingVpnService : VpnService() {
         notifyObserver(state)
     }
 
+    private fun sendConnections(recipient: Messenger?) {
+        if (recipient == null) return
+        val snapshot = ArrayList(connections.snapshot().map { record ->
+            Bundle().apply {
+                putLong("sequence", record.sequence)
+                putLong("time", record.time)
+                putString("app", record.app)
+                putString("domain", record.domain)
+                putString("host", record.host)
+                putInt("port", record.port)
+                putString("outlet", record.outlet)
+                putString("outcome", record.outcome)
+            }
+        })
+        try {
+            recipient.send(Message.obtain(null, connectionsMessage).apply {
+                data = Bundle().apply { putParcelableArrayList("connections", snapshot) }
+            })
+        } catch (_: RemoteException) {
+            // 界面已离开时保留有限内存记录，等待下次主动读取。
+        }
+    }
+
     private fun notifyObserver(state: VpnStatus) {
         val recipient = statusObserver ?: return
         try {
@@ -248,6 +279,7 @@ class RoutingVpnService : VpnService() {
         private const val notificationId = 1701
         const val stateKey = "state"
         const val observeMessage = 1
+        const val connectionsMessage = 2
 
         fun startIntent(context: Context, apps: List<String>, receiver: ResultReceiver): Intent =
             Intent(context, RoutingVpnService::class.java)

@@ -9,11 +9,7 @@ using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
-#if NET10_0_OR_GREATER
 using System.Text.Json;
-#else
-using System.Web.Script.Serialization;
-#endif
 using System.Text.Json.Nodes;
 
 namespace RoutingStudio
@@ -188,6 +184,7 @@ namespace RoutingStudio
         }
 
         internal static Profile ForUniVpn(UniVpnGateway[] gateways) => new(gateways);
+        internal bool? ConfiguredIpv6 => RuntimeIssue == null ? root["ipv6"]?.GetValue<bool>() ?? true : null;
 
         internal bool HasPolicyGroup(string group) => Volatile.Read(ref policyOptions).ContainsKey(group);
 
@@ -214,8 +211,8 @@ namespace RoutingStudio
             if (nativeProfile)
             {
                 importedRules.Clear();
-                // 仅有 UniVPN 时，默认明确选择第一个已导入账号；未认证便拒绝，不回落直连。
-                importedRules.Add("MATCH," + (gateways.Length == 0 ? "REJECT" : UniVpnPolicy(gateways[0])));
+                // 导入账号只增加可选出口；由自建规则指定使用它的应用或目标，不自动全局接管。
+                importedRules.Add("MATCH,DIRECT");
             }
         }
 
@@ -251,11 +248,12 @@ namespace RoutingStudio
         }
 
         internal async Task<string> RuntimeConfigAsync(IEnumerable<RouteRule> rules, ProxyEndpoints endpoints,
-            CancellationToken cancellation, IReadOnlyDictionary<string, string> policyChoices = null)
+            CancellationToken cancellation, IReadOnlyDictionary<string, string> policyChoices = null, bool? enableIpv6 = null)
         {
             if (RuntimeIssue != null)
                 throw new InvalidDataException(RuntimeIssue);
             var result = runtimeBase.DeepClone().AsObject();
+            if (enableIpv6.HasValue) result["ipv6"] = enableIpv6.Value;
             if (uniVpnGateways.Length > 0)
             {
                 var nodes = result["proxies"] as JsonArray;
@@ -351,11 +349,7 @@ namespace RoutingStudio
 
         internal static string Export(IEnumerable<RouteRule> rules)
         {
-#if NET10_0_OR_GREATER
             string array = JsonSerializer.Serialize(rules.Select(rule => rule.Text).ToArray());
-#else
-            string array = new JavaScriptSerializer().Serialize(rules.Select(rule => rule.Text).ToArray());
-#endif
             return "function main(config) {\n" +
                 "  config.rules = " + array + ".concat(config.rules || []);\n" +
                 "  return config;\n}\n";

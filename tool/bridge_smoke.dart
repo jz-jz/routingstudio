@@ -142,6 +142,7 @@ items:
     unawaited(child.stderr.drain<void>());
     const recoveryTimeout = Duration(seconds: 8);
     final elapsed = Stopwatch()..start();
+    var maintenanceAcknowledged = false;
     while (elapsed.elapsed < recoveryTimeout) {
       child.stdin.writeln(jsonEncode({'id': 0, 'command': 'state'}));
       require(
@@ -155,6 +156,21 @@ items:
       );
       final state = reply['state'] as Json;
       checkedStateLogs(state);
+      if (!maintenanceAcknowledged && state['update'] is Json) {
+        maintenanceAcknowledged = true;
+        child.stdin.writeln(
+          jsonEncode({'id': 0, 'command': 'completeUpdateStartup'}),
+        );
+        require(
+          await replies!.moveNext().timeout(recoveryTimeout - elapsed.elapsed),
+          'Bridge exited before maintenance startup acknowledgment',
+        );
+        final acknowledgment = jsonDecode(replies!.current) as Json;
+        require(
+          acknowledgment['id'] == 0 && acknowledgment['error'] == null,
+          'Bridge maintenance startup acknowledgment failed',
+        );
+      }
       if (state['busy'] == false) return;
       await Future<void>.delayed(const Duration(milliseconds: 30));
     }
@@ -265,6 +281,9 @@ items:
       importedGateway['host'] == 'vpn.example.com' &&
           importedGateway['port'] == 8443 &&
           importedGateway['username'] == 'fixture-user' &&
+          importedGateway['certificateSha256'] == null &&
+          importedGateway['serverIdentity'] == null &&
+          importedGateway['checkingServer'] == false &&
           importedGateway['connection']?['status'] == 'disconnected' &&
           (importedGateway['policy'] as String).startsWith(
             'UniVPN · vpn.example.com:8443 · ',
@@ -273,6 +292,9 @@ items:
             'host',
             'port',
             'username',
+            'certificateSha256',
+            'serverIdentity',
+            'checkingServer',
             'connection',
             'policy',
           }).isEmpty,
@@ -1095,14 +1117,19 @@ List<Json> checkedStateLogs(Json state) {
   require(
     logs.every(
       (entry) =>
-          entry.length == fields.length &&
+          entry.length == fields.length + 3 &&
+          (entry['host'] == null || entry['host'] is String) &&
+          entry['port'] is int &&
+          (entry['port'] as int) >= 0 &&
+          (entry['port'] as int) <= 65535 &&
+          (entry['process'] == null || entry['process'] is String) &&
           fields.every(
             (field) =>
                 entry[field] is String &&
                 (entry[field] as String).trim().isNotEmpty,
           ),
     ),
-    'Bridge log entries must contain time, level, source and message',
+    'Bridge logs must contain text fields and typed routing metadata',
   );
   final encoded = jsonEncode(logs).toLowerCase();
   const privateMarkers = [

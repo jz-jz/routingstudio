@@ -12,12 +12,13 @@ using System.Threading.Tasks;
 namespace RoutingStudio;
 
 internal sealed class UniVpnFlowException(string message, Exception inner = null) : IOException(message, inner);
+internal sealed class UniVpnIpv4TargetException(string message, Exception inner = null) : IOException(message, inner);
 
 internal sealed class UniVpnPacketOutlet : IAsyncDisposable
 {
     // 这是本地限制，不是网关协商值；接入方的 TUN IPv4 MTU 应不大于此值。
-    // https://github.com/Bruce-lhq/univpn-connect/blob/main/docs/protocol.md
-    // https://github.com/howtomakeaname/univpn-cli/blob/main/docs/protocol.md
+    // https://github.com/Bruce-lhq/univpn-connect/blob/b66035ccbeec739bc4a079dc19ee8471e2d385d8/docs/protocol.md
+    // https://github.com/howtomakeaname/univpn-cli/blob/6ed2340a86e4d128453bf42baa42a3dbce943935/docs/protocol.md
     internal const int Mtu = 1400;
     private const int ForcedLimit = 16384;
     private const int OriginalLimit = 65536;
@@ -125,9 +126,7 @@ internal sealed class UniVpnPacketOutlet : IAsyncDisposable
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellation, attachment.Token);
             linked.Token.ThrowIfCancellationRequested();
             int tunIndex = FindTunIndex(tunAddress, out HashSet<IPAddress> localAddresses);
-            IPAddress[] destinations = await NativeEgress.ResolveAsync(
-                host, allowIpv6: false, linked.Token, requirePhysicalDns: true)
-                .ConfigureAwait(false);
+            IPAddress[] destinations = await ResolveIpv4Async(host, linked.Token).ConfigureAwait(false);
             SocketException failure = null;
             foreach (IPAddress destination in destinations)
             {
@@ -163,6 +162,22 @@ internal sealed class UniVpnPacketOutlet : IAsyncDisposable
     {
         lock (_gate)
             return new ValueTask(_disposal ??= Task.Run(DisposeCoreAsync));
+    }
+
+    internal static async Task<IPAddress[]> ResolveIpv4Async(string host, CancellationToken cancellation)
+    {
+        if (IPAddress.TryParse(host, out var address) && address.AddressFamily == AddressFamily.InterNetworkV6 &&
+            !address.IsIPv4MappedToIPv6)
+            throw new UniVpnIpv4TargetException("所选 UniVPN 通道仅支持 IPv4；此目标只有 IPv6 地址且没有可信域名 [univpn_ipv6_unsupported]。");
+        try
+        {
+            return await NativeEgress.ResolveAsync(host, allowIpv6: false, cancellation, requirePhysicalDns: true)
+                .ConfigureAwait(false);
+        }
+        catch (SocketException error) when (error.SocketErrorCode is SocketError.HostNotFound or SocketError.NoData)
+        {
+            throw new UniVpnIpv4TargetException("所选 UniVPN 通道仅支持 IPv4，目标域名没有可用的 A 记录；请核对 DNS 或使用支持 IPv6 的出口 [univpn_no_a_record]。", error);
+        }
     }
 
     private async Task<Stream> DialAsync(Attachment attachment, IPAddress source, int tunIndex, IPAddress destination,
