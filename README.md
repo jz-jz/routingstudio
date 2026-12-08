@@ -41,7 +41,7 @@ Android 若提示网关未提供 DNS，在「认证选项 → 隧道 DNS」填�
 
 ## IPv6 与兼容范围
 
-Windows 的 TUN 和 Android 的 VPN 都支持 IPv6 TCP 和直连 UDP。若导入配置禁用了 IPv6，可以在 Windows 的「配置 → 分流与接入 → IPv6 转发」或 Android 的「规则与策略组 → 系统分流 IPv6」启用。连接需要网络和所选出口也支持 IPv6。
+Windows 的 TUN 和 Android 的 VPN 都支持 IPv6 TCP、直连 UDP 和 A/AAAA 域名查询。若导入配置禁用了 IPv6，可以在 Windows 的「配置 → 分流与接入 → IPv6 转发」或 Android 的「规则与策略组 → 系统分流 IPv6」启用。连接需要网络和所选出口也支持 IPv6。
 
 当前 UniVPN 通道支持 IPv4。对于识别到的双栈域名，应用可经同一 UniVPN 出口连接其 IPv4 地址。**纯 IPv6 目标需要支持 IPv6 的出口。** [查看协议与流量边界](docs/development.md#协议与流量边界)
 

@@ -1,18 +1,26 @@
 package com.routingstudio.testprobe;
 
 import android.app.Activity;
+import android.net.DnsResolver;
 import android.os.Bundle;
+import android.os.CancellationSignal;
 import android.util.Log;
 
 import java.io.EOFException;
 import java.io.IOException;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
+import java.net.Inet6Address;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
+import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 public final class AndroidTrafficProbe extends Activity {
     private static final String TAG = "RoutingTrafficProbe";
@@ -21,7 +29,13 @@ public final class AndroidTrafficProbe extends Activity {
     // Slirp 的 IPv6 宿主地址对应宿主机的 ::1。
     private static final String EMULATOR_HOST_IPV6 = "fec0::2";
     private static final String TEST_DOMAIN = "routingstudio-probe.test";
+    private static final String AAAA_TEST_DOMAIN = "routingstudio-ipv6.test";
+    private static final byte[] SYNTHETIC_IPV6_PREFIX = {
+            (byte) 0xfd, 0x59, (byte) 0xfa, 0x73, 0x46, (byte) 0xfb, 0, 0, 0, 0, 0, 0, 0, 0
+    };
     private static final int TIMEOUT_MS = 3500;
+
+    private record DnsAnswer(List<InetAddress> addresses, int rcode) {}
 
     @Override
     protected void onCreate(Bundle savedState) {
@@ -32,7 +46,8 @@ public final class AndroidTrafficProbe extends Activity {
         if (!"ranchu".equals(android.os.Build.HARDWARE) ||
                 nonce == null || !nonce.matches("[A-Za-z0-9_-]{1,32}") ||
                 (!"tcp".equals(mode) && !"domain".equals(mode) && !"udp".equals(mode) &&
-                        !"ipv6".equals(mode) && !"ipv6-direct".equals(mode) && !"ipv6-udp".equals(mode)) ||
+                        !"ipv6".equals(mode) && !"ipv6-direct".equals(mode) && !"ipv6-udp".equals(mode) &&
+                        !"aaaa".equals(mode) && !"aaaa-nodata".equals(mode)) ||
                 port < 1024 || port > 65535) {
             finish();
             return;
@@ -43,6 +58,10 @@ public final class AndroidTrafficProbe extends Activity {
     private void probe(String mode, String nonce, int port) {
         byte[] challenge = nonce.getBytes(StandardCharsets.US_ASCII);
         try {
+            if ("aaaa".equals(mode) || "aaaa-nodata".equals(mode)) {
+                Log.i(TAG, nonce + " " + probeAaaa(port, challenge, "aaaa-nodata".equals(mode)));
+                return;
+            }
             InetAddress address = InetAddress.getByName(switch (mode) {
                 case "domain" -> TEST_DOMAIN;
                 case "ipv6" -> IPV6_TEST_HOST;
@@ -62,6 +81,49 @@ public final class AndroidTrafficProbe extends Activity {
         } finally {
             runOnUiThread(this::finish);
         }
+    }
+
+    private static String probeAaaa(int port, byte[] challenge, boolean expectNoData) throws IOException {
+        var cancellation = new CancellationSignal();
+        var result = new CompletableFuture<DnsAnswer>();
+        // 指定 AAAA 并绕过 DNS 缓存，以便在热更新后核验这一次实际查询。
+        DnsResolver.getInstance().query(null, AAAA_TEST_DOMAIN, DnsResolver.TYPE_AAAA,
+                DnsResolver.FLAG_NO_CACHE_LOOKUP | DnsResolver.FLAG_NO_CACHE_STORE, Runnable::run,
+                cancellation, new DnsResolver.Callback<List<InetAddress>>() {
+                    @Override
+                    public void onAnswer(List<InetAddress> answer, int rcode) {
+                        result.complete(new DnsAnswer(answer, rcode));
+                    }
+
+                    @Override
+                    public void onError(DnsResolver.DnsException error) {
+                        result.completeExceptionally(error);
+                    }
+                });
+        DnsAnswer answer;
+        try {
+            answer = result.get(TIMEOUT_MS, TimeUnit.MILLISECONDS);
+        } catch (ExecutionException failure) {
+            return "AAAA_RESOLVER_ERROR_" + failure.getCause().getClass().getSimpleName();
+        } catch (TimeoutException failure) {
+            return "AAAA_TIMEOUT";
+        } catch (InterruptedException failure) {
+            Thread.currentThread().interrupt();
+            return "AAAA_INTERRUPTED";
+        } finally {
+            cancellation.cancel();
+        }
+        if (answer.rcode() != 0) return "AAAA_RCODE_" + answer.rcode();
+        if (answer.addresses().isEmpty()) return "AAAA_NODATA";
+        if (expectNoData) return "AAAA_UNEXPECTED_ADDRESS";
+        if (answer.addresses().size() != 1 || !(answer.addresses().get(0) instanceof Inet6Address address)) {
+            return "AAAA_INVALID_ADDRESS";
+        }
+        int prefixLength = SYNTHETIC_IPV6_PREFIX.length;
+        if (!Arrays.equals(SYNTHETIC_IPV6_PREFIX, 0, prefixLength, address.getAddress(), 0, prefixLength)) {
+            return "AAAA_NOT_SYNTHETIC";
+        }
+        return Arrays.equals(challenge, echoTcp(address, port, challenge)) ? "ECHO" : "MISMATCH";
     }
 
     private static byte[] echoTcp(InetAddress address, int port, byte[] challenge) throws IOException {

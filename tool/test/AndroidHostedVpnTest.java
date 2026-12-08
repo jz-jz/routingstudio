@@ -2,11 +2,16 @@ package com.routingstudio.testprobe;
 
 import android.app.Activity;
 import android.app.Instrumentation;
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
+import android.content.ServiceConnection;
 import android.os.Bundle;
 import android.os.Handler;
+import android.os.IBinder;
 import android.os.Looper;
+import android.os.Message;
+import android.os.Messenger;
 import android.os.Parcel;
 import android.os.ParcelFileDescriptor;
 import android.os.ResultReceiver;
@@ -26,6 +31,8 @@ public final class AndroidHostedVpnTest extends Instrumentation {
     private static final String SELECTED = "com.routingstudio.testprobe.selected";
     private static final String ALTERNATE = "com.routingstudio.testprobe.alternate";
     private static final String EXCLUDED = "com.routingstudio.testprobe.excluded";
+    private static final int AAAA_PROBE_PORT = 18291;
+    private static final int VPN_COMMAND = 3;
     private final LinkedBlockingQueue<String> status = new LinkedBlockingQueue<>();
 
     @Override
@@ -81,6 +88,7 @@ public final class AndroidHostedVpnTest extends Instrumentation {
             probe("untrusted-https", SELECTED, "domain", 18284, false);
             probe("wrong-https-host", SELECTED, "domain", 18287, false);
             probe("ipv6-proxy", SELECTED, "ipv6", 18289, true);
+            probe("ipv6-aaaa-proxy", SELECTED, "aaaa", AAAA_PROBE_PORT, true);
             if (directIpv6Available) {
                 probe("ipv6-direct", SELECTED, "ipv6-direct", 18290, true);
                 probe("ipv6-direct-rejected", ALTERNATE, "ipv6-direct", 18290, false);
@@ -93,6 +101,7 @@ public final class AndroidHostedVpnTest extends Instrumentation {
             probe("direct-udp", ALTERNATE, "udp", 17288, true);
             probe("blocked-udp", SELECTED, "udp", 17288, false);
             probe("unselected-udp", EXCLUDED, "udp", 17288, true);
+            verifyIpv6Reload(context);
             context.startService(service("STOP"));
             expectState("stopped");
             probe("disconnected", SELECTED, "tcp", 17285, true);
@@ -101,6 +110,63 @@ public final class AndroidHostedVpnTest extends Instrumentation {
         } catch (Exception | AssertionError failure) {
             result.putString("routingstudio_hosted_vpn", failure.toString());
             finish(Activity.RESULT_CANCELED, result);
+        }
+    }
+
+    private void verifyIpv6Reload(Context context) throws Exception {
+        Class<?> type = context.getClassLoader().loadClass(APP + ".VpnProfileStore");
+        Object store = type.getDeclaredConstructor(Context.class).newInstance(context);
+        java.lang.reflect.Method setIpv6 = type.getDeclaredMethod("setIpv6", String.class);
+        var bindings = new LinkedBlockingQueue<IBinder>();
+        var replies = new LinkedBlockingQueue<Bundle>();
+        var observer = new Messenger(new Handler(Looper.getMainLooper(), message -> {
+            if (message.what != VPN_COMMAND) return false;
+            replies.add(message.getData());
+            return true;
+        }));
+        var connection = new ServiceConnection() {
+            @Override
+            public void onServiceConnected(ComponentName name, IBinder service) {
+                bindings.add(service);
+            }
+
+            @Override
+            public void onServiceDisconnected(ComponentName name) {
+            }
+        };
+        if (!context.bindService(service("OBSERVE"), connection, 0)) {
+            throw new AssertionError("Cannot observe running VPN for IPv6 profile reload");
+        }
+        try {
+            IBinder binder = bindings.poll(5, TimeUnit.SECONDS);
+            if (binder == null) throw new AssertionError("No VPN binder for IPv6 profile reload");
+            var remote = new Messenger(binder);
+            setIpv6.invoke(store, "disabled");
+            reloadProfile(remote, observer, replies, 1);
+            String challenge = UUID.randomUUID().toString().replace("-", "");
+            String outcome = runProbe("ipv6-aaaa-disabled", SELECTED, "aaaa-nodata", AAAA_PROBE_PORT, challenge);
+            if (!"AAAA_NODATA".equals(outcome)) throw new AssertionError("ipv6-aaaa-disabled: " + outcome);
+            sendStatus(0, message("vpn_case", "ipv6-aaaa-disabled " + challenge));
+
+            setIpv6.invoke(store, "source");
+            reloadProfile(remote, observer, replies, 2);
+            probe("ipv6-aaaa-reenabled", SELECTED, "aaaa", AAAA_PROBE_PORT, true);
+        } finally {
+            context.unbindService(connection);
+        }
+    }
+
+    private static void reloadProfile(Messenger service, Messenger observer, LinkedBlockingQueue<Bundle> replies,
+                                      int requestId) throws Exception {
+        Message request = Message.obtain(null, VPN_COMMAND);
+        request.replyTo = observer;
+        Bundle args = message("command", "reloadProfile");
+        args.putInt("requestId", requestId);
+        request.setData(args);
+        service.send(request);
+        Bundle response = replies.poll(5, TimeUnit.SECONDS);
+        if (response == null || response.getInt("requestId") != requestId || response.containsKey("error")) {
+            throw new AssertionError("VPN profile reload was not acknowledged: " + response);
         }
     }
 
@@ -213,7 +279,7 @@ public final class AndroidHostedVpnTest extends Instrumentation {
         String start = shell("am start -W -n " + app + "/com.routingstudio.testprobe.AndroidTrafficProbe"
                 + " --es mode " + mode + " --ei port " + port + " --es nonce " + challenge);
         if (start.contains("Error") || start.contains("Exception")) throw new AssertionError(start);
-        long until = SystemClock.elapsedRealtime() + 8_000;
+        long until = SystemClock.elapsedRealtime() + (mode.startsWith("aaaa") ? 12_000 : 8_000);
         while (SystemClock.elapsedRealtime() < until) {
             String logs = shell("logcat -d -s RoutingTrafficProbe:I '*:S'");
             for (String line : logs.split("\n")) {
@@ -277,6 +343,7 @@ public final class AndroidHostedVpnTest extends Instrumentation {
               - 'AND,((DOMAIN,routingstudio-probe.test),(DST-PORT,18284)),UntrustedHttps'
               - 'AND,((DOMAIN,routingstudio-probe.test),(DST-PORT,18287)),WrongHostHttps'
               - 'AND,((IP-CIDR6,2001:db8::42/128,no-resolve),(DST-PORT,18289)),HostedHttp'
+              - 'AND,((DOMAIN,routingstudio-ipv6.test),(DST-PORT,18291)),HostedHttp'
               - 'AND,((PROCESS-NAME,com.routingstudio.testprobe.selected),(IP-CIDR6,fec0::2/128,no-resolve),(DST-PORT,18290)),DIRECT'
               - 'AND,((IP-CIDR,10.0.2.2/32,no-resolve),(DST-PORT,17286)),HostedHttp'
               - 'AND,((PROCESS-NAME,com.routingstudio.testprobe.alternate),(NETWORK,udp),(DST-PORT,17288)),DIRECT'
