@@ -27,6 +27,8 @@ RoutingStudio 按应用、域名、IP 或端口分流 Windows 和 Android 的流
 
 例如，可以让浏览器访问指定网站时使用代理节点，让工作应用使用 UniVPN，其余流量交给默认规则。Windows 上自建规则优先于导入规则，编辑后点「保存并应用」。Android 保存快捷规则后，新连接会使用更新后的规则。
 
+![Android 当前首页：导入 Clash 配置和 UniVPN 账号，选择应用后启动](docs/images/android-home.png)
+
 **仅本地入口**是 Windows 的高级模式。使用此模式时，将「代理地址」填入需要代理的应用。需要系统级接入时，选择默认的 TUN。
 
 ## 使用 UniVPN
