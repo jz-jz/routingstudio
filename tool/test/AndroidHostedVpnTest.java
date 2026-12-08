@@ -51,6 +51,8 @@ public final class AndroidHostedVpnTest extends Instrumentation {
             verifyAtomicProfileRecovery(context);
             verifyConcurrentProfileAccess(context);
             probe("baseline", SELECTED, "tcp", 17280, true);
+            boolean directIpv6Available = checkDirectIpv6Baseline();
+            if (directIpv6Available) probe("ipv6-udp-baseline", ALTERNATE, "ipv6-udp", 17288, true);
             ResultReceiver receiver = new ResultReceiver(new Handler(Looper.getMainLooper())) {
                 @Override
                 protected void onReceiveResult(int resultCode, Bundle data) {
@@ -78,10 +80,17 @@ public final class AndroidHostedVpnTest extends Instrumentation {
             probe("https", SELECTED, "domain", 18283, true);
             probe("untrusted-https", SELECTED, "domain", 18284, false);
             probe("wrong-https-host", SELECTED, "domain", 18287, false);
-            probe("ipv6", SELECTED, "ipv6", 18289, true);
+            probe("ipv6-proxy", SELECTED, "ipv6", 18289, true);
+            if (directIpv6Available) {
+                probe("ipv6-direct", SELECTED, "ipv6-direct", 18290, true);
+                probe("ipv6-direct-rejected", ALTERNATE, "ipv6-direct", 18290, false);
+                probe("ipv6-direct-udp", ALTERNATE, "ipv6-udp", 17288, true);
+                probe("ipv6-blocked-udp", SELECTED, "ipv6-udp", 17288, false);
+            }
             probe("proxy-rejected", SELECTED, "tcp", 17286, false);
             probe("blocked", SELECTED, "tcp", 17285, false);
             probe("unselected", EXCLUDED, "tcp", 17285, true);
+            probe("direct-udp", ALTERNATE, "udp", 17288, true);
             probe("blocked-udp", SELECTED, "udp", 17288, false);
             probe("unselected-udp", EXCLUDED, "udp", 17288, true);
             context.startService(service("STOP"));
@@ -178,8 +187,29 @@ public final class AndroidHostedVpnTest extends Instrumentation {
         return new Intent(APP + ".vpn." + action).setClassName(APP, APP + ".RoutingVpnService");
     }
 
-    private void probe(String name, String app, String mode, int port, boolean success) throws Exception {
+    private boolean checkDirectIpv6Baseline() {
         String challenge = UUID.randomUUID().toString().replace("-", "");
+        String outcome = runProbe("ipv6-direct-baseline", SELECTED, "ipv6-direct", 18290, challenge);
+        if ("ECHO".equals(outcome)) {
+            sendStatus(0, message("vpn_case", "ipv6-direct-baseline " + challenge));
+            return true;
+        }
+        if (!outcome.startsWith("IO_")) throw new AssertionError("ipv6-direct-baseline: " + outcome);
+        // 在 VPN 启动前确认该模拟器是否能通过 IPv6 访问宿主回环。
+        sendStatus(0, message("ipv6_direct_unavailable", outcome));
+        return false;
+    }
+
+    private void probe(String name, String app, String mode, int port, boolean success) {
+        String challenge = UUID.randomUUID().toString().replace("-", "");
+        String outcome = runProbe(name, app, mode, port, challenge);
+        if (!(success ? "ECHO".equals(outcome) : outcome.startsWith("IO_"))) {
+            throw new AssertionError(name + ": " + outcome);
+        }
+        sendStatus(0, message("vpn_case", name + " " + challenge));
+    }
+
+    private String runProbe(String name, String app, String mode, int port, String challenge) {
         String start = shell("am start -W -n " + app + "/com.routingstudio.testprobe.AndroidTrafficProbe"
                 + " --es mode " + mode + " --ei port " + port + " --es nonce " + challenge);
         if (start.contains("Error") || start.contains("Exception")) throw new AssertionError(start);
@@ -189,12 +219,7 @@ public final class AndroidHostedVpnTest extends Instrumentation {
             for (String line : logs.split("\n")) {
                 int index = line.indexOf(challenge);
                 if (index < 0) continue;
-                String outcome = line.substring(index + challenge.length()).trim();
-                if (success ? outcome.equals("ECHO") : outcome.startsWith("IO_")) {
-                    sendStatus(0, message("vpn_case", name + " " + challenge));
-                    return;
-                }
-                throw new AssertionError(name + ": " + outcome);
+                return line.substring(index + challenge.length()).trim();
             }
             SystemClock.sleep(100);
         }
@@ -217,6 +242,7 @@ public final class AndroidHostedVpnTest extends Instrumentation {
     }
 
     private static final String PROFILE = """
+            ipv6: true
             proxies:
               - name: HostedHttp
                 type: http
@@ -251,7 +277,10 @@ public final class AndroidHostedVpnTest extends Instrumentation {
               - 'AND,((DOMAIN,routingstudio-probe.test),(DST-PORT,18284)),UntrustedHttps'
               - 'AND,((DOMAIN,routingstudio-probe.test),(DST-PORT,18287)),WrongHostHttps'
               - 'AND,((IP-CIDR6,2001:db8::42/128,no-resolve),(DST-PORT,18289)),HostedHttp'
+              - 'AND,((PROCESS-NAME,com.routingstudio.testprobe.selected),(IP-CIDR6,fec0::2/128,no-resolve),(DST-PORT,18290)),DIRECT'
               - 'AND,((IP-CIDR,10.0.2.2/32,no-resolve),(DST-PORT,17286)),HostedHttp'
+              - 'AND,((PROCESS-NAME,com.routingstudio.testprobe.alternate),(NETWORK,udp),(DST-PORT,17288)),DIRECT'
+              - 'AND,((PROCESS-NAME,com.routingstudio.testprobe.selected),(NETWORK,udp),(DST-PORT,17288)),REJECT'
               - MATCH,REJECT
             """;
 }

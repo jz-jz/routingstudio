@@ -51,3 +51,4 @@ local.properties
 # 历史 Android 本地包的维护输入；公开源码锁与正式许可不使用这些路径。
 /docs/android-release-inputs.json
 /licenses/android/THIRD-PARTY-NOTICES.txt
+/.tools/

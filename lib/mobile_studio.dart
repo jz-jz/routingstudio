@@ -38,6 +38,7 @@ class _MobileHomeState extends State<_MobileHome> {
   bool _reviewingClash = false;
   bool _ready = false;
   bool _hasProfile = false;
+  bool _hasSubscription = false;
   String _status = 'stopped';
   Set<String> _selected = {};
   String? _notice;
@@ -95,6 +96,7 @@ class _MobileHomeState extends State<_MobileHome> {
     setState(() {
       _ready = true;
       _hasProfile = snapshot['hasProfile'] as bool;
+      _hasSubscription = snapshot['hasSubscription'] == true;
       _selected = (snapshot['selected'] as List<Object?>)
           .cast<String>()
           .toSet();
@@ -115,7 +117,7 @@ class _MobileHomeState extends State<_MobileHome> {
     } on PlatformException catch (error) {
       if (mounted) {
         setState(() {
-          _notice = _messageFor(error.code) ?? '操作未完成，请重试。';
+          _notice = error.message ?? _messageFor(error.code) ?? '操作未完成，请重试。';
           _noticeIsError = true;
         });
       }
@@ -136,14 +138,29 @@ class _MobileHomeState extends State<_MobileHome> {
       'chooseProfile',
     );
     if (!mounted || preview == null) return;
+    await _reviewProfile(preview, subscription: false);
+  });
+
+  Future<void> _reviewProfile(
+    Map<String, Object?> preview, {
+    required bool subscription,
+  }) async {
     final outlets = preview['outlets'] as int;
     setState(() => _reviewingClash = true);
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
-        title: const Text('导入 Clash 配置'),
+        title: Text(subscription ? '应用订阅配置' : '导入 Clash 配置'),
         scrollable: true,
-        content: ClashImportReview(outlets: outlets, replacing: _hasProfile),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            ClashImportReview(outlets: outlets, replacing: _hasProfile),
+            if (preview['rules'] case final int rules)
+              Text('$rules 条规则 · ${preview['groups']} 个策略组'),
+          ],
+        ),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(context, false),
@@ -165,10 +182,68 @@ class _MobileHomeState extends State<_MobileHome> {
     if (mounted && imported == true) {
       setState(() {
         _hasProfile = true;
-        _notice = 'Clash 配置已保存，未启动 VPN。';
+        _hasSubscription = subscription;
+        _notice = _status == 'connected'
+            ? '配置已应用到新连接。'
+            : 'Clash 配置已保存，未启动 VPN。';
       });
     }
-  });
+  }
+
+  Future<void> _showConfig() => Navigator.of(context).push<void>(
+    MaterialPageRoute(
+      builder: (_) => _ProfilePage(
+        read: () => _channel.invokeMapMethod<String, Object?>('profileSummary'),
+        setIpv6: (mode) =>
+            _channel.invokeMethod<void>('setIpv6', {'mode': mode}),
+        select: (group, outlet) => _channel.invokeMethod<void>('selectPolicy', {
+          'group': group,
+          'outlet': outlet,
+        }),
+      ),
+    ),
+  );
+
+  Future<void> _subscription() async {
+    final action = await showModalBottomSheet<String>(
+      context: context,
+      useSafeArea: true,
+      builder: (sheet) => ListView(
+        shrinkWrap: true,
+        padding: const EdgeInsets.symmetric(vertical: 8),
+        children: [
+          if (_hasSubscription)
+            ListTile(
+              leading: const Icon(Icons.refresh),
+              title: const Text('刷新当前订阅'),
+              onTap: () => Navigator.pop(sheet, 'refresh'),
+            ),
+          ListTile(
+            leading: const Icon(Icons.link),
+            title: const Text('输入 HTTPS 订阅链接'),
+            onTap: () => Navigator.pop(sheet, 'add'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted || action == null) return;
+    final url = action == 'add'
+        ? await showDialog<String>(
+            context: context,
+            builder: (_) => const _SubscriptionDialog(),
+          )
+        : null;
+    if (!mounted || (action == 'add' && url == null)) return;
+    await _perform(() async {
+      final preview = await _channel.invokeMapMethod<String, Object?>(
+        action == 'refresh' ? 'refreshSubscription' : 'previewSubscription',
+        url == null ? null : {'url': url},
+      );
+      if (mounted && preview != null) {
+        await _reviewProfile(preview, subscription: true);
+      }
+    });
+  }
 
   Future<List<({String id, String label})>> _applications() async {
     final records = (await _channel.invokeListMethod<Object?>('applications'))!;
@@ -193,40 +268,45 @@ class _MobileHomeState extends State<_MobileHome> {
     if (mounted) setState(() => _selected = selection);
   });
 
-  Future<void> _addRule({String initialApp = '', String initialDomain = ''}) =>
-      _perform(() async {
-        final apps = (await _applications())
-            .where((app) => _selected.contains(app.id))
-            .toList();
-        if (apps.length != _selected.length ||
-            (initialApp.isNotEmpty &&
-                !apps.any((app) => app.id == initialApp))) {
-          throw PlatformException(code: 'invalid_app_scope');
-        }
-        final outlets = (await _channel.invokeListMethod<String>(
-          'quickRuleOutlets',
-        ))!;
-        if (!mounted || _status == 'starting' || _status == 'stopping') return;
-        final saved = await Navigator.of(context).push<bool>(
-          MaterialPageRoute(
-            builder: (_) => _QuickRulePage(
-              apps: apps,
-              outlets: outlets,
-              initialApp: initialApp,
-              initialDomain: initialDomain,
-              onSave: (app, domain, outlet) => _channel.invokeMethod<void>(
-                'prependQuickRule',
-                {'app': app, 'domain': domain, 'outlet': outlet},
-              ),
-            ),
-          ),
-        );
-        if (mounted && saved == true) {
-          ScaffoldMessenger.of(
-            context,
-          ).showSnackBar(const SnackBar(content: Text('规则已保存，下次连接时生效。')));
-        }
-      });
+  Future<void> _addRule({
+    String initialApp = '',
+    String initialDomain = '',
+  }) => _perform(() async {
+    final apps = (await _applications())
+        .where((app) => _selected.contains(app.id))
+        .toList();
+    if (apps.length != _selected.length ||
+        (initialApp.isNotEmpty && !apps.any((app) => app.id == initialApp))) {
+      throw PlatformException(code: 'invalid_app_scope');
+    }
+    final outlets = (await _channel.invokeListMethod<String>(
+      'quickRuleOutlets',
+    ))!;
+    if (!mounted || _status == 'starting' || _status == 'stopping') return;
+    final saved = await Navigator.of(context).push<bool>(
+      MaterialPageRoute(
+        builder: (_) => _QuickRulePage(
+          apps: apps,
+          outlets: outlets,
+          initialApp: initialApp,
+          initialDomain: initialDomain,
+          onSave: (app, domain, outlet, cidr, port) =>
+              _channel.invokeMethod<void>('prependQuickRule', {
+                'app': app,
+                'domain': domain,
+                'outlet': outlet,
+                if (cidr.isNotEmpty) 'cidr': cidr,
+                if (port.isNotEmpty) 'port': port,
+              }),
+        ),
+      ),
+    );
+    if (mounted && saved == true) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(_status == 'connected' ? '已应用到新连接。' : '规则已保存。')),
+      );
+    }
+  });
 
   Future<void> _openConnections() => Navigator.of(context).push<void>(
     MaterialPageRoute(
@@ -234,6 +314,8 @@ class _MobileHomeState extends State<_MobileHome> {
         read: () async => (await _channel.invokeListMethod<Object?>(
           'connectionRecords',
         ))!.map((item) => Map<String, dynamic>.from(item as Map)).toList(),
+        readTraffic: () => _channel.invokeMapMethod<String, Object?>('traffic'),
+        probe: () => _channel.invokeMapMethod<String, Object?>('probeIp'),
         canRoute: (app) =>
             _canEditRules && (app.isEmpty || _selected.contains(app)),
         onRoute: (app, domain) async {
@@ -312,6 +394,7 @@ class _MobileHomeState extends State<_MobileHome> {
           child: ConstrainedBox(
             constraints: const BoxConstraints(maxWidth: 620),
             child: ListView(
+              key: const ValueKey('mobile-home-list'),
               padding: const EdgeInsets.all(16),
               children: [
                 Card(
@@ -422,15 +505,47 @@ class _MobileHomeState extends State<_MobileHome> {
                       const Divider(height: 1, indent: 66),
                       ListTile(
                         leading: const RoutingIconTile(Icons.business_outlined),
+                        key: const ValueKey('mobile-univpn-account'),
                         title: const Text('UniVPN 账号'),
-                        subtitle: const Text('导入站点与用户名 · 不会发起连接'),
+                        subtitle: const Text('导入站点、手动连接或按需连接'),
                         trailing: const Icon(Icons.chevron_right),
-                        onTap: () => Navigator.of(context).push<void>(
-                          MaterialPageRoute(
-                            builder: (_) =>
-                                const UniVpnSitePage(channel: _channel),
-                          ),
+                        onTap: () async {
+                          await Navigator.of(context).push<void>(
+                            MaterialPageRoute(
+                              builder: (_) => const UniVpnSitePage(
+                                channel: _channel,
+                                android: true,
+                              ),
+                            ),
+                          );
+                          if (mounted) await _refresh();
+                        },
+                      ),
+                      if (_hasProfile) ...[
+                        const Divider(height: 1, indent: 66),
+                        ListTile(
+                          leading: const RoutingIconTile(Icons.tune),
+                          title: const Text('规则与策略组'),
+                          subtitle: const Text('查看生效顺序并切换出口'),
+                          trailing: const Icon(Icons.chevron_right),
+                          onTap: _ready && !_busy ? _showConfig : null,
                         ),
+                      ],
+                      const Divider(height: 1, indent: 66),
+                      ListTile(
+                        leading: const RoutingIconTile(Icons.link),
+                        title: const Text('Clash 订阅'),
+                        subtitle: Text(
+                          _hasSubscription ? '已保存 · 可刷新' : '使用 HTTPS 链接导入',
+                        ),
+                        trailing: const Icon(Icons.chevron_right),
+                        onTap:
+                            _ready &&
+                                !_busy &&
+                                _status != 'starting' &&
+                                _status != 'stopping'
+                            ? _subscription
+                            : null,
                       ),
                       const Divider(height: 1, indent: 66),
                       ListTile(
@@ -527,6 +642,192 @@ class _MobileHomeState extends State<_MobileHome> {
   };
 }
 
+class _ProfilePage extends StatefulWidget {
+  const _ProfilePage({
+    required this.read,
+    required this.select,
+    required this.setIpv6,
+  });
+
+  final Future<Map<String, Object?>?> Function() read;
+  final Future<void> Function(String, String) select;
+  final Future<void> Function(String) setIpv6;
+
+  @override
+  State<_ProfilePage> createState() => _ProfilePageState();
+}
+
+class _ProfilePageState extends State<_ProfilePage> {
+  Map<String, Object?>? _profile;
+  String? _error;
+  bool _busy = true;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_reload());
+  }
+
+  Future<void> _reload({
+    String? group,
+    String? outlet,
+    String? ipv6Mode,
+  }) async {
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    try {
+      if (group != null && outlet != null) await widget.select(group, outlet);
+      if (ipv6Mode != null) await widget.setIpv6(ipv6Mode);
+      final profile = await widget.read();
+      if (mounted) setState(() => _profile = profile);
+    } on PlatformException catch (error) {
+      if (mounted) setState(() => _error = error.message ?? '无法读取或更新分流配置。');
+    } on MissingPluginException {
+      if (mounted) setState(() => _error = '分流配置不可用。');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final profile = _profile;
+    final rules = (profile?['rules'] as List<Object?>?)?.cast<String>() ?? [];
+    final groups =
+        (profile?['groups'] as List<Object?>?)?.cast<Map<Object?, Object?>>() ??
+        [];
+    return Scaffold(
+      appBar: AppBar(title: const Text('规则与策略组')),
+      body: SafeArea(
+        child: ListView(
+          padding: const EdgeInsets.all(16),
+          children: [
+            if (_busy) const LinearProgressIndicator(),
+            if (_error case final error?)
+              Text(
+                error,
+                style: TextStyle(color: Theme.of(context).colorScheme.error),
+              ),
+            if (profile != null) ...[
+              ListTile(
+                contentPadding: EdgeInsets.zero,
+                title: Text('兜底出口 · ${profile['defaultOutlet']}'),
+                subtitle: Text(
+                  'IPv6 ${profile['ipv6'] == true ? '已启用' : '已禁用'}',
+                ),
+              ),
+              DropdownButtonFormField<String>(
+                key: ValueKey(profile['ipv6Mode']),
+                initialValue: profile['ipv6Mode'] as String? ?? 'source',
+                decoration: const InputDecoration(labelText: '系统分流 IPv6'),
+                items: const [
+                  DropdownMenuItem(value: 'source', child: Text('跟随配置')),
+                  DropdownMenuItem(value: 'enabled', child: Text('启用')),
+                  DropdownMenuItem(value: 'disabled', child: Text('禁用')),
+                ],
+                onChanged: _busy
+                    ? null
+                    : (mode) {
+                        if (mode != null) unawaited(_reload(ipv6Mode: mode));
+                      },
+              ),
+              const SizedBox(height: 12),
+              for (final group in groups)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 12),
+                  child: DropdownButtonFormField<String>(
+                    key: ValueKey((group['name'], group['selected'])),
+                    isExpanded: true,
+                    initialValue: group['selected'] as String?,
+                    decoration: InputDecoration(
+                      labelText: group['name'] as String,
+                    ),
+                    items: [
+                      for (final option
+                          in (group['members'] as List<Object?>).cast<String>())
+                        DropdownMenuItem(
+                          value: option,
+                          child: Text(option, overflow: TextOverflow.ellipsis),
+                        ),
+                    ],
+                    onChanged: _busy
+                        ? null
+                        : (option) {
+                            if (option != null) {
+                              unawaited(
+                                _reload(
+                                  group: group['name'] as String,
+                                  outlet: option,
+                                ),
+                              );
+                            }
+                          },
+                  ),
+                ),
+              Text(
+                '规则（${profile['ruleCount']}）',
+                style: Theme.of(context).textTheme.titleMedium,
+              ),
+              for (final rule in rules)
+                Padding(
+                  padding: const EdgeInsets.only(top: 12),
+                  child: SelectableText(rule),
+                ),
+              if ((profile['ruleCount'] as int) > rules.length)
+                const Text('最多展示前 200 条规则。'),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _SubscriptionDialog extends StatefulWidget {
+  const _SubscriptionDialog();
+
+  @override
+  State<_SubscriptionDialog> createState() => _SubscriptionDialogState();
+}
+
+class _SubscriptionDialogState extends State<_SubscriptionDialog> {
+  final _link = TextEditingController();
+
+  @override
+  void dispose() {
+    _link.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => AlertDialog(
+    title: const Text('输入 HTTPS 订阅链接'),
+    content: TextField(
+      controller: _link,
+      obscureText: true,
+      keyboardType: TextInputType.url,
+      autocorrect: false,
+      enableSuggestions: false,
+      decoration: const InputDecoration(labelText: '订阅链接'),
+      onChanged: (_) => setState(() {}),
+    ),
+    actions: [
+      TextButton(
+        onPressed: () => Navigator.pop(context),
+        child: const Text('取消'),
+      ),
+      FilledButton(
+        onPressed: Uri.tryParse(_link.text.trim())?.scheme == 'https'
+            ? () => Navigator.pop(context, _link.text.trim())
+            : null,
+        child: const Text('查看导入摘要'),
+      ),
+    ],
+  );
+}
+
 class _QuickRulePage extends StatefulWidget {
   const _QuickRulePage({
     required this.apps,
@@ -538,7 +839,14 @@ class _QuickRulePage extends StatefulWidget {
 
   final List<({String id, String label})> apps;
   final List<String> outlets;
-  final Future<void> Function(String app, String domain, String outlet) onSave;
+  final Future<void> Function(
+    String app,
+    String domain,
+    String outlet,
+    String cidr,
+    String port,
+  )
+  onSave;
   final String initialApp;
   final String initialDomain;
 
@@ -549,6 +857,8 @@ class _QuickRulePage extends StatefulWidget {
 class _QuickRulePageState extends State<_QuickRulePage> {
   late String _app = widget.initialApp;
   late final _domain = TextEditingController(text: widget.initialDomain);
+  final _cidr = TextEditingController();
+  final _port = TextEditingController();
   String? _outlet;
   String? _error;
   bool _saving = false;
@@ -556,6 +866,8 @@ class _QuickRulePageState extends State<_QuickRulePage> {
   @override
   void dispose() {
     _domain.dispose();
+    _cidr.dispose();
+    _port.dispose();
     super.dispose();
   }
 
@@ -567,7 +879,13 @@ class _QuickRulePageState extends State<_QuickRulePage> {
       _error = null;
     });
     try {
-      await widget.onSave(_app, _domain.text.trim(), outlet);
+      await widget.onSave(
+        _app,
+        _domain.text.trim(),
+        outlet,
+        _cidr.text.trim(),
+        _port.text.trim(),
+      );
       if (mounted) Navigator.pop(context, true);
     } on PlatformException catch (error) {
       if (!mounted) return;
@@ -604,9 +922,7 @@ class _QuickRulePageState extends State<_QuickRulePage> {
               child: ListView(
                 padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
                 children: [
-                  const Text(
-                    '这条规则优先于现有规则，应用和域名都填写时必须同时匹配。运行中也可保存，下次重新连接生效，不会自动断开 VPN。',
-                  ),
+                  const Text('规则按顺序匹配。填写多个条件时须同时匹配，保存后应用到新连接。'),
                   const SizedBox(height: 24),
                   DropdownButtonFormField<String>(
                     initialValue: _app,
@@ -696,10 +1012,42 @@ class _QuickRulePageState extends State<_QuickRulePage> {
                     onPressed:
                         _saving ||
                             _outlet == null ||
-                            (_app.isEmpty && _domain.text.trim().isEmpty)
+                            (_app.isEmpty &&
+                                _domain.text.trim().isEmpty &&
+                                _cidr.text.trim().isEmpty &&
+                                _port.text.trim().isEmpty)
                         ? null
                         : _save,
                     child: Text(_saving ? '正在保存…' : '保存规则'),
+                  ),
+                  ExpansionTile(
+                    title: const Text('匹配网段或端口'),
+                    childrenPadding: const EdgeInsets.fromLTRB(12, 4, 12, 12),
+                    children: [
+                      TextField(
+                        controller: _cidr,
+                        enabled: !_saving,
+                        autocorrect: false,
+                        decoration: const InputDecoration(
+                          labelText: 'IP 网段（CIDR）',
+                          hintText: '192.0.2.0/24',
+                        ),
+                        onChanged: (_) => setState(() {}),
+                      ),
+                      TextField(
+                        controller: _port,
+                        enabled: !_saving,
+                        keyboardType: TextInputType.number,
+                        inputFormatters: [
+                          FilteringTextInputFormatter.digitsOnly,
+                        ],
+                        decoration: const InputDecoration(
+                          labelText: '目标端口',
+                          hintText: '443',
+                        ),
+                        onChanged: (_) => setState(() {}),
+                      ),
+                    ],
                   ),
                 ],
               ),
@@ -716,8 +1064,12 @@ class _MobileConnectionsPage extends StatefulWidget {
     required this.read,
     required this.onRoute,
     required this.canRoute,
+    required this.readTraffic,
+    required this.probe,
   });
   final Future<List<Map<String, dynamic>>> Function() read;
+  final Future<Map<String, Object?>?> Function() readTraffic;
+  final Future<Map<String, Object?>?> Function() probe;
   final Future<void> Function(String, String) onRoute;
   final bool Function(String) canRoute;
 
@@ -727,6 +1079,9 @@ class _MobileConnectionsPage extends StatefulWidget {
 
 class _MobileConnectionsPageState extends State<_MobileConnectionsPage> {
   List<Map<String, dynamic>> _records = [];
+  Map<String, Object?>? _traffic;
+  Map<String, Object?>? _ip;
+  bool _probing = false;
   bool _loading = false;
   bool _routing = false;
   String? _error;
@@ -745,6 +1100,12 @@ class _MobileConnectionsPageState extends State<_MobileConnectionsPage> {
     try {
       final records = await widget.read();
       if (mounted) setState(() => _records = records);
+      try {
+        final traffic = await widget.readTraffic();
+        if (mounted) setState(() => _traffic = traffic);
+      } on MissingPluginException {
+        // 旧版安装包仍可显示连接记录。
+      }
     } on PlatformException catch (error) {
       if (mounted) {
         setState(
@@ -756,6 +1117,24 @@ class _MobileConnectionsPageState extends State<_MobileConnectionsPage> {
       if (mounted) setState(() => _error = 'Android VPN 组件不可用，请检查安装包。');
     } finally {
       if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  Future<void> _detect() async {
+    setState(() {
+      _probing = true;
+      _error = null;
+      _ip = null;
+    });
+    try {
+      final value = await widget.probe();
+      if (mounted) setState(() => _ip = value);
+    } on PlatformException catch (error) {
+      if (mounted) setState(() => _error = error.message ?? '出口检测失败。');
+    } on MissingPluginException {
+      if (mounted) setState(() => _error = '当前安装包不支持出口检测。');
+    } finally {
+      if (mounted) setState(() => _probing = false);
     }
   }
 
@@ -799,8 +1178,28 @@ class _MobileConnectionsPageState extends State<_MobileConnectionsPage> {
           padding: const EdgeInsets.all(16),
           children: [
             const Text(
-              '仅显示本 VPN 识别的 TCP 应用与目标，最多 100 条，重试合并，仅存内存。没有识别到的域名不提供域名选项；规则下次重连生效。',
+              '最多保留 100 条内存记录，重试合并。UDP 可直连，代理出口不支持时会明确阻断。快捷规则保存后应用到新连接。',
             ),
+            if (_traffic case final traffic?)
+              ListTile(
+                contentPadding: EdgeInsets.zero,
+                title: Text(
+                  '已转发 ↑ ${traffic['uploaded']} B · ↓ ${traffic['downloaded']} B',
+                ),
+                subtitle: Text(
+                  '设备网卡地址 ${(traffic['local'] as List<Object?>?)?.join('、') ?? '未知'}',
+                ),
+              ),
+            if (_ip case final ip?)
+              SelectableText('实际出口 ${ip['outlet']} · ${ip['ip']}'),
+            Align(
+              alignment: Alignment.centerLeft,
+              child: TextButton(
+                onPressed: _probing || _loading ? null : _detect,
+                child: Text(_probing ? '正在检测…' : '检测出口 IP（ipify）'),
+              ),
+            ),
+            if (_probing) const Text('若 UniVPN 需要验证码，可返回账号页提交；检测期间仍可关闭连接。'),
             if (_loading) const LinearProgressIndicator(),
             if (_error case final error?)
               Padding(
@@ -827,12 +1226,27 @@ class _MobileConnectionsPageState extends State<_MobileConnectionsPage> {
                       'rejected' => '规则拒绝',
                       'connected' => '出口已建立',
                       'ended' => '连接结束或出口失败',
+                      'univpn_ipv6_only' || 'univpn_no_ipv4' => 'UniVPN 无法连接纯 IPv6 目标',
+                      'univpn_dns' => 'UniVPN 私有 DNS 查询失败',
+                      'ipv6_disabled' => 'IPv6 已禁用',
+                      'udp_unsupported' => '所选出口不支持 UDP',
+                      'udp_sent' => 'UDP 数据已发出',
+                      'udp_replied' => 'UDP 已收到回包',
+                      'udp_unreachable' => 'UDP 直连不可达',
+                      'udp_too_large' => 'UDP 回包超出 VPN 网卡大小',
+                      'udp_capacity' => 'UDP 连接数达到上限',
+                      'quic_unsupported' => '已阻断 UDP 443（含 QUIC）',
+                      'univpn_unavailable' => 'UniVPN 会话未就绪',
+                      'univpn_timeout' => '等待 UniVPN 超时',
                       _ => '已选定出口',
                     }}',
                   ),
                   trailing: PopupMenuButton<({String app, String domain})>(
                     tooltip: '快捷分流',
-                    enabled: !_routing && widget.canRoute(''),
+                    enabled:
+                        !_routing &&
+                        record['transport'] != 'udp' &&
+                        widget.canRoute(''),
                     icon: const Icon(Icons.alt_route_rounded),
                     onSelected: (value) => _route(value.app, value.domain),
                     itemBuilder: (_) => [

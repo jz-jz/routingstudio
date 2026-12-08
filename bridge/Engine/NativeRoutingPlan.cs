@@ -14,10 +14,13 @@ namespace RoutingStudio;
 internal sealed record NativeRouteDecision(string Policy, string Outlet, string MatchedRule)
 {
     internal string OutletType { get; init; }
+    internal string MappedApplication { get; init; }
     internal NativePacketSelection PacketSelection { get; init; }
 }
 
 internal sealed record NativePacketSelection(NativeRoutingPlan Plan, ProxyRequest Request, bool Udp);
+
+internal sealed class DirectIpv6UnavailableException(string message, Exception inner) : IOException(message, inner);
 
 internal sealed class NativeRoutingPlan
 {
@@ -246,7 +249,8 @@ internal sealed class NativeRoutingPlan
                 if (BlocksIpv6(request.DialHost) && !CanProxyDomain(request, type))
                     return new("REJECT", "REJECT", rule.Description + " · IPv6 已禁用，拒绝显式 IPv6 目标")
                         { OutletType = "reject" };
-                return new(rule.Policy, outlet, rule.Description) { OutletType = type };
+                return new(rule.Policy, outlet, rule.Description)
+                    { OutletType = type, MappedApplication = mappedApplication };
             }
         return new("REJECT", "REJECT", "未匹配规则，拒绝连接");
     }
@@ -268,8 +272,9 @@ internal sealed class NativeRoutingPlan
         Socket socket;
         try
         {
-            socket = await NativeEgress.ConnectAsync(dialHost, direct ? target.Port : node.Port, allowIpv6, cancellation)
-                .ConfigureAwait(false);
+            socket = direct
+                ? await ConnectDirectAsync(decision, target, cancellation).ConfigureAwait(false)
+                : await NativeEgress.ConnectAsync(dialHost, node.Port, allowIpv6, cancellation).ConfigureAwait(false);
         }
         catch (ArgumentException error) { throw new InvalidDataException("出站目标或地址作用域无效。", error); }
         Stream stream = null;
@@ -305,6 +310,52 @@ internal sealed class NativeRoutingPlan
 
     private static bool CanProxyDomain(ProxyRequest target, string type) =>
         target.AllowProxyDomainResolution && (type is "http" or "socks5" or "univpn") && !IPAddress.TryParse(target.Host, out _);
+
+    private async Task<Socket> ConnectDirectAsync(NativeRouteDecision decision, ProxyRequest target,
+        CancellationToken cancellation)
+    {
+        try
+        {
+            return await NativeEgress.ConnectAsync(target.DialHost, target.Port, allowIpv6, cancellation)
+                .ConfigureAwait(false);
+        }
+        catch (SocketException error) when (allowIpv6 && target.OriginalAddress is
+            { AddressFamily: AddressFamily.InterNetworkV6, IsIPv4MappedToIPv6: false } &&
+            error.SocketErrorCode is SocketError.AddressFamilyNotSupported or SocketError.NetworkUnreachable or
+                SocketError.HostUnreachable or SocketError.ConnectionRefused)
+        {
+            if (!target.HasTrustedDomain)
+                throw new DirectIpv6UnavailableException("IPv6 目标不可达，且没有可信域名可解析 IPv4 [direct_ipv6_unavailable]", error);
+
+            // 仅在原始 IPv6 拨号失败后尝试同一 DIRECT 出口；不信任任意 HTTP Host。
+            IPAddress[] alternatives;
+            try
+            {
+                alternatives = await NativeEgress.ResolveAsync(target.Host, false, cancellation).ConfigureAwait(false);
+            }
+            catch (SocketException dns) when (dns.SocketErrorCode is SocketError.HostNotFound or SocketError.NoData)
+            {
+                throw new DirectIpv6UnavailableException("IPv6 目标不可达，域名也没有可用 IPv4 地址 [direct_no_ipv4_alternative]", dns);
+            }
+
+            SocketException failure = error;
+            foreach (IPAddress address in alternatives)
+            {
+                // 原 IPv6 已完成选路；替代 IPv4 也必须通过原规则，不能绕过 CIDR 拒绝或改走其他出口。
+                var alternative = target with { OriginalAddress = address };
+                var selected = await SelectAsync(alternative, cancellation, decision.MappedApplication).ConfigureAwait(false);
+                if (!IsDirect(selected) || selected.Outlet != decision.Outlet)
+                    throw new UnauthorizedAccessException("IPv4 备选目标不符合原 DIRECT 出口规则 [direct_alternative_rejected]");
+                try
+                {
+                    return await NativeEgress.ConnectAsync(address.ToString(), target.Port, false, cancellation)
+                        .ConfigureAwait(false);
+                }
+                catch (SocketException rejected) { failure = rejected; }
+            }
+            throw new DirectIpv6UnavailableException("IPv6 和同一出口的 IPv4 备选目标均不可达 [direct_alternatives_unreachable]", failure);
+        }
+    }
 
     private static async Task ConnectHttp(Stream stream, Node node, ProxyRequest target, CancellationToken cancellation)
     {

@@ -25,6 +25,9 @@ internal class AndroidTunPacket private constructor(
         setChecksums(header + 16)
     }
 
+    fun copyUdpHeader(): AndroidTunPacket =
+        AndroidTunPacket(bytes.copyOf(header + 8), header + 8, header, addressSize, UDP)
+
     fun udpPayload(): ByteArray = bytes.copyOfRange(header + 8, length)
 
     fun udpResponse(payload: ByteArray): ByteArray {

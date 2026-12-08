@@ -19,6 +19,7 @@ internal static class NativeProxyListenerTest
         await ChunkedHttpAsync(token);
         await ReloadAndHalfCloseAsync(token);
         await SocksAsync(token);
+        await ResetDirectionAsync(token);
         await RejectAndDisposeAsync(token);
         await DisposeDuringRelayAsync(token);
         Console.WriteLine("PASS: HTTP, SOCKS5, process attribution, byte counts, half-close, drain and cancellation.");
@@ -241,6 +242,34 @@ internal static class NativeProxyListenerTest
         Check(proxy.Closed.Count == 3 && proxy.Closed.All(update =>
             update is { Uploaded: 1, Downloaded: 1, Problem: null }), "SOCKS event totals");
         Console.WriteLine("PASS: SOCKS5 domain, IPv4, IPv6 destinations and prefetched data");
+    }
+
+    static async Task ResetDirectionAsync(CancellationToken token)
+    {
+        foreach (bool resetClient in new[] { false, true })
+        {
+            using var origin = NewServer();
+            using var proxy = new Fixture((_, ct) => DialAsync(Port(origin), ct));
+            using var client = await OpenAsync(proxy.Port, token);
+            var wire = client.GetStream();
+            await SendAsync(wire, "CONNECT ssh.example.test:22 HTTP/1.1\r\nHost: ssh.example.test:22\r\n\r\n", token);
+            Check((await ReadHeaderAsync(wire, token)).StartsWith("HTTP/1.1 200"), "reset test connected");
+            using var peer = await origin.AcceptTcpClientAsync(token);
+            var upstream = peer.GetStream();
+            const string banner = "SSH-2.0-RoutingStudio-Test\r\n";
+            await SendAsync(upstream, banner, token);
+            Check(await ReadTextAsync(wire, banner.Length, token) == banner, "SSH banner forwarded before reset");
+            await SendAsync(wire, banner, token);
+            Check(await ReadTextAsync(upstream, banner.Length, token) == banner, "SSH client banner forwarded before reset");
+            // 完成双向传输后用真实 RST 结束指定一端，不能把两种故障都写成上传中断。
+            var reset = resetClient ? client : peer;
+            reset.Client.LingerState = new LingerOption(true, 0);
+            reset.Client.Close(0);
+            await proxy.DrainAsync(token);
+            string expected = resetClient ? "client_read_reset" : "upstream_read_reset";
+            Check(proxy.Closed.Single().Problem == expected, "RST classified as " + expected);
+        }
+        Console.WriteLine("PASS: real SSH banner relay and distinct client/upstream TCP reset diagnostics");
     }
 
     static async Task RejectAndDisposeAsync(CancellationToken token)

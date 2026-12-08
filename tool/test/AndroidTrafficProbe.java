@@ -18,6 +18,8 @@ public final class AndroidTrafficProbe extends Activity {
     private static final String TAG = "RoutingTrafficProbe";
     private static final String EMULATOR_HOST = "10.0.2.2";
     private static final String IPV6_TEST_HOST = "2001:db8::42";
+    // Slirp 的 IPv6 宿主地址对应宿主机的 ::1。
+    private static final String EMULATOR_HOST_IPV6 = "fec0::2";
     private static final String TEST_DOMAIN = "routingstudio-probe.test";
     private static final int TIMEOUT_MS = 3500;
 
@@ -29,7 +31,8 @@ public final class AndroidTrafficProbe extends Activity {
         int port = getIntent().getIntExtra("port", 0);
         if (!"ranchu".equals(android.os.Build.HARDWARE) ||
                 nonce == null || !nonce.matches("[A-Za-z0-9_-]{1,32}") ||
-                (!"tcp".equals(mode) && !"domain".equals(mode) && !"udp".equals(mode) && !"ipv6".equals(mode)) ||
+                (!"tcp".equals(mode) && !"domain".equals(mode) && !"udp".equals(mode) &&
+                        !"ipv6".equals(mode) && !"ipv6-direct".equals(mode) && !"ipv6-udp".equals(mode)) ||
                 port < 1024 || port > 65535) {
             finish();
             return;
@@ -43,16 +46,17 @@ public final class AndroidTrafficProbe extends Activity {
             InetAddress address = InetAddress.getByName(switch (mode) {
                 case "domain" -> TEST_DOMAIN;
                 case "ipv6" -> IPV6_TEST_HOST;
+                case "ipv6-direct", "ipv6-udp" -> EMULATOR_HOST_IPV6;
                 default -> EMULATOR_HOST;
             });
             if ("domain".equals(mode) && !address.getHostAddress().startsWith("198.18.")) {
                 Log.i(TAG, nonce + " NOT_FAKE_IP");
                 return;
             }
-            byte[] answer = "udp".equals(mode)
+            boolean matched = "udp".equals(mode) || "ipv6-udp".equals(mode)
                     ? echoUdp(address, port, challenge)
-                    : echoTcp(address, port, challenge);
-            Log.i(TAG, nonce + " " + (Arrays.equals(challenge, answer) ? "ECHO" : "MISMATCH"));
+                    : Arrays.equals(challenge, echoTcp(address, port, challenge));
+            Log.i(TAG, nonce + " " + (matched ? "ECHO" : "MISMATCH"));
         } catch (IOException failure) {
             Log.i(TAG, nonce + " IO_" + failure.getClass().getSimpleName());
         } finally {
@@ -76,15 +80,27 @@ public final class AndroidTrafficProbe extends Activity {
         }
     }
 
-    private static byte[] echoUdp(InetAddress address, int port, byte[] challenge) throws IOException {
+    private static boolean echoUdp(InetAddress address, int port, byte[] challenge) throws IOException {
         try (DatagramSocket socket = new DatagramSocket()) {
             socket.connect(address, port);
             socket.setSoTimeout(TIMEOUT_MS);
             socket.send(new DatagramPacket(challenge, challenge.length));
-            byte[] answer = new byte[64];
-            DatagramPacket response = new DatagramPacket(answer, answer.length);
-            socket.receive(response);
-            return Arrays.copyOf(answer, response.getLength());
+            // 同一个 UDP 套接字需要收齐服务端的两个响应，允许乱序。
+            byte[][] expected = {Arrays.copyOf(challenge, challenge.length + 1),
+                    Arrays.copyOf(challenge, challenge.length + 1)};
+            expected[0][challenge.length] = 1;
+            expected[1][challenge.length] = 2;
+            int replies = 0;
+            for (int i = 0; i < expected.length; ++i) {
+                byte[] answer = new byte[64];
+                DatagramPacket response = new DatagramPacket(answer, answer.length);
+                socket.receive(response);
+                byte[] payload = Arrays.copyOf(answer, response.getLength());
+                if (Arrays.equals(payload, expected[0])) replies |= 1;
+                else if (Arrays.equals(payload, expected[1])) replies |= 2;
+                else return false;
+            }
+            return replies == 3;
         }
     }
 }

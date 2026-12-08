@@ -1,5 +1,8 @@
 # 开发产物约束
 
+- 唯一项目位于当前仓库根目录，不再使用历史 Codex 工作目录。维护工具仅放在受 Git 忽略的 `.tools`，最终交付仅放在 `outputs`；不要另建源码副本。
+- 正式签名仅存于当前项目根部受 Git 忽略的 `.private`，密码使用当前 Windows 用户 DPAPI 保护；该目录不能进入源码提交或安装包。
+
 - Windows 本地测试默认交付完整免安装文件夹（主 EXE、DLL、data、bridge），不运行安装器、不额外保留重复 MSI/Setup；正式发布仍遵循既有发版流程。
 - 本仓库是唯一源码项目，不创建源码副本、历史备份或 sibling 构建项目；Windows 长路径问题用临时路径映射处理。
 - 中间文件仅暂存在 `build`，打包暂存目录使用 `build/.tmp`；临时目录必须在 `finally` 中调用 `tool/Recycle-BuildStage.ps1` 回收。
