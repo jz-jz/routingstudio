@@ -77,11 +77,48 @@ internal static class DesktopUpdateTest
         Check(!DesktopUpdate.HelperAcknowledged(acknowledgment, "owned-stage", "owned-nonce", 123, 457), "拒绝复用进程号的启动确认");
         acknowledgment.Phase = "awaiting-startup";
         Check(!DesktopUpdate.HelperAcknowledged(acknowledgment, "owned-stage", "owned-nonce", 123, 456), "父进程退出前不接受越阶段确认");
+        VerifyConcurrentPlanSnapshots(Check, Reject);
         Check(StartupRegistration.IsOwned("\"C:\\Apps\\RoutingStudio.exe\"", "\"C:\\Apps\\RoutingStudio.exe\""), "启动项核对完整命令");
         Check(!StartupRegistration.IsOwned("\"C:\\Other\\RoutingStudio.exe\"", "\"C:\\Apps\\RoutingStudio.exe\""), "不删除其他目录的启动项");
         Check(!StartupRegistration.IsOwned(1, "\"C:\\Apps\\RoutingStudio.exe\""), "不覆盖非字符串启动值");
         Check(StartupRegistration.ForApplication(AppContext.BaseDirectory) != null, "独立桥接和缺失主 EXE 时仍能解析所属启动项");
         return count;
+    }
+
+    private static void VerifyConcurrentPlanSnapshots(Action<bool, string> check, Action<Action, string> reject)
+    {
+        string path = Path.Combine(AppContext.BaseDirectory, "update-plan-snapshot.json");
+        var plan = new DesktopUpdatePlan { Phase = new string('a', 10000) };
+        WorkspaceSettings.Write(path, plan);
+        using var start = new ManualResetEventSlim();
+        var writer = Task.Run(() =>
+        {
+            start.Wait();
+            for (int i = 0; i < 200; i++) WorkspaceSettings.Write(path, plan);
+        });
+        int reads = 0;
+        start.Set();
+        while (!writer.IsCompleted || reads < 1000)
+        {
+            var snapshot = UpdateFiles.ReadPlanSnapshot(path);
+            if (snapshot.Phase != plan.Phase) throw new InvalidOperationException("更新快照不完整。");
+            reads++;
+        }
+        writer.GetAwaiter().GetResult();
+        check(true, "真实并发替换期间只读取完整更新快照");
+
+        using (var locked = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            var timer = System.Diagnostics.Stopwatch.StartNew();
+            try { UpdateFiles.ReadPlanSnapshot(path); throw new InvalidOperationException("持续锁定应失败。"); }
+            catch (IOException error) when ((error.HResult & 0xffff) == 32)
+            { check(timer.Elapsed >= TimeSpan.FromMilliseconds(500) && timer.Elapsed < TimeSpan.FromSeconds(3), "持续占用在预算内明确失败"); }
+        }
+        File.WriteAllText(path, "{broken", Encoding.UTF8);
+        reject(() => UpdateFiles.ReadPlanSnapshot(path), "损坏的更新 JSON 不作为替换窗口重试");
+        File.WriteAllText(path, "null", Encoding.UTF8);
+        reject(() => UpdateFiles.ReadPlanSnapshot(path), "空更新记录不能读取成功");
+        reject(() => UpdateFiles.ReadPlanSnapshot(AppContext.BaseDirectory), "更新记录不能是目录");
     }
 
     // 仅由发行 CI 传入真实构建的 MSI；此检查只读展开，不启动安装器或写入网络。
