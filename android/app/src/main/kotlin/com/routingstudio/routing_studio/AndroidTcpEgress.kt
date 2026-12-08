@@ -20,10 +20,12 @@ internal class AndroidTcpEgress(
     private val track: (Socket, Boolean) -> Unit,
     private val handshakeTimer: ScheduledExecutorService,
 ) {
-    fun relay(target: AndroidDestination, proxy: AndroidProxy?, exchange: (Socket) -> Unit) {
+    fun relay(target: AndroidDestination, proxy: AndroidProxy?, allowIpv6: Boolean = true, exchange: (Socket) -> Unit) {
         val host = proxy?.server ?: target.domain
         val port = proxy?.port ?: target.port
-        val addresses = if (host == null) arrayOf(target.address) else resolve(host)
+        val addresses = (if (host == null) arrayOf(target.address) else resolve(host)).filter {
+            proxy != null || allowIpv6 || it is java.net.Inet4Address
+        }
         var connectFailure: IOException? = null
         for (address in addresses.take(4)) {
             val raw = Socket(Proxy.NO_PROXY)

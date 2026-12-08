@@ -26,8 +26,10 @@ internal data class AndroidTunEndpoint(
     val dns: InetAddress,
     val mtu: Int,
     val prepareSocket: (Socket) -> Unit,
+    val prepareDatagram: (java.net.DatagramSocket) -> Unit,
     val resolve: (String) -> Array<InetAddress>,
     val connectionOwner: (Int, InetSocketAddress, InetSocketAddress) -> String?,
+    val localAddresses: List<String>,
 )
 
 internal fun interface AndroidVpnEngine {
@@ -69,7 +71,13 @@ internal class AndroidTunnel(private val service: VpnService) : Closeable {
                             // 绑定底层网络会改写 fwmark；protect 放在最后，且必须先于 connect。
                             if (!service.protect(socket)) throw IOException("Android 拒绝保护出口套接字。")
                         },
+                        prepareDatagram = { socket ->
+                            socket.bind(InetSocketAddress(0))
+                            network.bindSocket(socket)
+                            if (!service.protect(socket)) throw IOException("Android 拒绝保护 UDP 出口套接字。")
+                        },
                         resolve = network::getAllByName,
+                        localAddresses = link.linkAddresses.mapNotNull { it.address.hostAddress },
                         connectionOwner = { protocol, source, target ->
                             connectionOwner(apps, protocol, source, target)
                         },

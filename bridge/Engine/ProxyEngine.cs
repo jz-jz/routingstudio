@@ -538,6 +538,7 @@ internal sealed class ProxyEngine : IDisposable
         OperationCanceledException => "连接超时或已取消",
         TimeoutException => "出口连接超时",
         UniVpnIpv4TargetException known => known.Message,
+        DirectIpv6UnavailableException known => known.Message,
         SocketException socket => socket.SocketErrorCode switch
         {
             SocketError.HostNotFound or SocketError.NoData => "目标域名解析失败",
@@ -550,7 +551,14 @@ internal sealed class ProxyEngine : IDisposable
         AuthenticationException => "TLS 身份校验失败",
         UnauthorizedAccessException => "规则拒绝连接",
         InvalidDataException invalid => invalid.Message,
-        _ => "出口连接中断（" + NativeProxyListener.FailureCode(error) + "）"
+        _ => NativeProxyListener.FailureCode(error) switch
+        {
+            "client_read_reset" => "来源应用重置连接 [client_read_reset]",
+            "client_write_reset" => "来源应用已断开，无法回传数据 [client_write_reset]",
+            "upstream_read_reset" or "upstream_write_reset" =>
+                "上游重置连接 [" + NativeProxyListener.FailureCode(error) + "]",
+            string code => "出口连接中断（" + code + "）"
+        }
     };
 
     private void Record(ProxyRequest request, NativeRouteDecision decision, string problem, string network)

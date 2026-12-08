@@ -56,6 +56,7 @@ internal static class NativeRoutingPlanTest
         await UniVpnDomainAsync(token);
         await RunIpv4OnlyAsync(token);
         await OriginalDestinationAsync(token);
+        await DirectIpv6AlternativeAsync(token);
         await ApplicationProxyAsync(token);
         await TransparentAsync(token);
         await UdpRelayAsync(token);
@@ -432,6 +433,58 @@ internal static class NativeRoutingPlanTest
     {
         try { await task; throw new Exception("flow did not cancel"); }
         catch (OperationCanceledException) { }
+    }
+
+    static async Task DirectIpv6AlternativeAsync(CancellationToken token)
+    {
+        using var origin = Server();
+        var source = new ProxyRequest("localhost", Port(origin), null, 0, IPAddress.IPv6Loopback)
+            { AllowProxyDomainResolution = true };
+        var plan = NativeRoutingPlan.Parse("""{"ipv6":true,"rules":["MATCH,DIRECT"]}""");
+        var decision = await plan.SelectAsync(source, token);
+        await using (var stream = await plan.ConnectAsync(decision, source, token))
+        using (var peer = await origin.AcceptTcpClientAsync(token))
+        {
+            string challenge = Guid.NewGuid().ToString("N");
+            await SendAsync(stream, challenge, token);
+            Check(await TextAsync(peer.GetStream(), challenge.Length, token) == challenge,
+                "可信域名的 IPv6 连接失败后，同一 DIRECT 出口完成真实 IPv4 随机流量");
+        }
+
+        try
+        {
+            await using var unexpected = await plan.ConnectAsync(decision,
+                source with { AllowProxyDomainResolution = false }, token);
+            throw new Exception("未核验域名改变了 DIRECT 目标");
+        }
+        catch (DirectIpv6UnavailableException error) when (error.Message.Contains("direct_ipv6_unavailable")) { }
+        Check(!origin.Pending(), "不可信 HTTP Host 不能触发 IPv4 重解析");
+
+        var blockedOriginal = NativeRoutingPlan.Parse(
+            """{"ipv6":true,"rules":["IP-CIDR6,::1/128,REJECT","MATCH,DIRECT"]}""");
+        Check((await blockedOriginal.SelectAsync(source, token)).Outlet == "REJECT",
+            "原始 IPv6 CIDR 拒绝先于备选地址处理");
+        var blockedAlternative = NativeRoutingPlan.Parse(
+            """{"ipv6":true,"rules":["IP-CIDR,127.0.0.0/8,REJECT","MATCH,DIRECT"]}""");
+        try
+        {
+            await using var unexpected = await blockedAlternative.ConnectAsync(
+                await blockedAlternative.SelectAsync(source, token), source, token);
+            throw new Exception("IPv4 备选地址绕过 CIDR 拒绝");
+        }
+        catch (UnauthorizedAccessException error) when (error.Message.Contains("direct_alternative_rejected")) { }
+        Check(!origin.Pending(), "被 IPv4 规则拒绝的备选目标没有建立连接");
+
+        var mapped = NativeRoutingPlan.Parse(
+            """{"ipv6":true,"rules":["PROCESS-NAME,selected.exe,DIRECT","MATCH,REJECT"]}""");
+        var mappedDecision = await mapped.SelectAsync(source, token, "selected.exe");
+        await using (var stream = await mapped.ConnectAsync(mappedDecision, source, token))
+        using (var peer = await origin.AcceptTcpClientAsync(token))
+        {
+            await SendAsync(stream, "mapped", token);
+            Check(await TextAsync(peer.GetStream(), 6, token) == "mapped", "备选 IPv4 保留应用入口映射");
+        }
+        Console.WriteLine("PASS: DIRECT IPv6 fallback, trusted domain, original/alternative CIDR and mapped application.");
     }
 
     static async Task OriginalDestinationAsync(CancellationToken token)

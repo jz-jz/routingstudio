@@ -18,32 +18,51 @@ internal data class AndroidDestination(
     val domain: String?,
     val port: Int,
     val owner: String,
+    val synthetic: Boolean = AndroidTunDns.isSynthetic(address),
+    val protocol: Int = AndroidTunPacket.TCP,
 )
 
 internal class AndroidRoutingProfile private constructor(
     val proxies: Map<String, AndroidProxy>,
+    val groups: Map<String, List<String>>,
     private val rules: List<Rule>,
     private val firstRule: Int,
     private val lines: List<String>,
+    val ipv6: Boolean,
 ) {
-    private class Rule(val outlet: String, val matches: (AndroidDestination) -> Boolean)
+    private class Rule(val text: String, val outlet: String, val matches: (AndroidDestination) -> Boolean)
 
-    val outlets: List<String> get() = listOf("DIRECT", "REJECT") + proxies.keys
+    val outlets: List<String> get() = listOf("DIRECT", "REJECT", uniVpnOutlet) + proxies.keys + groups.keys
+    val ruleText: List<String> get() = rules.map { it.text }
+    val defaultOutlet: String get() = rules.firstOrNull { it.text.startsWith("MATCH,") }?.outlet ?: "REJECT"
 
     fun route(destination: AndroidDestination): String =
         rules.firstOrNull { it.matches(destination) }?.outlet ?: "REJECT"
 
-    fun prepend(app: String, domain: String, outlet: String): ByteArray {
+    fun resolveOutlet(name: String, selections: Map<String, String>): String {
+        var outlet = name
+        while (true) {
+            val options = groups[outlet] ?: return outlet
+            outlet = selections[outlet]?.takeIf { it in options } ?: options.first()
+        }
+    }
+
+    fun prepend(app: String, domain: String, outlet: String, cidr: String = "", destinationPort: String = ""): ByteArray {
         require(outlet in outlets) { "未知规则出口。" }
         require(app.isEmpty() || packageName.matches(app)) { "无效应用包名。" }
         val suffix = domain.trim().lowercase().removeSuffix(".")
-        require(app.isNotEmpty() || suffix.isNotEmpty()) { "需要应用或域名。" }
         if (suffix.isNotEmpty()) requireDomain(suffix)
-        val rule = when {
-            suffix.isEmpty() -> "PROCESS-NAME,$app,$outlet"
-            app.isEmpty() -> "DOMAIN-SUFFIX,$suffix,$outlet"
-            else -> "AND,((PROCESS-NAME,$app),(DOMAIN-SUFFIX,$suffix)),$outlet"
+        val selectors = buildList {
+            if (app.isNotEmpty()) add("PROCESS-NAME,$app")
+            if (suffix.isNotEmpty()) add("DOMAIN-SUFFIX,$suffix")
+            if (cidr.isNotEmpty()) add("IP-CIDR" + (if (':' in cidr) "6" else "") + ",$cidr,no-resolve")
+            if (destinationPort.isNotEmpty()) add("DST-PORT," + port(destinationPort))
         }
+        require(selectors.isNotEmpty()) { "需要至少一个条件。" }
+        selectors.forEach(::condition)
+        val conditionText = if (selectors.size == 1) selectors.single() else
+            selectors.joinToString("),(", "AND,((", "))")
+        val rule = "$conditionText,$outlet"
         val condition = rule.substringBeforeLast(',')
         val updated = lines.filterIndexed { index, line ->
             index < firstRule || !line.trim().startsWith("- ") ||
@@ -55,6 +74,7 @@ internal class AndroidRoutingProfile private constructor(
     }
 
     companion object {
+        const val uniVpnOutlet = "UniVPN"
         private val packageName = Regex("[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z][A-Za-z0-9_]*)+")
         private val label = Regex("[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?")
         private val outletName = Regex("[\\p{L}\\p{N}_. -]{1,80}")
@@ -74,6 +94,7 @@ internal class AndroidRoutingProfile private constructor(
             require('\uFFFD' !in content) { "配置必须使用有效的 UTF-8。" }
             val lines = content.replace("\r\n", "\n").split('\n')
             val proxies = linkedMapOf<String, AndroidProxy>()
+            val groups = linkedMapOf<String, List<String>>()
             val rules = mutableListOf<Rule>()
             val sections = mutableSetOf<String>()
             val dnsKeys = mutableSetOf<String>()
@@ -82,11 +103,14 @@ internal class AndroidRoutingProfile private constructor(
             var entryIndent = -1
             var propertyIndent = -1
             var proxy: MutableMap<String, String>? = null
+            var group: MutableMap<String, String>? = null
+            val groupMembers = mutableListOf<String>()
+            var groupListIndent = -1
 
             fun finishProxy() {
                 val fields = proxy ?: return
                 val name = requireNotNull(fields["name"])
-                require(name == name.trim() && outletName.matches(name) && name !in listOf("DIRECT", "REJECT") &&
+                require(name == name.trim() && outletName.matches(name) && name !in listOf("DIRECT", "REJECT", uniVpnOutlet) &&
                     name !in proxies) { "出口名称无效或重复。" }
                 val kind = when (fields["type"]) {
                     "http" -> when (fields["tls"]) {
@@ -120,6 +144,25 @@ internal class AndroidRoutingProfile private constructor(
                 proxy = null
             }
 
+            fun finishGroup() {
+                val fields = group ?: return
+                val name = requireNotNull(fields["name"])
+                require(name == name.trim() && outletName.matches(name) && name !in listOf("DIRECT", "REJECT", uniVpnOutlet) &&
+                    name !in groups) { "策略组名称无效或重复。" }
+                require(fields["type"] == "select") { "Android 目前支持手动选择策略组。" }
+                val options = fields["proxies"]?.let { inline ->
+                    require(inline.startsWith('[') && inline.endsWith(']') && groupMembers.isEmpty())
+                    inline.substring(1, inline.lastIndex).split(',').map { scalar(it.trim()) }
+                } ?: groupMembers.toList()
+                require(options.isNotEmpty() && options.size <= 100 && options.distinct().size == options.size) {
+                    "策略组缺少可用出口或含重复出口。"
+                }
+                groups[name] = options
+                group = null
+                groupMembers.clear()
+                groupListIndent = -1
+            }
+
             lines.forEachIndexed { index, raw ->
                 val line = raw.trim()
                 if (line.isEmpty() || line.startsWith('#')) return@forEachIndexed
@@ -127,8 +170,10 @@ internal class AndroidRoutingProfile private constructor(
                 val indent = raw.indexOfFirst { it != ' ' }
                 if (indent == 0) {
                     finishProxy()
-                    require(line in listOf("proxies:", "proxies: []", "rules:", "dns:", "dns: {enable: true}")) {
-                        "Android 配置仅支持出口、规则及内建 DNS。"
+                    finishGroup()
+                    require(line in listOf("proxies:", "proxies: []", "proxy-groups:", "proxy-groups: []",
+                        "rules:", "dns:", "dns: {enable: true}", "ipv6: true", "ipv6: false")) {
+                        "Android 配置包含不支持的顶层字段。"
                     }
                     section = line.substringBefore(':')
                     require(sections.add(section)) { "Android 配置包含重复区段。" }
@@ -153,6 +198,32 @@ internal class AndroidRoutingProfile private constructor(
                             require(fields.put(key, scalar(line.substringAfter(':').trim())) == null)
                         }
                     }
+                    "proxy-groups" -> {
+                        if (line.startsWith("- name:")) {
+                            if (entryIndent == -1) entryIndent = indent
+                            require(indent == entryIndent)
+                            finishGroup()
+                            group = linkedMapOf("name" to scalar(line.substringAfter(':').trim()))
+                            propertyIndent = -1
+                        } else {
+                            val fields = requireNotNull(group)
+                            if (line.startsWith("- ")) {
+                                require(fields["proxies"] == null && groupListIndent >= 0 && indent >= groupListIndent)
+                                groupListIndent = indent
+                                groupMembers += scalar(line.substring(2))
+                            } else {
+                                if (propertyIndent == -1) propertyIndent = indent
+                                require(indent == propertyIndent && indent > entryIndent && ':' in line)
+                                val key = line.substringBefore(':')
+                                val value = line.substringAfter(':').trim()
+                                require(key in listOf("type", "proxies") && key !in fields)
+                                if (key == "proxies" && value.isEmpty()) {
+                                    require(groupListIndent == -1)
+                                    groupListIndent = indent
+                                } else fields[key] = if (key == "proxies") value else scalar(value)
+                            }
+                        }
+                    }
                     "rules" -> {
                         if (entryIndent == -1) entryIndent = indent
                         require(indent == entryIndent && line.startsWith("- "))
@@ -174,9 +245,24 @@ internal class AndroidRoutingProfile private constructor(
                 }
             }
             finishProxy()
+            finishGroup()
             require(rules.isNotEmpty()) { "至少需要一条规则。" }
-            require(rules.all { it.outlet in proxies || it.outlet in listOf("DIRECT", "REJECT") }) { "未知规则出口。" }
-            return AndroidRoutingProfile(proxies, rules, firstRule, lines)
+            require(groups.keys.none { it in proxies }) { "策略组和出口名称重复。" }
+            val available = (listOf("DIRECT", "REJECT", uniVpnOutlet) + proxies.keys + groups.keys).toSet()
+            require(rules.all { it.outlet in available } && groups.values.flatten().all { it in available }) {
+                "规则或策略组引用了未知出口。"
+            }
+            val verified = mutableSetOf<String>()
+            fun validateGroup(name: String, parents: Set<String>) {
+                val members = groups[name] ?: return
+                if (name in verified) return
+                require(name !in parents && parents.size < 32) { "策略组循环引用或嵌套过深。" }
+                members.forEach { validateGroup(it, parents + name) }
+                verified.add(name)
+            }
+            groups.keys.forEach { validateGroup(it, emptySet()) }
+            val ipv6 = lines.firstOrNull { it.startsWith("ipv6:") } != "ipv6: false"
+            return AndroidRoutingProfile(proxies, groups, rules, firstRule, lines, ipv6)
         }
 
         private fun scalar(source: String): String {
@@ -203,14 +289,14 @@ internal class AndroidRoutingProfile private constructor(
             val outlet = rule.substringAfterLast(',').trim()
             val match = rule.substringBeforeLast(',').trim()
             require(match != rule)
-            if (match == "MATCH") return Rule(outlet) { true }
+            if (match == "MATCH") return Rule(rule, outlet) { true }
             if (match.startsWith("AND,((") && match.endsWith("))")) {
                 val parts = match.removePrefix("AND,((").removeSuffix("))").split("),(")
                 require(parts.size in 2..5)
                 val conditions = parts.map(::condition)
-                return Rule(outlet) { destination -> conditions.all { it(destination) } }
+                return Rule(rule, outlet) { destination -> conditions.all { it(destination) } }
             }
-            return Rule(outlet, condition(match))
+            return Rule(rule, outlet, condition(match))
         }
 
         private fun condition(expression: String): (AndroidDestination) -> Boolean {
@@ -234,6 +320,15 @@ internal class AndroidRoutingProfile private constructor(
                     val matches: (AndroidDestination) -> Boolean = { target -> target.owner == argument }
                     matches
                 }
+                "NETWORK" -> {
+                    val protocol = when (argument.lowercase()) {
+                        "tcp" -> AndroidTunPacket.TCP
+                        "udp" -> AndroidTunPacket.UDP
+                        else -> throw IllegalArgumentException("网络规则只支持 TCP 或 UDP。")
+                    }
+                    val matches: (AndroidDestination) -> Boolean = { target -> target.protocol == protocol }
+                    matches
+                }
                 "DST-PORT" -> {
                     val destinationPort = port(argument)
                     val matches: (AndroidDestination) -> Boolean = { target -> target.port == destinationPort }
@@ -246,7 +341,7 @@ internal class AndroidRoutingProfile private constructor(
                     val matches: (AndroidDestination) -> Boolean = { target ->
                         // 域名合成地址不是目标真实 IP；IP 规则只检查原始 IP 连接。
                         val address = target.address.address
-                        target.domain == null && address.size == subnet.size && (0 until prefix).all { bit ->
+                        !target.synthetic && address.size == subnet.size && (0 until prefix).all { bit ->
                             ((address[bit / 8].toInt() xor subnet[bit / 8].toInt()) and (128 ushr (bit % 8))) == 0
                         }
                     }

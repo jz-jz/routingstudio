@@ -22,17 +22,21 @@ import android.os.RemoteException
 import android.os.ResultReceiver
 import android.os.SystemClock
 import android.provider.Settings
+import java.io.IOException
 import java.util.concurrent.Executors
 
 class RoutingVpnService : VpnService() {
     private val main = Handler(Looper.getMainLooper())
     private val worker = Executors.newSingleThreadExecutor()
+    private val networkWorker = Executors.newSingleThreadExecutor()
+    private val networkCommandActive = java.util.concurrent.atomic.AtomicBoolean()
     private val shutdownDeadline = Runnable { finish(VpnStatus.CLEANUP_TIMEOUT) }
     private val lifecycle = VpnServiceLifecycle()
     private var statusReceiver: ResultReceiver? = null
     private var statusObserver: Messenger? = null
     private var currentStatus = VpnStatus.STOPPED
     private val connections = AndroidConnectionEvents()
+    @Volatile private var controls: AndroidNativeVpnEngine.Controls? = null
     private val statusBinder = Messenger(Handler(Looper.getMainLooper()) { incoming ->
         if (incoming.sendingUid != Process.myUid()) {
             false
@@ -44,6 +48,10 @@ class RoutingVpnService : VpnService() {
             }
             connectionsMessage -> {
                 sendConnections(incoming.replyTo)
+                true
+            }
+            commandMessage -> {
+                handleCommand(incoming.data, incoming.replyTo)
                 true
             }
             else -> false
@@ -98,7 +106,7 @@ class RoutingVpnService : VpnService() {
         updateStatus(VpnStatus.STARTING)
         worker.execute {
             val failure = try {
-                val profile = AndroidRoutingProfile.parse(VpnProfileStore(this).read())
+                val profile = VpnProfileStore(this).load()
                 val session = AndroidTunnel(this)
                 tunnel = session
                 session.start(
@@ -107,9 +115,12 @@ class RoutingVpnService : VpnService() {
                     ipv6 = AndroidTunAddress(InetAddresses.parseNumericAddress("fd59:fa73:46fa::1"), 126),
                     dns = InetAddresses.parseNumericAddress("198.19.254.53"),
                     mtu = 1500,
-                    engine = AndroidNativeVpnEngine(profile, ::reserveDnsSlot, connections::record) {
-                        main.post { requestStop(VpnStatus.STARTUP_FAILED) }
-                    },
+                    engine = AndroidNativeVpnEngine(
+                        profile, ::reserveDnsSlot, connections::record,
+                        onFailure = { main.post { requestStop(VpnStatus.STARTUP_FAILED) } },
+                        onSession = { controls = it },
+                        onBytes = connections::count,
+                    ),
                 )
                 null
             } catch (_: Exception) {
@@ -167,6 +178,7 @@ class RoutingVpnService : VpnService() {
         main.postDelayed(shutdownDeadline, 5_000)
         worker.execute {
             val closed = try {
+                controls = null
                 tunnel?.close()
                 true
             } catch (_: Exception) {
@@ -180,6 +192,7 @@ class RoutingVpnService : VpnService() {
         if (!lifecycle.finish()) return
         main.removeCallbacks(shutdownDeadline)
         worker.shutdown()
+        networkWorker.shutdownNow()
         updateStatus(state)
         statusReceiver = null
         statusObserver = null
@@ -235,6 +248,106 @@ class RoutingVpnService : VpnService() {
         notifyObserver(state)
     }
 
+    private fun handleCommand(data: Bundle, recipient: Messenger?) {
+        val command = data.getString("command")
+        val secret = data.getCharArray("secret")
+        fun reply(values: Bundle) {
+            try {
+                values.putInt("requestId", data.getInt("requestId"))
+                recipient?.send(Message.obtain(null, commandMessage).apply { this.data = values })
+            } catch (_: RemoteException) {
+                // 界面退出后连接仍由前台 VPN 服务管理。
+            }
+        }
+        val active = controls
+        if (currentStatus != VpnStatus.CONNECTED || active == null) {
+            secret?.fill('\u0000')
+            reply(Bundle().apply { putString("error", "请先启动 Android 分流。") })
+            return
+        }
+        val slow = command == "probeIp" || command == "uniInspect"
+        if (slow && !networkCommandActive.compareAndSet(false, true)) {
+            secret?.fill('\u0000')
+            reply(Bundle().apply { putString("error", "另一项网络检测仍在进行，可继续提交验证码或关闭 UniVPN。") })
+            return
+        }
+        // 检测可能等待 UniVPN 认证，不能占用验证码、断开与停止所需的控制线程。
+        (if (slow) networkWorker else worker).execute {
+            val response = Bundle()
+            var transferred = false
+            try {
+                when (command) {
+                    "uniStatus" -> Unit
+                    "traffic" -> {
+                        val (uploaded, downloaded) = connections.traffic()
+                        response.putLong("uploaded", uploaded)
+                        response.putLong("downloaded", downloaded)
+                        response.putStringArrayList("local", ArrayList(active.localAddresses))
+                    }
+                    "probeIp" -> {
+                        val (outlet, ip) = active.probeIp(data.getString("app"))
+                        response.putString("outlet", outlet)
+                        response.putString("ip", ip)
+                        response.putStringArrayList("local", ArrayList(active.localAddresses))
+                    }
+                    "reloadProfile" -> active.reload(VpnProfileStore(this).load())
+                    "uniDisconnect" -> active.uniVpn.disconnect()
+                    "uniOtp" -> active.uniVpn.otp(requireNotNull(secret))
+                    "uniStart", "uniInspect" -> {
+                        val site = UniVpnSite.create(data.getString("host").orEmpty(), data.getInt("port"), data.getString("username"))
+                            ?: throw UniVpnFailure("site_invalid", "无效的 UniVPN 站点。")
+                        val tls = data.getString("tlsName").orEmpty().ifEmpty { site.host }
+                        if (UniVpnSite.create(tls, site.port, null) == null)
+                            throw UniVpnFailure("site_invalid", "TLS 服务名无效。")
+                        if (command == "uniInspect") {
+                            val certificate = active.uniVpn.inspect(site, tls)
+                            response.putString("sha256", certificate.sha256)
+                            response.putBoolean("systemTrusted", certificate.systemTrusted)
+                        } else {
+                            val pin = data.getString("pin")?.let {
+                                AndroidUniVpnHandshake.normalizePin(it)
+                                    ?: throw UniVpnFailure("certificate_invalid", "无效的 UniVPN 证书指纹。")
+                            }
+                            val domain = data.getString("domain").orEmpty().ifEmpty { site.host }
+                            if (domain.toByteArray().size > 256 || domain.any(Char::isISOControl))
+                                throw UniVpnFailure("site_invalid", "认证域须为有效的文字且不超过 256 个 UTF-8 字节。")
+                            val dnsText = data.getString("tunnelDns").orEmpty()
+                            val dns = if (dnsText.isEmpty()) emptyList() else dnsText.split(',').map { entry ->
+                                val address = InetAddresses.parseNumericAddress(entry.trim())
+                                if (address !is java.net.Inet4Address || address.isAnyLocalAddress ||
+                                    address.isMulticastAddress || address.isLoopbackAddress)
+                                    throw UniVpnFailure("site_invalid", "隧道 DNS 须为管理员提供的 IPv4 单播地址。")
+                                address
+                            }.distinct()
+                            if (dns.size > 3) throw UniVpnFailure("site_invalid", "隧道 DNS 最多填写三个。")
+                            active.uniVpn.set(site, pin, requireNotNull(secret), data.getBoolean("onDemand"), domain, tls, dns)
+                            transferred = true
+                        }
+                    }
+                    else -> throw IllegalArgumentException("Unknown VPN command.")
+                }
+                if (command == "uniOtp") transferred = true
+                val (vpnState, issue) = active.uniVpn.status()
+                response.putString("state", vpnState)
+                response.putString("issue", issue)
+            } catch (error: UniVpnFailure) {
+                response.putString("error", error.message)
+            } catch (_: IOException) {
+                response.putString("error", when (command) {
+                    "reloadProfile" -> "无法读取或应用分流配置。"
+                    "probeIp" -> "无法通过选定出口完成 HTTPS 检测。"
+                    else -> "无法与 UniVPN 网关通信。"
+                })
+            } catch (_: IllegalArgumentException) {
+                response.putString("error", "分流配置或操作参数无效。")
+            } finally {
+                if (!transferred) secret?.fill('\u0000')
+                if (slow) networkCommandActive.set(false)
+            }
+            reply(response)
+        }
+    }
+
     private fun sendConnections(recipient: Messenger?) {
         if (recipient == null) return
         val snapshot = ArrayList(connections.snapshot().map { record ->
@@ -246,6 +359,7 @@ class RoutingVpnService : VpnService() {
                 putString("host", record.host)
                 putInt("port", record.port)
                 putString("outlet", record.outlet)
+                putString("transport", record.transport)
                 putString("outcome", record.outcome)
             }
         })
@@ -280,6 +394,7 @@ class RoutingVpnService : VpnService() {
         const val stateKey = "state"
         const val observeMessage = 1
         const val connectionsMessage = 2
+        const val commandMessage = 3
 
         fun startIntent(context: Context, apps: List<String>, receiver: ResultReceiver): Intent =
             Intent(context, RoutingVpnService::class.java)

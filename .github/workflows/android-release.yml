@@ -150,7 +150,7 @@ jobs:
             sha256sum "$ANDROID_WORK/notices/routingstudio-licenses/THIRD-PARTY-NOTICES.txt" | cut -d' ' -f1 > NOTICES.sha256
           )
 
-      - name: Exercise real TCP traffic through Android VpnService
+      - name: Exercise real TCP and UDP traffic through Android VpnService
         run: |
           set -euo pipefail
           cd "$ANDROID_WORK"
@@ -182,6 +182,7 @@ jobs:
           cat > peers.py <<'PY'
           import base64
           import ipaddress
+          import socket
           import socketserver
           import ssl
           import threading
@@ -218,7 +219,19 @@ jobs:
                           self.wfile.write(b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n")
                           return
                       if v6:
-                          kind = "http-v6"
+                          # 将固定测试目标映射到 runner 上独立的 IPv6 TCP 服务。
+                          with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as upstream:
+                              upstream.settimeout(self.timeout)
+                              upstream.connect(("::1", 18289))
+                              self.wfile.write(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                              challenge = self.rfile.read(32)
+                              assert len(challenge) == 32
+                              upstream.sendall(challenge)
+                              with upstream.makefile("rb") as response:
+                                  answer = response.read(32)
+                              assert len(answer) == 32
+                              self.wfile.write(answer)
+                          return
                       self.wfile.write(b"HTTP/1.1 200 Connection established\r\n\r\n")
                   if kind == "socks5":
                       assert self.rfile.read(3) == b"\x05\x01\x02"
@@ -240,12 +253,19 @@ jobs:
               allow_reuse_address = True
               daemon_threads = True
 
+          class Ipv6Server(Server):
+              address_family = socket.AF_INET6
+
+          class Ipv6UdpServer(socketserver.UDPServer):
+              address_family = socket.AF_INET6
+
           class UdpPeer(socketserver.BaseRequestHandler):
               def handle(self):
-                  challenge, socket = self.request
+                  challenge, udp_socket = self.request
                   assert len(challenge) == 32 and all(c in b"0123456789abcdef" for c in challenge)
-                  print("udp", challenge.decode("ascii"), flush=True)
-                  socket.sendto(challenge, self.client_address)
+                  print(self.server.kind, challenge.decode("ascii"), flush=True)
+                  for marker in (b"\x01", b"\x02"):
+                      udp_socket.sendto(challenge + marker, self.client_address)
 
           servers = []
           for port, kind in [(17280, "direct"), (17281, "http"), (17282, "socks5"),
@@ -273,8 +293,17 @@ jobs:
                   server.get_request = get_request
               servers.append(server)
               threading.Thread(target=server.serve_forever, daemon=True).start()
-          udp = socketserver.UDPServer(("127.0.0.1", 17288), UdpPeer)
-          threading.Thread(target=udp.serve_forever, daemon=True).start()
+          for port, kind in [(18289, "ipv6-proxy-server"), (18290, "ipv6-direct-server")]:
+              server = Ipv6Server(("::1", port), Peer)
+              server.kind = kind
+              servers.append(server)
+              threading.Thread(target=server.serve_forever, daemon=True).start()
+          for address, kind, server_type in [("127.0.0.1", "udp", socketserver.UDPServer),
+                                             ("::1", "udp-v6", Ipv6UdpServer)]:
+              udp = server_type((address, 17288), UdpPeer)
+              udp.kind = kind
+              servers.append(udp)
+              threading.Thread(target=udp.serve_forever, daemon=True).start()
           print("ready", flush=True)
           threading.Event().wait()
           PY
@@ -319,7 +348,7 @@ jobs:
           python3 -u peers.py > peer-events 2> peer-errors &
           peer_pid=$!
           timeout 10 bash -c 'until grep -q "^ready$" peer-events; do sleep 0.2; done'
-          if ! timeout 130 "${adb[@]}" shell am instrument -w \
+          if ! timeout 150 "${adb[@]}" shell am instrument -w \
             com.routingstudio.testprobe.instrumentation/com.routingstudio.testprobe.AndroidHostedVpnTest | tee instrumentation.txt ||
             ! grep -q '^INSTRUMENTATION_RESULT: routingstudio_hosted_vpn=passed' instrumentation.txt ||
             ! grep -q '^INSTRUMENTATION_CODE: -1' instrumentation.txt; then
@@ -330,19 +359,66 @@ jobs:
           python3 - <<'PY'
           import re
 
-          cases = dict(re.findall(r"vpn_case=(\S+) ([a-f0-9]{32})", open("instrumentation.txt").read()))
-          events = open("peer-events").read().splitlines()
-          expected = {"baseline": "direct", "direct": "direct", "http": "http", "https": "https", "ipv6": "http-v6",
-                      "socks5": "socks5", "alternate-owner": "socks5", "unselected": "unselected",
+          with open("instrumentation.txt", encoding="utf-8") as report:
+              instrumentation = report.read()
+          entries = re.findall(r"vpn_case=(\S+) ([a-f0-9]{32})", instrumentation)
+          cases = dict(entries)
+          assert len(cases) == len(entries) == len(set(cases.values())), entries
+          with open("peer-events", encoding="utf-8") as report:
+              events = report.read().splitlines()
+          expected = {"baseline": "direct", "direct": "direct", "http": "http", "https": "https",
+                      "ipv6-proxy": "ipv6-proxy-server", "socks5": "socks5", "alternate-owner": "socks5",
+                      "unselected": "unselected", "direct-udp": "udp",
                       "unselected-udp": "udp", "disconnected": "unselected"}
           rejected = {"blocked", "blocked-udp", "untrusted-https", "wrong-https-host", "proxy-rejected"}
+          unavailable = re.findall(r"^INSTRUMENTATION_STATUS: ipv6_direct_unavailable=(IO_\w+)",
+                                  instrumentation, re.MULTILINE)
+          if "ipv6-direct-baseline" in cases:
+              assert not unavailable, unavailable
+              expected.update({"ipv6-direct-baseline": "ipv6-direct-server", "ipv6-direct": "ipv6-direct-server"})
+              expected.update({"ipv6-udp-baseline": "udp-v6", "ipv6-direct-udp": "udp-v6"})
+              rejected.update({"ipv6-direct-rejected", "ipv6-blocked-udp"})
+          else:
+              assert len(unavailable) == 1, instrumentation
+              print("::warning::IPv6 DIRECT skipped: the guest cannot reach the runner's IPv6 loopback "
+                    f"before VPN startup ({unavailable[0]}).")
           assert set(cases) == set(expected) | rejected, cases
           for case, peer in expected.items():
-              assert events.count(f"{peer} {cases[case]}") == 1, (case, events)
+              hits = [event for event in events if event.endswith(cases[case])]
+              assert hits == [f"{peer} {cases[case]}"], (case, hits)
           for case in rejected:
               assert not any(event.endswith(cases[case]) for event in events), (case, events)
           assert {"untrusted-handshake-rejected", "wrong-host-handshake-rejected", "connect-rejected"} <= set(events), events
+          print("IPv6 proxy: challenge echoed by the runner's AF_INET6 server")
+          if "ipv6-direct" in cases:
+              print("IPv6 DIRECT TCP and UDP: runner replies and the distinct app UID's rejection verified")
           PY
+
+          # instrumentation 结束后从真实应用窗口捕获当前版本首页。
+          if grep -q '^INSTRUMENTATION_STATUS: ipv6_direct_unavailable=' instrumentation.txt; then
+            "${adb[@]}" shell ip -6 route show
+          fi
+          mkdir -p "$ANDROID_WORK/screenshots"
+          "${adb[@]}" shell am start -W -n com.routingstudio.routing_studio/.MainActivity
+          screenshot_ready=false
+          for attempt in 1 2 3 4 5; do
+            if timeout 8 "${adb[@]}" shell uiautomator dump /data/local/tmp/routingstudio-screen.xml >/dev/null &&
+               "${adb[@]}" shell cat /data/local/tmp/routingstudio-screen.xml | grep '连接状态' >/dev/null; then
+              screenshot_ready=true
+              break
+            fi
+          done
+          test "$screenshot_ready" = true
+          "${adb[@]}" exec-out screencap -p > "$ANDROID_WORK/screenshots/android-home.png"
+          python3 -c 'import sys; assert open(sys.argv[1], "rb").read(8) == bytes.fromhex("89504e470d0a1a0a")' \
+            "$ANDROID_WORK/screenshots/android-home.png"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: Android-UI-screenshots
+          path: build/android-ci/screenshots/
+          if-no-files-found: error
+          retention-days: 7
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:

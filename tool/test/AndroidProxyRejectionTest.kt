@@ -41,6 +41,89 @@ fun checkAndroidProxyRejection() {
     println("Android HTTP refusal, SOCKS5 method and proxy handshake deadline checks passed.")
 }
 
+internal fun checkAndroidIpv6Egress() {
+    val ipv6 = InetAddress.getByAddress(ByteArray(16).apply { this[15] = 1 })
+    val ipv4 = InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1))
+    val workers = Executors.newCachedThreadPool()
+    val timer = Executors.newSingleThreadScheduledExecutor()
+    val egress = AndroidTcpEgress({ name ->
+        check(name == "proxy.test")
+        arrayOf(ipv4)
+    }, {}, { _, _ -> }, timer)
+    try {
+        for (kind in listOf(null, AndroidProxyKind.HTTP, AndroidProxyKind.SOCKS5)) {
+            ServerSocket(0, 1, ipv6).use { destination ->
+                destination.soTimeout = 5_000
+                val server = workers.submit {
+                    destination.accept().use {
+                        check(it.inetAddress.address.size == 16)
+                        check(it.getInputStream().read() == 0x61)
+                        it.getOutputStream().write(0x62)
+                    }
+                }
+                val target = AndroidDestination(ipv6, null, destination.localPort, "net.example.selected")
+                val exchange: (Socket) -> Unit = {
+                    it.soTimeout = 5000
+                    it.getOutputStream().write(0x61)
+                    check(it.getInputStream().read() == 0x62)
+                }
+                if (kind == null) {
+                    check(runCatching {
+                        egress.relay(target, null, allowIpv6 = false) { error("IPv6 should be disabled") }
+                    }.exceptionOrNull() is IOException)
+                    egress.relay(target, null, exchange = exchange)
+                } else {
+                    ServerSocket(0, 1, ipv4).use { proxy ->
+                        proxy.soTimeout = 5000
+                        val relay = workers.submit {
+                            proxy.accept().use { client ->
+                                client.soTimeout = 5000
+                                val input = DataInputStream(client.getInputStream())
+                                val output = client.getOutputStream()
+                                val requested = if (kind == AndroidProxyKind.HTTP) {
+                                    val headers = StringBuilder()
+                                    while (!headers.endsWith("\r\n\r\n") && headers.length < 4096) {
+                                        headers.append(input.readUnsignedByte().toChar())
+                                    }
+                                    val authority = headers.lineSequence().first().split(' ')[1]
+                                    check(authority.startsWith('[') && authority.endsWith(":${destination.localPort}"))
+                                    InetAddress.getByName(authority.substringAfter('[').substringBefore(']'))
+                                } else {
+                                    val greeting = ByteArray(3).also(input::readFully)
+                                    check(greeting.contentEquals(byteArrayOf(5, 1, 0)))
+                                    output.write(byteArrayOf(5, 0))
+                                    check(input.readInt() == 0x05010004)
+                                    val address = InetAddress.getByAddress(ByteArray(16).also(input::readFully))
+                                    check(input.readUnsignedShort() == destination.localPort)
+                                    address
+                                }
+                                check(requested == ipv6 && requested.address.size == 16)
+                                Socket(requested, destination.localPort).use { upstream ->
+                                    upstream.soTimeout = 5000
+                                    if (kind == AndroidProxyKind.HTTP) {
+                                        output.write("HTTP/1.1 200 Connection Established\r\n\r\n".toByteArray())
+                                    } else {
+                                        output.write(byteArrayOf(5, 0, 0, 4) + ipv6.address + byteArrayOf(0, 0))
+                                    }
+                                    upstream.getOutputStream().write(input.readUnsignedByte())
+                                    output.write(upstream.getInputStream().read())
+                                }
+                            }
+                        }
+                        egress.relay(target, AndroidProxy(kind, "proxy.test", proxy.localPort, null, null), exchange = exchange)
+                        relay.get(7, TimeUnit.SECONDS)
+                    }
+                }
+                server.get(7, TimeUnit.SECONDS)
+            }
+        }
+    } finally {
+        workers.shutdownNow()
+        timer.shutdownNow()
+    }
+    println("Real IPv6 TCP payload relayed through DIRECT, HTTP CONNECT and SOCKS5 over loopback.")
+}
+
 private fun proxyRejection(
     kind: AndroidProxyKind,
     authenticate: Boolean,

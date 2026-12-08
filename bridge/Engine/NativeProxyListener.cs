@@ -16,9 +16,10 @@ internal sealed record ProxyRequest(string Host, int Port, string Process, int E
     internal string DialHost => OriginalAddress?.ToString() ?? Host;
     internal string[] ProcessAncestors { get; init; } = [];
     internal bool AllowProxyDomainResolution { get; init; }
+    internal bool HasTrustedDomain => AllowProxyDomainResolution && !IPAddress.TryParse(Host, out _);
     internal string UniVpnDialHost => OriginalAddress is
         { AddressFamily: AddressFamily.InterNetworkV6, IsIPv4MappedToIPv6: false } &&
-        AllowProxyDomainResolution && !IPAddress.TryParse(Host, out _) ? Host : DialHost;
+        HasTrustedDomain ? Host : DialHost;
 
     internal ProxyRequest WithSniffedHost(string host, bool tls) => this with
     {
@@ -711,9 +712,17 @@ internal sealed class NativeProxyListener : IAsyncDisposable
         byte[] buffer = ArrayPool<byte>.Shared.Rent(32 * 1024);
         try
         {
-            int length;
-            while ((length = await read(buffer, token).ConfigureAwait(false)) != 0)
+            while (true)
+            {
+                int length;
+                try { length = await read(buffer, token).ConfigureAwait(false); }
+                catch (Exception error) when (IsConnectionFailure(error) && error is not (ProxyFailure or OperationCanceledException))
+                {
+                    throw new ProxyFailure(Describe(upload ? "client_read" : "upstream_read", error));
+                }
+                if (length == 0) break;
                 await WriteAsync(destination, buffer.AsMemory(0, length), count, upload, token).ConfigureAwait(false);
+            }
         }
         finally { ArrayPool<byte>.Shared.Return(buffer, clearArray: true); }
     }
@@ -818,7 +827,11 @@ internal sealed class NativeProxyListener : IAsyncDisposable
     static async ValueTask WriteAsync(Stream destination, ReadOnlyMemory<byte> bytes, Action<int, bool> count, bool upload,
         CancellationToken token)
     {
-        await destination.WriteAsync(bytes, token).ConfigureAwait(false);
+        try { await destination.WriteAsync(bytes, token).ConfigureAwait(false); }
+        catch (Exception error) when (IsConnectionFailure(error) && error is not (ProxyFailure or OperationCanceledException))
+        {
+            throw new ProxyFailure(Describe(upload ? "upstream_write" : "client_write", error));
+        }
         count(bytes.Length, upload);
     }
 

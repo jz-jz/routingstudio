@@ -2,6 +2,96 @@ package com.routingstudio.routing_studio
 
 import java.net.InetAddress
 
+internal fun checkAndroidDirectUdp() {
+    fun packet(source: InetAddress, target: InetAddress, sourcePort: Int, port: Int, content: ByteArray): AndroidTunPacket {
+        val addressSize = source.address.size
+        val header = if (addressSize == 4) 20 else 40
+        val bytes = ByteArray(header + 8 + content.size)
+        val ip = if (addressSize == 4) 12 else 8
+        if (addressSize == 4) {
+            bytes[0] = 0x45
+            bytes[8] = 64
+            bytes[9] = 17
+            bytes.setWord(2, bytes.size)
+        } else {
+            bytes[0] = 0x60
+            bytes[6] = 17
+            bytes[7] = 64
+            bytes.setWord(4, bytes.size - header)
+        }
+        source.address.copyInto(bytes, ip)
+        target.address.copyInto(bytes, ip + addressSize)
+        bytes.setWord(header, sourcePort)
+        bytes.setWord(header + 2, port)
+        bytes.setWord(header + 4, content.size + 8)
+        content.copyInto(bytes, header + 8)
+        return checkNotNull(AndroidTunPacket.parse(bytes, bytes.size))
+    }
+
+    val policy = AndroidRoutingProfile.parse("""
+        proxies: []
+        rules:
+          - AND,((NETWORK,udp),(DST-PORT,9)),REJECT
+          - NETWORK,udp,DIRECT
+          - MATCH,UniVPN
+    """.trimIndent().toByteArray())
+    val events = AndroidConnectionEvents()
+    val injected = java.util.concurrent.ArrayBlockingQueue<ByteArray>(4)
+    val workers = java.util.concurrent.Executors.newSingleThreadExecutor()
+    val socketCount = java.util.concurrent.atomic.AtomicInteger()
+    try {
+        AndroidDirectUdp(
+            1500, { error("Literal addresses never require DNS.") },
+            { socket -> socketCount.incrementAndGet(); socket.bind(java.net.InetSocketAddress(0)) },
+            { injected.add(it) }, events::record, events::count,
+        ).use { direct ->
+            val payload = byteArrayOf(0x51, 0x60, 0x71)
+            val reply = byteArrayOf(0x72, 0x61)
+            val v4 = InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1))
+            val v6 = InetAddress.getByAddress(ByteArray(16).apply { this[15] = 1 })
+            val forbidden = AndroidDestination(v4, null, 9, "net.example.udp", protocol = AndroidTunPacket.UDP)
+            direct.forward(AndroidDirectUdp.Tuple(v4, 55555, forbidden), packet(v4, v4, 55555, 9, payload),
+                policy.route(forbidden), true)
+            check(events.snapshot().single().outcome == "rejected" && socketCount.get() == 0)
+            val prohibited = AndroidDestination(v6, null, 443, "net.example.udp", protocol = AndroidTunPacket.UDP)
+            direct.forward(AndroidDirectUdp.Tuple(v6, 55555, prohibited),
+                packet(v6, v6, 55555, 443, payload), "UniVPN", true)
+            check(events.snapshot().first().outcome == "quic_unsupported" && socketCount.get() == 0)
+            direct.forward(AndroidDirectUdp.Tuple(v6, 55555, prohibited),
+                packet(v6, v6, 55555, 443, payload), "DIRECT", false)
+            check(events.snapshot().first().outcome == "ipv6_disabled" && socketCount.get() == 0)
+            for (address in listOf(v4, v6)) {
+                java.net.DatagramSocket(java.net.InetSocketAddress(address, 0)).use { server ->
+                    server.soTimeout = 5000
+                    val exchange = workers.submit {
+                        val received = java.net.DatagramPacket(ByteArray(64), 64)
+                        server.receive(received)
+                        check(received.address.address.size == address.address.size)
+                        check(received.data.copyOf(received.length).contentEquals(payload))
+                        server.send(java.net.DatagramPacket(reply, reply.size, received.socketAddress))
+                    }
+                    val target = AndroidDestination(address, null, server.localPort, "net.example.udp", protocol = AndroidTunPacket.UDP)
+                    val request = packet(address, address, 55555, target.port, payload)
+                    direct.forward(AndroidDirectUdp.Tuple(address, 55555, target), request, policy.route(target), true)
+                    val bytes = checkNotNull(injected.poll(5, java.util.concurrent.TimeUnit.SECONDS))
+                    val parsed = checkNotNull(AndroidTunPacket.parse(bytes, bytes.size))
+                    check(parsed.protocol == AndroidTunPacket.UDP && parsed.source == address && parsed.destination == address)
+                    check(parsed.sourcePort == target.port && parsed.destinationPort == 55555)
+                    check(parsed.udpPayload().contentEquals(reply))
+                    exchange.get(5, java.util.concurrent.TimeUnit.SECONDS)
+                }
+            }
+            check(socketCount.get() == 2)
+            direct.reset()
+            check(events.snapshot().count { it.outcome == "udp_replied" && it.transport == "udp" } == 2)
+            check(events.traffic() == (6L to 4L))
+        }
+    } finally {
+        workers.shutdownNow()
+    }
+    println("Real IPv4/IPv6 UDP DIRECT payload and reply, REJECT, IPv6 disabled and traffic accounting passed.")
+}
+
 fun checkAndroidTunPacketsAndDns() {
     val app = address(198, 19, 255, 249)
     val peer = address(198, 19, 254, 1)

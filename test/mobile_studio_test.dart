@@ -64,6 +64,8 @@ void main() {
   Object? connectionResult;
   Object? noticesResult;
   Object? uniVpnImport;
+  var uniVpnStatus = 'tunnel_required';
+  final uniVpnCommands = <Map<Object?, Object?>>[];
   Map<Object?, Object?>? savedUniVpn;
   PlatformException? ruleFailure;
   final savedRules = <Object?>[];
@@ -76,6 +78,8 @@ void main() {
     connectionResult = false;
     noticesResult = null;
     uniVpnImport = null;
+    uniVpnStatus = 'tunnel_required';
+    uniVpnCommands.clear();
     savedUniVpn = null;
     ruleFailure = null;
     savedRules.clear();
@@ -125,6 +129,17 @@ void main() {
           _ => noticesResult,
         },
         'loadUniVpnSite' => savedUniVpn,
+        'uniStatus' => {'state': uniVpnStatus},
+        'uniStart' => () {
+          uniVpnCommands.add(call.arguments as Map<Object?, Object?>);
+          return {'state': uniVpnStatus = 'armed'};
+        }(),
+        'uniDisconnect' => {'state': uniVpnStatus = 'disconnected'},
+        'traffic' => {
+          'local': ['192.0.2.4'],
+          'uploaded': 12,
+          'downloaded': 34,
+        },
         'chooseUniVpnSite' => switch (uniVpnImport) {
           final PlatformException error => throw error,
           _ => uniVpnImport,
@@ -151,6 +166,42 @@ void main() {
       .widget<FilledButton>(find.widgetWithText(FilledButton, label))
       .enabled;
 
+  Future<void> openUniVpn(WidgetTester tester) async {
+    final row = find.byKey(const ValueKey('mobile-univpn-account'));
+    final scroll = find.descendant(
+      of: find.byKey(const ValueKey('mobile-home-list')),
+      matching: find.byType(Scrollable),
+    );
+    await tester.scrollUntilVisible(row, 100, scrollable: scroll);
+    await tester.pumpAndSettle();
+    final tappable = row.hitTestable();
+    expect(tappable, findsOneWidget);
+    await tester.tap(tappable);
+    await tester.pumpAndSettle();
+    expect(find.widgetWithText(AppBar, 'UniVPN 账号'), findsOneWidget);
+  }
+
+  Future<void> showUniControl(WidgetTester tester, Finder target) async {
+    final scroll = find
+        .descendant(
+          of: find.byKey(const ValueKey('mobile-univpn-list')),
+          matching: find.byType(Scrollable),
+        )
+        .first;
+    await tester.scrollUntilVisible(target, 100, scrollable: scroll);
+    await tester.pumpAndSettle();
+    expect(target, findsOneWidget);
+    expect(tester.getRect(scroll).overlaps(tester.getRect(target)), isTrue);
+  }
+
+  Future<void> tapUniControl(WidgetTester tester, String text) async {
+    final target = find.text(text);
+    await showUniControl(tester, target);
+    expect(target.hitTestable(), findsOneWidget);
+    await tester.tap(target.hitTestable());
+    await tester.pumpAndSettle();
+  }
+
   testWidgets('UniVPN username is previewed and saved only on confirmation', (
     tester,
   ) async {
@@ -162,8 +213,7 @@ void main() {
     };
     await tester.pumpWidget(const MobileRoutingStudio());
     await tester.pumpAndSettle();
-    await tester.tap(find.text('UniVPN 账号'));
-    await tester.pumpAndSettle();
+    await openUniVpn(tester);
     await tester.tap(find.text('选择 INI 文件'));
     await tester.pumpAndSettle();
     expect(find.text('vpn.example.com'), findsOneWidget);
@@ -172,26 +222,62 @@ void main() {
     expect(find.text('已预填用户名，请确认后保存。'), findsOneWidget);
     expect(savedUniVpn, isNull);
 
-    await tester.tap(find.text('保存到本机'));
-    await tester.pumpAndSettle();
+    await tapUniControl(tester, '保存到本机');
     expect(savedUniVpn, uniVpnImport);
+    await showUniControl(tester, find.text('已保存在本机，未发起连接。'));
     expect(find.text('已保存在本机，未发起连接。'), findsOneWidget);
 
     await tester.tap(find.byType(BackButton));
     await tester.pumpAndSettle();
-    expect(find.text('VPN 已连接'), findsOneWidget);
-    await tester.tap(find.text('UniVPN 账号'));
-    await tester.pumpAndSettle();
+    expect(enabled(tester, '断开 VPN'), isTrue);
+    await openUniVpn(tester);
     expect(find.text('test-account'), findsOneWidget);
     expect(enabled(tester, '保存到本机'), isFalse);
-    expect(calls, [
-      'snapshot',
+    expect(calls.where((method) => method.endsWith('UniVpnSite')), [
       'loadUniVpnSite',
       'chooseUniVpnSite',
       'saveUniVpnSite',
       'loadUniVpnSite',
     ]);
+    expect(calls, isNot(contains('uniStart')));
   });
+
+  testWidgets(
+    'UniVPN accepts a per-session secret, waits for native state and disconnects',
+    (tester) async {
+      snapshotState = 'connected';
+      uniVpnStatus = 'disconnected';
+      savedUniVpn = {
+        'host': 'vpn.example.com',
+        'port': 443,
+        'username': 'test-user',
+      };
+      await tester.pumpWidget(const MobileRoutingStudio());
+      await tester.pumpAndSettle();
+      await openUniVpn(tester);
+      await tapUniControl(tester, '认证选项');
+      final tunnelDns = find.widgetWithText(TextField, '隧道 DNS（可选）');
+      await showUniControl(tester, tunnelDns);
+      await tester.enterText(tunnelDns, '10.0.0.53');
+      final secret = find.widgetWithText(TextField, '本次密码');
+      await showUniControl(tester, secret);
+      expect(tester.widget<TextField>(secret).obscureText, isTrue);
+      await tester.enterText(secret, 'temporary-test-only');
+      await tapUniControl(tester, '按需连接');
+      expect(calls, contains('uniStart'));
+      await showUniControl(tester, find.text('按需待命'));
+      expect(find.text('temporary-test-only'), findsNothing);
+      expect(uniVpnCommands.single, {
+        'secret': 'temporary-test-only',
+        'onDemand': true,
+        'tunnelDns': '10.0.0.53',
+      });
+      await tapUniControl(tester, '关闭 UniVPN');
+      expect(calls, contains('uniDisconnect'));
+      await showUniControl(tester, secret);
+      expect(tester.widget<TextField>(secret).controller!.text, isEmpty);
+    },
+  );
 
   testWidgets(
     'UniVPN cancellation preserves the site and a blank import can be filled',
@@ -203,8 +289,7 @@ void main() {
       };
       await tester.pumpWidget(const MobileRoutingStudio());
       await tester.pumpAndSettle();
-      await tester.tap(find.text('UniVPN 账号'));
-      await tester.pumpAndSettle();
+      await openUniVpn(tester);
       await tester.tap(find.text('选择 INI 文件'));
       await tester.pumpAndSettle();
       expect(find.text('old-account'), findsOneWidget);
@@ -220,9 +305,10 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('old-account'), findsNothing);
       expect(find.textContaining('配置未包含可用的用户名'), findsOneWidget);
-      await tester.enterText(find.byType(TextField), 'new-account');
-      await tester.tap(find.text('保存到本机'));
-      await tester.pumpAndSettle();
+      final username = find.widgetWithText(TextField, '用户名（可选）');
+      await showUniControl(tester, username);
+      await tester.enterText(username, 'new-account');
+      await tapUniControl(tester, '保存到本机');
       expect(savedUniVpn?['username'], 'new-account');
       expect(savedUniVpn?['host'], 'new.example.com');
     },
@@ -443,7 +529,7 @@ void main() {
       'quickRuleOutlets',
       'prependQuickRule',
     ]);
-    expect(find.text('规则已保存，下次连接时生效。'), findsOneWidget);
+    expect(find.text('规则已保存。'), findsOneWidget);
   });
 
   testWidgets('rejected quick rule stays editable and back does not save it', (
@@ -469,7 +555,7 @@ void main() {
     await tester.tap(find.byType(BackButton));
     await tester.pumpAndSettle();
     expect(savedRules, hasLength(1));
-    expect(find.text('规则已保存，下次连接时生效。'), findsNothing);
+    expect(find.text('规则已保存。'), findsNothing);
   });
 
   testWidgets('VPN startup disables the rule editor', (tester) async {
@@ -575,10 +661,7 @@ void main() {
         await preview(tester, '${width.toInt()}-$scale-home');
       }
 
-      await tester.ensureVisible(find.text('UniVPN 账号'));
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('UniVPN 账号'));
-      await tester.pumpAndSettle();
+      await openUniVpn(tester);
       expect(
         find.text('remote-access.department.enterprise.example.com'),
         findsOneWidget,

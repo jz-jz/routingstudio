@@ -11,8 +11,13 @@ if (!$IsWindows) { throw '正式签名输入使用 Windows 当前用户 DPAPI �
 $repo = (Get-Item -LiteralPath (Split-Path -Parent $PSScriptRoot)).FullName
 $directory = Get-Item -LiteralPath $PrivateDirectory -Force
 if (!$directory.PSIsContainer -or $directory.Name -cne '.private' -or
-    $directory.FullName.StartsWith($repo + '\', [StringComparison]::OrdinalIgnoreCase)) {
-    throw '签名输入必须存于源码目录外的 .private 目录。'
+    ($directory.FullName.StartsWith($repo + '\', [StringComparison]::OrdinalIgnoreCase) -and
+        $directory.FullName -ine (Join-Path $repo '.private'))) {
+    throw '签名输入必须存于项目根部或源码目录外的 .private 目录。'
+}
+if ($directory.FullName -ieq (Join-Path $repo '.private')) {
+    $null = & git -C $repo check-ignore --quiet -- .private/android-release-signing.p12
+    if ($LASTEXITCODE -ne 0) { throw '项目内签名目录必须先被 Git 忽略。' }
 }
 for ($node = $directory; $null -ne $node; $node = $node.Parent) {
     if ($node.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw '签名路径不能经过目录链接。' }
