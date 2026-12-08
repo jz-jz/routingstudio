@@ -167,9 +167,7 @@ internal static class UpdateFiles
         if (!string.Equals(Directory.GetParent(stage)?.FullName, root, StringComparison.OrdinalIgnoreCase) ||
             !Regex.IsMatch(Path.GetFileName(stage), @"\A[a-f0-9]{48}\z"))
             throw new InvalidDataException("更新事务不在受管目录内。");
-        string path = RegularFile(Path.Combine(stage, "plan.json"));
-        var plan = WorkspaceSettings.Read<DesktopUpdatePlan>(path, FileShare.Read | FileShare.Delete)
-            ?? throw new InvalidDataException("更新事务记录为空。");
+        var plan = ReadPlanSnapshot(Path.Combine(stage, "plan.json"));
         if (plan.Stage != stage || plan.Files == null || plan.Files.Length is < 20 or > 2000 ||
             plan.Target == null || plan.PackageHash == null || plan.Nonce == null ||
             !Regex.IsMatch(plan.Nonce, @"\A[A-F0-9]{64}\z") ||
@@ -198,6 +196,28 @@ internal static class UpdateFiles
             if (plan.Backup != expected) throw new InvalidDataException("更新备份路径无效。");
         }
         return plan;
+    }
+
+    internal static DesktopUpdatePlan ReadPlanSnapshot(string path)
+    {
+        // ReplaceFile 的短暂共享冲突或名称切换只重读快照；格式和事务校验不参与重试。
+        var deadline = Stopwatch.StartNew();
+        while (true)
+        {
+            try
+            {
+                var attributes = File.GetAttributes(path);
+                if ((attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0)
+                    throw new InvalidDataException("更新事务记录必须是普通文件。");
+                return WorkspaceSettings.Read<DesktopUpdatePlan>(path, FileShare.Read | FileShare.Delete)
+                    ?? throw new InvalidDataException("更新事务记录为空。");
+            }
+            catch (IOException error) when (deadline.Elapsed < TimeSpan.FromMilliseconds(500) &&
+                (error is FileNotFoundException || (error.HResult & 0xffff) is 32 or 33))
+            {
+                Thread.Sleep(10);
+            }
+        }
     }
 
     internal static async Task WaitForProcess(int pid, long started, TimeSpan timeout)

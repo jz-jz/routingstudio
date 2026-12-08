@@ -184,7 +184,7 @@ internal class AndroidNativeVpnEngine(
                         if (packet.protocol == AndroidTunPacket.UDP) {
                             if (packet.source == v4.local && packet.destination == endpoint.dns &&
                                 packet.destinationPort == 53) {
-                                dns.answer(packet.udpPayload())?.let { writePacket(packet.udpResponse(it)) }
+                                dns.answer(packet.udpPayload(), profile.enableIpv6)?.let { writePacket(packet.udpResponse(it)) }
                             } else {
                                 forwardUdp(packet)
                             }

@@ -195,10 +195,13 @@ jobs:
                   if kind in ("http", "https"):
                       request = self.rfile.readline(512)
                       reject = request == b"CONNECT 10.0.2.2:17286 HTTP/1.1\r\n"
-                      v6 = request.startswith(b"CONNECT [") and request.endswith(b"]:18289 HTTP/1.1\r\n")
+                      ipv6_port = None
                       if kind == "http":
-                          if v6:
+                          if request.startswith(b"CONNECT [") and request.endswith(b"]:18289 HTTP/1.1\r\n"):
                               assert ipaddress.IPv6Address(request.split(b"[", 1)[1].split(b"]", 1)[0].decode()) == ipaddress.IPv6Address("2001:db8::42")
+                              ipv6_port = 18289
+                          elif request == b"CONNECT routingstudio-ipv6.test:18291 HTTP/1.1\r\n":
+                              ipv6_port = 18291
                           else:
                               assert reject or request == b"CONNECT routingstudio-probe.test:18281 HTTP/1.1\r\n"
                       else:
@@ -218,11 +221,11 @@ jobs:
                           print("connect-rejected", flush=True)
                           self.wfile.write(b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n")
                           return
-                      if v6:
-                          # 将固定测试目标映射到 runner 上独立的 IPv6 TCP 服务。
+                      if ipv6_port is not None:
+                          # 区分字面地址与显式 AAAA 用例，让挑战由对应的 IPv6 服务返回。
                           with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as upstream:
                               upstream.settimeout(self.timeout)
-                              upstream.connect(("::1", 18289))
+                              upstream.connect(("::1", ipv6_port))
                               self.wfile.write(b"HTTP/1.1 200 Connection established\r\n\r\n")
                               challenge = self.rfile.read(32)
                               assert len(challenge) == 32
@@ -293,7 +296,8 @@ jobs:
                   server.get_request = get_request
               servers.append(server)
               threading.Thread(target=server.serve_forever, daemon=True).start()
-          for port, kind in [(18289, "ipv6-proxy-server"), (18290, "ipv6-direct-server")]:
+          for port, kind in [(18289, "ipv6-proxy-server"), (18290, "ipv6-direct-server"),
+                             (18291, "ipv6-aaaa-server")]:
               server = Ipv6Server(("::1", port), Peer)
               server.kind = kind
               servers.append(server)
@@ -367,10 +371,12 @@ jobs:
           with open("peer-events", encoding="utf-8") as report:
               events = report.read().splitlines()
           expected = {"baseline": "direct", "direct": "direct", "http": "http", "https": "https",
-                      "ipv6-proxy": "ipv6-proxy-server", "socks5": "socks5", "alternate-owner": "socks5",
+                      "ipv6-proxy": "ipv6-proxy-server", "ipv6-aaaa-proxy": "ipv6-aaaa-server",
+                      "ipv6-aaaa-reenabled": "ipv6-aaaa-server", "socks5": "socks5", "alternate-owner": "socks5",
                       "unselected": "unselected", "direct-udp": "udp",
                       "unselected-udp": "udp", "disconnected": "unselected"}
-          rejected = {"blocked", "blocked-udp", "untrusted-https", "wrong-https-host", "proxy-rejected"}
+          rejected = {"blocked", "blocked-udp", "untrusted-https", "wrong-https-host", "proxy-rejected",
+                      "ipv6-aaaa-disabled"}
           unavailable = re.findall(r"^INSTRUMENTATION_STATUS: ipv6_direct_unavailable=(IO_\w+)",
                                   instrumentation, re.MULTILINE)
           if "ipv6-direct-baseline" in cases:
@@ -389,7 +395,8 @@ jobs:
           for case in rejected:
               assert not any(event.endswith(cases[case]) for event in events), (case, events)
           assert {"untrusted-handshake-rejected", "wrong-host-handshake-rejected", "connect-rejected"} <= set(events), events
-          print("IPv6 proxy: challenge echoed by the runner's AF_INET6 server")
+          print("IPv6 proxy: literal and explicit AAAA challenges echoed by the runner's AF_INET6 servers")
+          print("IPv6 reload: AAAA NODATA when disabled and server echo after re-enabling")
           if "ipv6-direct" in cases:
               print("IPv6 DIRECT TCP and UDP: runner replies and the distinct app UID's rejection verified")
           PY
