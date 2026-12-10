@@ -743,22 +743,39 @@ internal sealed class NativeTestEntry
                     $"(DOMAIN,{ConnectHost}),(DST-PORT,{ConnectPort}))";
                 string stunRule = $"AND,((NETWORK,udp),(IP-CIDR,{stun.Address}/32,no-resolve),(DST-PORT,{StunPort}))";
                 string sshRule = $"AND,((PROCESS-NAME,ssh.exe),(IP-CIDR,{Target4}/32,no-resolve),(DST-PORT,{SshPort}))";
+                var ancestors = NativeProcessTree.Ancestors(Environment.ProcessId);
+                var runnerControl = new[] { "Runner.Worker.exe", "Runner.Listener.exe" }
+                    .Where(name => ancestors.Contains(name, StringComparer.OrdinalIgnoreCase))
+                    .ToHashSet(StringComparer.OrdinalIgnoreCase);
+                if (runnerControl.Count == 0)
+                    throw new IOException("未核验到本次 GitHub runner 的控制进程祖先。");
+                var rules = new JsonArray(parentRule + ",ci-connect", processRule + ",ci-curl", stunRule + ",DIRECT",
+                    sshRule + ",ci-ssh", $"IP-CIDR,{Target4}/32,ci-echo", $"IP-CIDR6,{Target6}/128,ci-echo");
+                foreach (string name in runnerControl)
+                    rules.Add($"AND,((PROCESS-NAME,{name}),(NETWORK,tcp),(DST-PORT,443)),DIRECT");
+                rules.Add("MATCH,REJECT");
+                Console.WriteLine($"[CI CONTROL] Verified runner HTTPS owners: {string.Join(", ", runnerControl)}");
                 var plan = new JsonObject
                 {
                     ["proxies"] = new JsonArray(EchoProxy("ci-echo", physical.Address4, echoPort),
                         EchoProxy("ci-curl", physical.Address4, echoPort),
                         EchoProxy("ci-connect", physical.Address4, echoPort),
                         EchoProxy("ci-ssh", physical.Address4, ssh.ProxyPort)),
-                    ["rules"] = new JsonArray(parentRule + ",ci-connect", processRule + ",ci-curl", stunRule + ",DIRECT",
-                        sshRule + ",ci-ssh",
-                        $"IP-CIDR,{Target4}/32,ci-echo", $"IP-CIDR6,{Target6}/128,ci-echo", "MATCH,REJECT")
+                    ["rules"] = rules
                 };
                 await engine.SubmitAsync(plan.ToJsonString(), validate: false, token);
                 // 代理租约已单独恢复；公网 HTTPS 由生产物理出口直连，无需添加分流规则。
                 NativeEgress.Activate(physical);
                 physicalActive = true;
                 var ownedHttps = new ConcurrentDictionary<NativeNatFlow, byte>();
-                capture = await NativeTunCapture.StartAsync(dll, engine, RouteRawAsync, token,
+                capture = await NativeTunCapture.StartAsync(dll, engine, (packet, request, ct) =>
+                    {
+                        // PROCESS-NAME 也会匹配祖先；测试子进程不得继承 runner 控制出口。
+                        for (int i = 0; i < request.ProcessAncestors.Length; i++)
+                            if (runnerControl.Contains(request.ProcessAncestors[i]))
+                                request.ProcessAncestors[i] = "";
+                        return RouteRawAsync(packet, request, ct);
+                    }, token,
                     openDivert: (tunIndex, ct) => NativeDivertDevice.StartAsync(divertDll, divertDllSha256,
                         divertDriverSha256, tunIndex, ct),
                     isOwnEgress: (flow, interfaceIndex, capturedAt) =>
@@ -909,24 +926,45 @@ internal sealed class NativeTestEntry
 
         internal async Task RunAsync(CancellationToken token)
         {
-            await process.StandardInput.WriteLineAsync("RUN");
-            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
-            deadline.CancelAfter(TimeSpan.FromSeconds(150));
-            string line = await process.StandardOutput.ReadLineAsync(deadline.Token);
-            const string prefix = "SSH_FIXTURE_RESULT ";
-            if (line == null || !line.StartsWith(prefix, StringComparison.Ordinal))
-                throw new IOException("SSH 验收服务未返回连续性结果。");
-            using var document = JsonDocument.Parse(line[prefix.Length..]);
-            var result = document.RootElement;
-            if (!result.GetProperty("Success").GetBoolean() ||
-                result.GetProperty("ObservedIdleSeconds").GetDouble() < 90 ||
-                !result.GetProperty("ChallengeVerified").GetBoolean() ||
-                result.GetProperty("UploadBytesVerified").GetInt32() != 1048576 ||
-                result.GetProperty("DownloadBytesVerified").GetInt32() != 1048576 ||
-                !result.GetProperty("EofVerified").GetBoolean() || result.GetProperty("ExitCode").GetInt32() != 0)
-                throw new IOException("真实 OpenSSH 经 TUN 的空闲、数据校验或退出结果未通过：" +
-                    result.GetProperty("Phase").GetString() + "/" + result.GetProperty("ErrorCode").GetString());
+            string phase = "Control", code = "RunFailed";
+            Console.WriteLine($"[SSH_CAPTURE_RUN_BEGIN] {DateTimeOffset.UtcNow:O}");
+            try
+            {
+                await process.StandardInput.WriteLineAsync("RUN");
+                using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+                deadline.CancelAfter(TimeSpan.FromSeconds(150));
+                string line = await process.StandardOutput.ReadLineAsync(deadline.Token);
+                const string prefix = "SSH_FIXTURE_RESULT ";
+                if (line == null || !line.StartsWith(prefix, StringComparison.Ordinal))
+                {
+                    code = "MissingResult";
+                    throw new IOException("SSH 验收服务未返回连续性结果。");
+                }
+                using var document = JsonDocument.Parse(line[prefix.Length..]);
+                var result = document.RootElement;
+                phase = ReadResultLabel(result, "Phase", "Unknown");
+                code = ReadResultLabel(result, "ErrorCode", "InvalidResult");
+                if (!result.GetProperty("Success").GetBoolean() ||
+                    result.GetProperty("ObservedIdleSeconds").GetDouble() < 90 ||
+                    !result.GetProperty("ChallengeVerified").GetBoolean() ||
+                    result.GetProperty("UploadBytesVerified").GetInt32() != 1048576 ||
+                    result.GetProperty("DownloadBytesVerified").GetInt32() != 1048576 ||
+                    !result.GetProperty("EofVerified").GetBoolean() || result.GetProperty("ExitCode").GetInt32() != 0)
+                    throw new IOException("真实 OpenSSH 经 TUN 的空闲、数据校验或退出结果未通过：" + phase + "/" + code);
+                code = "None";
+            }
+            catch (OperationCanceledException)
+            {
+                code = token.IsCancellationRequested ? "CaptureCancelled" : "ResultTimeout";
+                throw;
+            }
+            finally { Console.WriteLine($"[SSH_CAPTURE_RUN_END] {DateTimeOffset.UtcNow:O} Phase={phase} ErrorCode={code}"); }
         }
+
+        private static string ReadResultLabel(JsonElement result, string field, string fallback) =>
+            result.TryGetProperty(field, out var value) && value.ValueKind == JsonValueKind.String &&
+            value.GetString() is string text &&
+            System.Text.RegularExpressions.Regex.IsMatch(text, @"\A[A-Za-z][A-Za-z0-9]{0,47}\z") ? text : fallback;
 
         public async ValueTask DisposeAsync()
         {
