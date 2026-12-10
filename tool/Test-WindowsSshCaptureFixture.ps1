@@ -128,10 +128,19 @@ try {
     $hostName = if ($SyntheticPort -eq 22) { "$SyntheticHost" } else { "[$SyntheticHost]:$SyntheticPort" }
     Set-Content -LiteralPath $knownHosts -Value "$hostName $hostPublic" -Encoding ascii
 
+    $phase = 'LocateGitBash'
+    $git = (Get-Command git.exe -CommandType Application -TotalCount 1).Source
+    # Git 启动器和 mingw64 下的 Git 本体都报告同一安装目录内的 git-core 路径。
+    $gitExecPath = & $git --exec-path 2>$null
+    if ($LASTEXITCODE -ne 0 -or $gitExecPath -isnot [string] -or
+        $gitExecPath -notmatch '\A(?<root>.+)[/\\]mingw64[/\\]libexec[/\\]git-core[/\\]?\z') {
+        throw [IO.InvalidDataException]::new('Git for Windows exec path is unavailable.')
+    }
+    $bash = Join-Path $Matches['root'] 'bin\bash.exe'
+    if (![IO.File]::Exists($bash)) {
+        throw [IO.FileNotFoundException]::new('Git for Windows Bash is unavailable.')
+    }
     $phase = 'ConfigureShell'
-    $git = (Get-Command git.exe -CommandType Application).Source
-    $bash = Join-Path (Split-Path -Parent (Split-Path -Parent $git)) 'bin\bash.exe'
-    if (![IO.File]::Exists($bash)) { throw 'Git for Windows Bash is unavailable.' }
     $probe = Join-Path $stage 'continuity.sh'
     $wrapper = Join-Path $stage 'continuity.cmd'
     # 与客户端使用相同的探测协议，固定执行该脚本。
