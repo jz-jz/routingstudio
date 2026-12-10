@@ -946,16 +946,20 @@ internal sealed class NativeTestEntry
                 }
                 using var document = JsonDocument.Parse(line[prefix.Length..]);
                 var result = document.RootElement;
-                if (result.GetProperty("ProbeSuccess").GetBoolean())
+                bool clientVerified = result.GetProperty("ProbeSuccess").GetBoolean();
+                string relayClosure = ReadResultLabel(result, "RelayClosure", "Invalid");
+                if (clientVerified)
                     Console.WriteLine($"[SSH_CLIENT_VERIFIED] IdleSeconds={result.GetProperty("ObservedIdleSeconds").GetDouble():F3} " +
                         $"Challenge={result.GetProperty("ChallengeVerified").GetBoolean()} " +
                         $"UploadBytes={result.GetProperty("UploadBytesVerified").GetInt32()} " +
                         $"DownloadBytes={result.GetProperty("DownloadBytesVerified").GetInt32()} " +
-                        $"EOF={result.GetProperty("EofVerified").GetBoolean()} ExitCode={result.GetProperty("ExitCode").GetInt32()}");
+                        $"EOF={result.GetProperty("EofVerified").GetBoolean()} ExitCode={result.GetProperty("ExitCode").GetInt32()} " +
+                        $"RelayClosure={relayClosure}");
                 phase = ReadResultLabel(result, "Phase", "Unknown");
                 code = ReadResultLabel(result, "ErrorCode", "InvalidResult");
                 probeFailed = !result.GetProperty("Success").GetBoolean();
-                if (probeFailed ||
+                if (probeFailed || !clientVerified ||
+                    relayClosure is not ("Complete" or "ServerResetAfterSshComplete") ||
                     result.GetProperty("ObservedIdleSeconds").GetDouble() < 90 ||
                     !result.GetProperty("ChallengeVerified").GetBoolean() ||
                     result.GetProperty("UploadBytesVerified").GetInt32() != 1048576 ||

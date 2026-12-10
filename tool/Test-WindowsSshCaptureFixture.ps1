@@ -241,6 +241,7 @@ public sealed class SshCaptureFixtureRelay : IDisposable
 
     private readonly TcpListener listener;
     private readonly CancellationTokenSource stop = new();
+    private bool acknowledgedBackendReset;
     public int Port => ((IPEndPoint)listener.LocalEndpoint).Port;
     public Task<bool> Completion { get; }
     public Direction Upload { get; } = new();
@@ -328,12 +329,33 @@ public sealed class SshCaptureFixtureRelay : IDisposable
 
     public void Cancel() => stop.Cancel();
 
+    public bool AcknowledgeBackendResetAfterSshComplete(long verifiedUploadBytes, long verifiedDownloadBytes)
+    {
+        // Completion 在两方向均退出、两边 socket 已释放后才结束。只确认这一次已验证会话的读尾复位。
+        if (Completion.Exception is not { InnerExceptions.Count: 1 } failure ||
+            !IsBackendReset(failure.InnerExceptions[0]) || stop.IsCancellationRequested ||
+            Download is not { Stage: "Read", SocketError: "ConnectionReset", NativeErrorCode: 10054 } ||
+            verifiedUploadBytes <= 0 || verifiedDownloadBytes <= 0 ||
+            Upload.Bytes < verifiedUploadBytes || Download.Bytes < verifiedDownloadBytes)
+            return false;
+        // 上传必须已干净结束，或仅因另一方向的复位被取消了等待下一次读。
+        if (Upload is not ({ Stage: "Complete", Eof: true } or
+            { Stage: "Read", ExceptionType: nameof(OperationCanceledException) or nameof(TaskCanceledException) }))
+            return false;
+        acknowledgedBackendReset = true;
+        return true;
+    }
+
+    private static bool IsBackendReset(Exception error) => error.GetBaseException() is
+        SocketException { SocketErrorCode: SocketError.ConnectionReset, NativeErrorCode: 10054 };
+
     public void Dispose()
     {
         stop.Cancel();
         listener.Stop();
         try { Completion.GetAwaiter().GetResult(); }
         catch (OperationCanceledException) { }
+        catch (Exception error) when (acknowledgedBackendReset && IsBackendReset(error)) { }
         finally { stop.Dispose(); }
     }
 }
@@ -358,10 +380,13 @@ public sealed class SshCaptureFixtureRelay : IDisposable
             }
         }
         $probeSuccess = [bool]$result.Success
+        $relayClosure = 'Failed'
         if (!$probeSuccess) { $relay.Cancel() }
         try {
             $relayed = $relay.Completion.WaitAsync([TimeSpan]::FromSeconds(10)).GetAwaiter().GetResult()
-            if ($probeSuccess -and !$relayed) {
+            if ($probeSuccess -and $relayed) {
+                $relayClosure = 'Complete'
+            } elseif ($probeSuccess) {
                 $result.Success = $false
                 $result.Phase = 'FixtureRelay'
                 $result.ErrorCode = 'RelayHandshakeRejected'
@@ -378,6 +403,9 @@ public sealed class SshCaptureFixtureRelay : IDisposable
                     $result.Phase = 'FixtureRelay'
                     $result.ErrorCode = 'RelayCompletionTimeout'
                 }
+            } elseif ($probeSuccess -and $relay.AcknowledgeBackendResetAfterSshComplete(
+                    $result.UploadBytesVerified, $result.DownloadBytesVerified)) {
+                $relayClosure = 'ServerResetAfterSshComplete'
             } elseif ($probeSuccess) {
                 $result.Success = $false
                 $result.Phase = 'FixtureRelay'
@@ -392,6 +420,7 @@ public sealed class SshCaptureFixtureRelay : IDisposable
         }
         $result | Add-Member -NotePropertyMembers @{
             ProbeSuccess = $probeSuccess
+            RelayClosure = $relayClosure
             RelayUpload = $relay.Upload
             RelayDownload = $relay.Download
         }
@@ -411,7 +440,7 @@ public sealed class SshCaptureFixtureRelay : IDisposable
     try {
         if ($relay) { $relay.Dispose() }
     } catch {
-        if (!$failure -and $exitCode -eq 0) {
+        if (!$failure) {
             $failure = 'RelayCleanup'
             $failureType = $_.Exception.GetBaseException().GetType().Name
         }
