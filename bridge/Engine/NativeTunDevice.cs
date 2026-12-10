@@ -360,7 +360,8 @@ internal sealed class NativeTunDevice : IAsyncDisposable
         }
         else if (requestedGuid != Guid.Empty)
         {
-            try { SystemProxyLease.ConfirmTunAdapterRemoved(requestedGuid); }
+            // 无守护器时也要核验并移除关闭句柄后仍存在的本次设备。
+            try { SystemProxyLease.RecoverClosedTunAdapter(requestedGuid, luid); }
             catch (Exception error)
             {
                 AddFailure(ref failure, error);

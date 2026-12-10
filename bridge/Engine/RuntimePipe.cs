@@ -215,7 +215,7 @@ internal static partial class RuntimePipe
     internal sealed class Server : IAsyncDisposable
     {
         private readonly string pipeName;
-        private readonly Func<string, Task<Response>> respond;
+        private readonly Func<string, string, Task<Response>> respond;
         private readonly string applicationRoot;
         private readonly CancellationTokenSource shutdown = new();
         private readonly SemaphoreSlim slots = new(8);
@@ -226,6 +226,9 @@ internal static partial class RuntimePipe
         private int sequence;
 
         internal Server(string workspacePath, Func<string, Task<Response>> respond, string applicationRoot = null)
+            : this(workspacePath, (request, _) => respond(request), applicationRoot) { }
+
+        internal Server(string workspacePath, Func<string, string, Task<Response>> respond, string applicationRoot)
         {
             pipeName = Name(workspacePath);
             this.respond = respond;
@@ -255,9 +258,11 @@ internal static partial class RuntimePipe
                             16384, 16384);
                         await pipe.WaitForConnectionAsync(shutdown.Token).ConfigureAwait(false);
                         using var peer = VerifyPeer(pipe.SafePipeHandle, server: false, applicationRoot);
+                        // --attach 由 Flutter 或维护进程直接创建。保存管道对端的真实父映像，不信任请求自行填写的 PID。
+                        string ownerImage = applicationRoot == null ? null : NativeProcessTree.ParentImage(peer);
                         int id = Interlocked.Increment(ref sequence);
                         clients[id] = pipe;
-                        Task worker = ServeAsync(id, pipe);
+                        Task worker = ServeAsync(id, pipe, ownerImage);
                         workers[id] = worker;
                         _ = worker.ContinueWith(finished => { workers.TryRemove(id, out _); },
                             CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
@@ -283,7 +288,7 @@ internal static partial class RuntimePipe
             catch (IOException) when (shutdown.IsCancellationRequested) { }
         }
 
-        private async Task ServeAsync(int id, NamedPipeServerStream pipe)
+        private async Task ServeAsync(int id, NamedPipeServerStream pipe, string ownerImage)
         {
             bool close = false;
             try
@@ -292,7 +297,7 @@ internal static partial class RuntimePipe
                 var input = new LineReader(pipe, Utf8);
                 while (await input.ReadAsync(shutdown.Token).ConfigureAwait(false) is { } request)
                 {
-                    Response response = await respond(request).WaitAsync(shutdown.Token).ConfigureAwait(false);
+                    Response response = await respond(request, ownerImage).WaitAsync(shutdown.Token).ConfigureAwait(false);
                     close = response.Close;
                     await writer.WriteLineAsync(response.Text.AsMemory(), shutdown.Token).ConfigureAwait(false);
                     if (close) break;

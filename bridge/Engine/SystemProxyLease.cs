@@ -529,8 +529,10 @@ internal sealed partial class SystemProxyLease : IDisposable
         ConfirmTunAdapterRemoved(expected);
     }
 
-    internal static void ConfirmTunAdapterRemoved(Guid requestedGuid) =>
-        ConfirmTunAdapterRemoved(new TunAdapterFingerprint(requestedGuid, WintunInstanceId(requestedGuid), 0));
+    internal static void RecoverClosedTunAdapter(Guid requestedGuid, ulong luid) =>
+        AtRecoveryStage(NetworkRecoveryStage.TunAdapter, () => RecoverTunAdapter(
+            new TunAdapterFingerprint(requestedGuid, WintunInstanceId(requestedGuid), luid),
+            ownerExited: false, tunClosed: true));
 
     static void ConfirmTunAdapterRemoved(TunAdapterFingerprint expected)
     {

@@ -1,14 +1,19 @@
 using System.Diagnostics;
+using System.IO.Pipes;
 using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.Json;
 
 namespace RoutingStudio;
 
 internal sealed partial class DesktopUpdate
 {
     private static readonly HotWindowProcedure HotWindowProc = HotDefWindowProc;
+    private const string CloseFixture = "ROUTINGSTUDIO_TEST_CLOSE_HANDOFF";
 
     internal static int RunHotUiChild(string mode)
     {
+        if (mode == "close-pipe") return RunClosePipeClient();
         const string flutterClass = "FLUTTER_RUNNER_WIN32_WINDOW";
         IntPtr instance = HotGetModuleHandle(null);
         var windowClass = new HotWindowClass
@@ -35,14 +40,35 @@ internal sealed partial class DesktopUpdate
             }
             Console.WriteLine($"READY {overlay.ToInt64()}");
             if (mode == "hung") { Console.ReadLine(); return 0; }
-            _ = Task.Run(() => { Console.ReadLine(); HotPostMessage(window, 0x8001, UIntPtr.Zero, IntPtr.Zero); });
+            Task<int> completion = Task.Run(() =>
+            {
+                int exitCode = 0;
+                if (mode == "close-owner")
+                {
+                    // 由界面进程实际创建连接代理，并显式转发测试命令及回复。
+                    string root = Environment.GetEnvironmentVariable(CloseFixture)!;
+                    using var client = StartHotChild(Path.Combine(root, "bridge", "RoutingBridge.exe"), "close-pipe", root);
+                    Console.WriteLine(client.StandardOutput.ReadLine());
+                    while (Console.ReadLine() is { } request)
+                    {
+                        client.StandardInput.WriteLine(request);
+                        Console.WriteLine(client.StandardOutput.ReadLine());
+                    }
+                    client.StandardInput.Close();
+                    client.WaitForExit();
+                    exitCode = client.ExitCode;
+                }
+                else Console.ReadLine();
+                HotPostMessage(window, 0x8001, UIntPtr.Zero, IntPtr.Zero);
+                return exitCode;
+            });
             while (HotGetMessage(out var message, IntPtr.Zero, 0, 0) > 0)
             {
                 if (message.Message == 0x8001) break;
                 HotTranslateMessage(in message);
                 HotDispatchMessage(in message);
             }
-            return 0;
+            return completion.GetAwaiter().GetResult();
         }
         finally
         {
@@ -133,7 +159,140 @@ internal sealed partial class DesktopUpdate
             }
         }
         await AssertRetiredRuntimeCleanupAsync();
+        await AssertCloseOwnershipAsync(successorExits: false);
+        await AssertCloseOwnershipAsync(successorExits: true);
         Console.WriteLine("PASS 真实 Win32 子进程：隐藏窗口、无响应、确认前退出、可见接管、确认重放，以及置顶浮层下的隐藏拒绝和可见接管");
+    }
+
+    private static Process StartHotChild(string executable, string mode, string root)
+    {
+        var start = new ProcessStartInfo(executable)
+        {
+            UseShellExecute = false, CreateNoWindow = true,
+            RedirectStandardInput = true, RedirectStandardOutput = true
+        };
+        start.ArgumentList.Add("--hot-ui-child");
+        start.ArgumentList.Add(mode);
+        start.Environment[CloseFixture] = root;
+        return Process.Start(start) ?? throw new IOException("关闭权限测试子进程未启动。");
+    }
+
+    private static int RunClosePipeClient()
+    {
+        string root = Environment.GetEnvironmentVariable(CloseFixture)!;
+        using var pipe = new NamedPipeClientStream(".", RuntimePipe.Name(Path.Combine(root, "workspace.json")),
+            PipeDirection.InOut, PipeOptions.CurrentUserOnly);
+        pipe.Connect(5000);
+        using var writer = new StreamWriter(pipe, new UTF8Encoding(false), leaveOpen: true) { AutoFlush = true };
+        using var reader = new StreamReader(pipe, leaveOpen: true);
+        Console.WriteLine("PIPE");
+        while (Console.ReadLine() is { } request)
+        {
+            writer.WriteLine(request);
+            Console.WriteLine(reader.ReadLine() ?? throw new IOException("关闭权限测试管道提前关闭。"));
+        }
+        return 0;
+    }
+
+    private static async Task AssertCloseOwnershipAsync(bool successorExits)
+    {
+        string root = Directory.CreateTempSubdirectory("hot-close-").FullName;
+        string nonce = new('C', 64);
+        string destination = Path.Combine(root, ".runtime", "versions", "3.8.1-" + nonce[..16]);
+        string oldUi = Stage(root, "RoutingStudio.exe");
+        string newUi = Stage(destination, "RoutingStudio.exe");
+        Stage(Path.Combine(root, "bridge"), "RoutingBridge.exe");
+        var update = new DesktopUpdate(root, "3.8.0", automatic: false);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var token = deadline.Token;
+        await using var server = new RuntimePipe.Server(Path.Combine(root, "workspace.json"), (line, ownerImage) =>
+        {
+            using var request = JsonDocument.Parse(line);
+            string error = null;
+            bool close = request.RootElement.GetProperty("command").GetString() == "closeRuntime";
+            if (close)
+            {
+                try { update.RequireRuntimeClose(ownerImage); }
+                catch (InvalidDataException rejected) { error = rejected.Message; }
+            }
+            return Task.FromResult(new RuntimePipe.Response(JsonSerializer.Serialize(new { ownerImage, error }),
+                Close: close && error == null));
+        }, root);
+        using var before = StartHotChild(oldUi, "close-owner", root);
+        using var after = StartHotChild(newUi, "close-owner", root);
+        try
+        {
+            await WaitReady(before);
+            await WaitReady(after);
+            var plan = new DesktopUpdatePlan { Target = root, Version = "3.8.1", Nonce = nonce };
+            update.handoff = new UiHandoff(plan, destination, after, before.Id, () => { },
+                new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
+            update.ConfirmHotUpdate(nonce, after.Id);
+            update.handoff = null;
+            if (update.InstallingHot || update.ReplacedUiProcessId != before.Id)
+                throw new InvalidOperationException("测试未到达已提交但旧界面仍连接的状态。");
+            // 即使请求填写新版 PID，宿主也只能使用真实管道对端的父映像。
+            using var denied = await Close(before, after.Id);
+            if (denied.RootElement.GetProperty("ownerImage").GetString() != oldUi ||
+                denied.RootElement.GetProperty("error").ValueKind != JsonValueKind.String || server.ExitRequested.IsCompleted)
+                throw new InvalidOperationException("被替换界面仍可关闭共享宿主。");
+            if (successorExits)
+            {
+                after.StandardInput.Close();
+                await after.WaitForExitAsync(token);
+                if (after.ExitCode != 0 || update.ReplacedUiProcessId != 0 ||
+                    RuntimeLayout.CurrentDirectory(root) != destination || server.ExitRequested.IsCompleted)
+                    throw new InvalidOperationException("新版退出后应保留已提交版本及仍在运行的旧界面。");
+            }
+            using var accepted = await Close(successorExits ? before : after, after.Id);
+            if (accepted.RootElement.GetProperty("ownerImage").GetString() != (successorExits ? oldUi : newUi) ||
+                accepted.RootElement.GetProperty("error").ValueKind != JsonValueKind.Null)
+                throw new InvalidOperationException("仍在接管的界面不能关闭共享宿主。");
+            await server.ExitRequested.WaitAsync(token);
+        }
+        finally
+        {
+            before.StandardInput.Close();
+            after.StandardInput.Close();
+            foreach (var ui in new[] { before, after })
+            {
+                if (!ui.WaitForExit(2000))
+                {
+                    ui.Kill(entireProcessTree: true);
+                    ui.WaitForExit();
+                }
+            }
+        }
+        if (before.ExitCode != 0 || after.ExitCode != 0)
+            throw new InvalidOperationException("关闭权限测试的界面或连接代理未正常退出。");
+        Console.WriteLine(successorExits
+            ? "PASS 真实命名管道子进程：新版退出后旧界面恢复关闭权限，已提交指针保持新版"
+            : "PASS 真实命名管道子进程：热交接提交后旧界面关闭被拒，新界面获准请求宿主退出");
+
+        static string Stage(string directory, string name)
+        {
+            Directory.CreateDirectory(directory);
+            string executable = Path.Combine(directory, name);
+            File.Copy(Environment.ProcessPath!, executable);
+            string assembly = typeof(DesktopUpdate).Assembly.Location;
+            foreach (string source in new[] { assembly, Path.ChangeExtension(assembly, ".runtimeconfig.json"),
+                Path.ChangeExtension(assembly, ".deps.json") })
+                File.Copy(source, Path.Combine(directory, Path.GetFileName(source)));
+            return executable;
+        }
+
+        async Task WaitReady(Process ui)
+        {
+            if (await ui.StandardOutput.ReadLineAsync(token) != "READY 0" ||
+                await ui.StandardOutput.ReadLineAsync(token) != "PIPE")
+                throw new IOException("关闭权限测试界面及其连接代理未就绪。");
+        }
+
+        async Task<JsonDocument> Close(Process ui, int claimedPid)
+        {
+            await ui.StandardInput.WriteLineAsync(JsonSerializer.Serialize(new { command = "closeRuntime", processId = claimedPid }));
+            return JsonDocument.Parse(await ui.StandardOutput.ReadLineAsync(token) ?? throw new IOException("未收到关闭回复。"));
+        }
     }
 
     private static async Task AssertRetiredRuntimeCleanupAsync()

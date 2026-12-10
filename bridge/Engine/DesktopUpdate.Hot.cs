@@ -25,6 +25,18 @@ internal sealed partial class DesktopUpdate
     internal int ReplacedUiProcessId => ActiveUiProcessId == 0 ? 0 : committedUi.PreviousProcessId;
     internal bool InstallingHot => handoff != null || State.status == "applying";
 
+    internal void RequireRuntimeClose(string ownerImage)
+    {
+        if (InstallingHot) throw new InvalidDataException("新版界面正在确认，请稍后退出。");
+        if (ownerImage == null) throw new InvalidDataException("无法核对退出请求的进程归属。");
+        // 新版仍在接管时，旧界面只能分离连接；若新版退出，仍在运行的旧界面可以正常关闭。
+        if (ActiveUiProcessId != 0 &&
+            string.Equals(Path.GetFileName(ownerImage), "RoutingStudio.exe", StringComparison.OrdinalIgnoreCase) &&
+            !string.Equals(ownerImage, Path.Combine(runtimeDirectory, "RoutingStudio.exe"),
+                StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException("此界面已被替换，请在当前版本界面退出工作台。");
+    }
+
     internal void InstallHot(DesktopWorkspace workspace, int uiProcessId)
     {
         if (Busy || prepared == null || !State.ready)

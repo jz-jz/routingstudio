@@ -112,11 +112,11 @@ async Task<int> Receive()
     return !recovered ? 3 : updateLaunchFailed ? 4 : updateCleanupFailed ? 5 : inputFailed ? 1 : 0;
 }
 
-Task<RuntimePipe.Response> DispatchRuntime(string line)
+Task<RuntimePipe.Response> DispatchRuntime(string line, string ownerImage)
 {
     var completion = new TaskCompletionSource<RuntimePipe.Response>(TaskCreationOptions.RunContinuationsAsynchronously);
     context.Post(_ => Reply(line, (json, close) =>
-        completion.TrySetResult(new RuntimePipe.Response(json, close))), null);
+        completion.TrySetResult(new RuntimePipe.Response(json, close)), ownerImage), null);
     return completion.Task;
 }
 
@@ -149,7 +149,7 @@ async Task CompleteMaintenance()
     finally { maintenanceReady = true; }
 }
 
-void Reply(string line, Action<string, bool> output = null)
+void Reply(string line, Action<string, bool> output = null, string ownerImage = null)
 {
     var previousWriter = replyWriter;
     replyWriter = output ?? ((json, _) => Console.WriteLine(json));
@@ -167,12 +167,13 @@ void Reply(string line, Action<string, bool> output = null)
             case "state": break;
             case "closeRuntime":
                 if (!serving) throw new InvalidDataException("当前工作区不是常驻连接。");
-                if (updates.InstallingHot) throw new InvalidDataException("新版界面正在确认，请稍后退出。");
+                updates.RequireRuntimeClose(ownerImage);
                 _ = CloseRuntime(id, replyWriter);
                 return;
             case "closeRuntimeForRecovery":
                 if (!serving || !workspace.Idle || workspace.RecoveryIssue == null)
                     throw new InvalidDataException("当前不能转交后台恢复，请等待停止完成。");
+                updates.RequireRuntimeClose(ownerImage);
                 // 仅在用户明确选择退出后结束宿主，让原租约监护等待 owner 退出并核验剩余资源。
                 Send(id, null, close: true);
                 return;
