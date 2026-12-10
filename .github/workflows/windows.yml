@@ -247,6 +247,21 @@ jobs:
       - name: Build and inspect the Windows MSI
         shell: pwsh
         run: .\Build-Release.ps1
+      - name: Verify persistent runtime detach, reconnect and final shutdown
+        shell: pwsh
+        run: |
+          $stage = Join-Path (Resolve-Path build).Path ('.tmp/runtime-acceptance-' + [guid]::NewGuid().ToString('N'))
+          try {
+            $null = [IO.Directory]::CreateDirectory($stage)
+            dotnet publish bridge/RoutingBridge.csproj -c Release -r win-x64 --self-contained true `
+              -p:RestoreLockedMode=true -p:UseSharedCompilation=false `
+              "-p:BaseIntermediateOutputPath=$stage/obj/" "-p:BaseOutputPath=$stage/bin/" -o "$stage/bridge"
+            if ($LASTEXITCODE) { throw 'Runtime acceptance publish failed.' }
+            .\tool\Test-WindowsRuntime.ps1 -Bridge "$stage/bridge/RoutingBridge.exe" `
+              -Application build/windows/x64/runner/Release/RoutingStudio.exe
+          } finally {
+            .\tool\Recycle-BuildStage.ps1 -Path $stage
+          }
       - name: Verify the real desktop update package and user file retention
         shell: pwsh
         run: |

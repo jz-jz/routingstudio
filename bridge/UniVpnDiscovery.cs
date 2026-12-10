@@ -4,7 +4,8 @@ using System.Text;
 
 namespace RoutingStudio;
 
-internal sealed record UniVpnGateway(string Host, int Port, string Username = null, string CertificateSha256 = null);
+internal sealed record UniVpnGateway(string Host, int Port, string Username = null, string CertificateSha256 = null,
+    string PolicyId = null);
 internal sealed record UniVpnScan(bool Found, UniVpnGateway[] Gateways, bool Incomplete);
 
 internal static class UniVpnDiscovery

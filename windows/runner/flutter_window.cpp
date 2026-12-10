@@ -7,8 +7,9 @@
 
 #include "flutter/generated_plugin_registrant.h"
 
-FlutterWindow::FlutterWindow(const flutter::DartProject& project)
-    : project_(project) {}
+FlutterWindow::FlutterWindow(const flutter::DartProject& project,
+                             bool update_candidate)
+    : project_(project), update_candidate_(update_candidate) {}
 
 FlutterWindow::~FlutterWindow() {
   Destroy();
@@ -34,10 +35,10 @@ bool FlutterWindow::OnCreate() {
     return false;
   }
   RegisterWindowChromeChannel();
-  tray_.Attach(GetHandle());
+  if (!update_candidate_) tray_.Attach(GetHandle());
 
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
-    this->Show();
+    if (!update_candidate_) this->Show();
   });
 
   // Flutter can complete the first frame before the "show window" callback is
@@ -73,6 +74,19 @@ void FlutterWindow::RegisterWindowChromeChannel() {
              std::unique_ptr<flutter::MethodResult<>> result) {
         const HWND hwnd = GetHandle();
         const auto& method = call.method_name();
+        if (method == "prepareHotUi") {
+          result->Success(flutter::EncodableValue(1));
+          return;
+        }
+        if (method == "showAfterUpdate") {
+          if (update_candidate_) {
+            update_candidate_ = false;
+            tray_.Attach(hwnd);
+          }
+          Show();
+          result->Success();
+          return;
+        }
         if (method == "isMaximized") {
           result->Success(flutter::EncodableValue(IsZoomed(hwnd) != FALSE));
           return;

@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Net;
@@ -26,9 +27,13 @@ internal static class DesktopLifecycleTest
             VerifyQuickRules(context, deadline.Token);
             VerifyStartupCancellation(context, deadline.Token);
             VerifyUnpublishedPacketCancellation(context, deadline.Token);
+            VerifyFreshRecovery(context, deadline.Token);
+            VerifyRecoveryKeepsMessageLoopResponsive(context, deadline.Token);
+            VerifyRepeatedStartStop(context, deadline.Token);
             VerifyStop(context, null, deadline.Token);
             VerifyStop(context, new TimeoutException("测试注入：等待代理恢复超时。"), deadline.Token);
             VerifyStop(context, new IOException("测试注入：恢复代理失败。"), deadline.Token);
+            VerifyStop(context, new NetworkRecoveryException(NetworkRecoveryStage.SystemProxy, "test_unconfirmed"), deadline.Token);
         }
         finally { SynchronizationContext.SetSynchronizationContext(previous); }
     });
@@ -236,10 +241,11 @@ internal static class DesktopLifecycleTest
             if (failure == null) recovery.SetResult();
             else recovery.SetException(failure);
             Pump(context, stop, cancellation);
-            Check(stop.Result == (failure == null), "STOP 成功必须取决于恢复结果");
+            bool blocked = failure is NetworkRecoveryException;
+            Check(stop.Result == !blocked, "STOP 仅在资源恢复未确认时阻止再次启动");
             CheckLoopbackClosed(port, cancellation);
 
-            if (failure == null)
+            if (!blocked)
                 Check(workspace.CanStart && workspace.RecoveryIssue == null, "普通 STOP 后可以重新启动");
             else
             {
@@ -249,17 +255,172 @@ internal static class DesktopLifecycleTest
                 var issue = workspace.RecoveryIssue;
                 workspace.Report("测试：普通状态更新。");
                 Check(workspace.RecoveryIssue == issue && !workspace.CanStart, "普通状态更新不会清掉恢复失败");
+                Pump(context, workspace.RetryRecoveryAsync(), cancellation);
+                Check(workspace.RecoveryIssue == null && workspace.CanStart,
+                    "重试依据已经完成的真实收尾结果恢复可启动状态");
+                Pump(context, workspace.Start(false), cancellation);
+                ConnectLoopback(port, cancellation);
+                Pump(context, workspace.StopRunning(), cancellation);
+                Check(workspace.CanStart && workspace.RecoveryIssue == null, "恢复后实际再次启动并停止本地代理入口");
             }
 
             var close = workspace.CloseAsync();
             Pump(context, close, cancellation);
-            Check(close.Result == (failure == null), "EOF 收尾沿用已确认的恢复结果");
+            Check(close.Result, "EOF 收尾沿用重试后已确认的恢复结果");
         }
         finally
         {
             recovery.TrySetResult();
             Pump(context, workspace.CloseAsync(), cancellation);
         }
+    }
+
+    private static void VerifyFreshRecovery(LoopContext context, CancellationToken cancellation)
+    {
+        using var engine = new ProxyEngine(new ProxyEndpoints(18080, 0, new Dictionary<string, int>()));
+        var accounts = new UniVpnCoordinator();
+        var session = NewCapture(engine, accounts, []);
+        var capture = NewNativeCapture(null, engine, (_, _, _) => Task.FromResult(false), (_, _, _) => false);
+        var worker = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        try
+        {
+            SessionCapture(session) = capture;
+            SetCaptureCompletion(capture, Task.CompletedTask);
+            SetCaptureCleanup(capture, new([], []));
+            SetSessionRecovery(session, new([new(NetworkRecoveryStage.Capture, "old_failure")], []));
+            var retry = session.RetryRecoveryAsync();
+            Pump(context, retry, cancellation);
+            Check(retry.Result.Confirmed, "旧捕获错误由当前完成状态重新核验，不永久复制失败标记");
+
+            SetCaptureCompletion(capture, worker.Task);
+            SetSessionRecovery(session, new([new(NetworkRecoveryStage.Capture, "old_failure")], []));
+            retry = session.RetryRecoveryAsync();
+            Pump(context, retry, cancellation);
+            Check(!retry.Result.Confirmed &&
+                retry.Result.Pending.Any(item => item.Stage == NetworkRecoveryStage.Capture && item.Code == "workers_running"),
+                "捕获任务仍在运行时不能提前宣称恢复");
+
+            worker.SetResult();
+            SetSessionRecovery(session, new([new(NetworkRecoveryStage.SystemProxy, "unverified")], []));
+            retry = session.RetryRecoveryAsync();
+            Pump(context, retry, cancellation);
+            Check(!retry.Result.Confirmed && retry.Result.Pending.Any(item => item.Stage == NetworkRecoveryStage.SystemProxy),
+                "没有原租约核验句柄时不清除未确认的系统资源");
+            var rollback = new CaptureRollbackException(capture, new IOException("startup"), new IOException("cleanup"));
+            Check(ReferenceEquals(rollback.Capture, capture), "启动回滚保留原捕获对象用于恢复，不丢失资源归属");
+
+            var retiring = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            SetCaptureCompletion(capture, retiring.Task);
+            var stop = session.DisposeAsync().AsTask();
+            try
+            {
+                Check(CaptureCancellation(capture).IsCancellationRequested && !stop.IsCompleted,
+                    "停止请求返回前先取消捕获，后台清理不能留下继续向已停止核心提交连接的窗口");
+            }
+            finally { retiring.TrySetResult(); }
+            Pump(context, stop, cancellation);
+        }
+        finally
+        {
+            worker.TrySetResult();
+            SessionCapture(session) = null;
+            CaptureCancellation(capture).Dispose();
+            Pump(context, session.DisposeAsync().AsTask(), cancellation);
+            Pump(context, accounts.DisposeAsync().AsTask(), cancellation);
+        }
+    }
+
+    private static void VerifyRecoveryKeepsMessageLoopResponsive(LoopContext context, CancellationToken cancellation)
+    {
+        using var engine = new ProxyEngine(new ProxyEndpoints(18080, 0, new Dictionary<string, int>()));
+        var accounts = new UniVpnCoordinator();
+        var session = NewCapture(engine, accounts, []);
+        string mutexName = @"Local\RoutingStudio.RecoveryTest." + Guid.NewGuid().ToString("N");
+        using var held = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        using var stop = new EventWaitHandle(false, EventResetMode.ManualReset);
+        using var lease = NewLease(Path.Combine(AppContext.BaseDirectory, Guid.NewGuid() + ".missing"),
+            mutexName, Guid.NewGuid(), stop, null, true);
+        int holderTimedOut = 0;
+        Exception holderFailure = null;
+        var owner = new Thread(() =>
+        {
+            try
+            {
+                using var mutex = new Mutex(false, mutexName);
+                mutex.WaitOne();
+                try
+                {
+                    held.Set();
+                    if (!release.Wait(TimeSpan.FromSeconds(2)))
+                        Interlocked.Exchange(ref holderTimedOut, 1);
+                }
+                finally { mutex.ReleaseMutex(); }
+            }
+            catch (Exception error) { holderFailure = error; held.Set(); }
+        }) { IsBackground = true };
+        owner.Start();
+        try
+        {
+            held.Wait(cancellation);
+            if (holderFailure != null) throw holderFailure;
+            // 原租约没有登记任何系统资源；只用本用例的真实互斥锁制造恢复等待。
+            Disposal(session) = Task.CompletedTask;
+            SessionGuardian(session) = lease;
+            SetSessionRecovery(session, new([new(NetworkRecoveryStage.Watchdog, "waiting")], []));
+            var retry = session.RetryRecoveryAsync();
+            Check(Volatile.Read(ref holderTimedOut) == 0 && !retry.IsCompleted,
+                "恢复等待互斥锁时须立即返回，不能阻塞消息线程到锁等待结束");
+            bool heartbeat = false;
+            context.Post(_ => heartbeat = true, null);
+            context.Queue.Take(cancellation)();
+            Check(heartbeat && !retry.IsCompleted, "恢复期间消息线程仍可处理状态查询");
+            release.Set();
+            Pump(context, retry, cancellation);
+            Check(retry.Result.Confirmed, "互斥锁释放后按原租约完成核验，不保留旧失败");
+        }
+        finally
+        {
+            release.Set();
+            if (!owner.Join(3000)) throw new TimeoutException("测试互斥锁线程未结束。");
+            SessionGuardian(session) = null;
+            Pump(context, session.DisposeAsync().AsTask(), cancellation);
+            Pump(context, accounts.DisposeAsync().AsTask(), cancellation);
+        }
+    }
+
+    private static void VerifyRepeatedStartStop(LoopContext context, CancellationToken cancellation)
+    {
+        var (workspace, port) = CreateManualWorkspace();
+        var elapsed = Stopwatch.StartNew();
+        try
+        {
+            for (int round = 0; round < 12; round++)
+            {
+                Pump(context, workspace.Start(false), cancellation);
+                Check(workspace.Running && workspace.CaptureMode == "manual", "连续启动使用真实 manual 回环入口");
+                var clients = new List<TcpClient>();
+                try
+                {
+                    for (int count = 0; count < 12; count++)
+                    {
+                        var client = new TcpClient();
+                        clients.Add(client);
+                        client.ConnectAsync(IPAddress.Loopback, port, cancellation).AsTask().GetAwaiter().GetResult();
+                    }
+                    Pump(context, workspace.StopRunning(), cancellation);
+                    Check(!workspace.Running && workspace.CanStart && workspace.RecoveryIssue == null,
+                        "带待握手连接停止后端口释放且允许立即重启");
+                    Check(!workspace.Logs.Any(log => log.level == "warning" &&
+                        log.message.Contains("listener_stopped", StringComparison.Ordinal)),
+                        "用户正常停止产生的连接取消不误报为网络故障");
+                    ProxyEngine.CheckPort(port);
+                }
+                finally { foreach (var client in clients) client.Dispose(); }
+            }
+            Console.WriteLine($"PASS 12 次连续 manual 启停，每次 12 条待握手回环连接，总耗时 {elapsed.ElapsedMilliseconds} ms");
+        }
+        finally { Pump(context, workspace.CloseAsync(), cancellation); }
     }
 
     private static async Task CompleteDisposalAsync(SystemCaptureSession capture, Task recovery)
@@ -343,4 +504,23 @@ internal static class DesktopLifecycleTest
     [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "RouteRawAsync")]
     private static extern Task<bool> RouteRawAsync(SystemCaptureSession capture, ReadOnlyMemory<byte> packet,
         ProxyRequest request, CancellationToken cancellation);
+    [UnsafeAccessor(UnsafeAccessorKind.Constructor)]
+    private static extern NativeTunCapture NewNativeCapture(NativeTunDevice device, ProxyEngine engine,
+        Func<ReadOnlyMemory<byte>, ProxyRequest, CancellationToken, Task<bool>> raw,
+        Func<NativeNatFlow, int, long, bool> owned);
+    [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "set_Completion")]
+    private static extern void SetCaptureCompletion(NativeTunCapture capture, Task completion);
+    [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "set_CleanupReport")]
+    private static extern void SetCaptureCleanup(NativeTunCapture capture, NetworkRecoveryReport report);
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "capture")]
+    private static extern ref NativeTunCapture SessionCapture(SystemCaptureSession session);
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "guardian")]
+    private static extern ref SystemProxyLease SessionGuardian(SystemCaptureSession session);
+    [UnsafeAccessor(UnsafeAccessorKind.Constructor)]
+    private static extern SystemProxyLease NewLease(string journalPath, string mutexName, Guid id,
+        EventWaitHandle stop, Process watchdog, bool preparationFailed);
+    [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "set_RecoveryReport")]
+    private static extern void SetSessionRecovery(SystemCaptureSession session, NetworkRecoveryReport report);
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "stopping")]
+    private static extern ref CancellationTokenSource CaptureCancellation(NativeTunCapture capture);
 }

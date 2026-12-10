@@ -26,6 +26,7 @@ class WindowTray {
   NOTIFYICONDATAW IconData() const;
   bool AddIcon();
   bool RefreshIcon();
+  void ShowHideHint();
   void RecoverIfHidden();
   void OpenMenu(POINT position);
 
@@ -36,6 +37,7 @@ class WindowTray {
   UINT taskbar_created_ = 0;
   bool registered_ = false;
   bool hidden_by_tray_ = false;
+  bool hide_hint_shown_ = false;
   bool menu_open_ = false;
   std::optional<bool> running_;
 };

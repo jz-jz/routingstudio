@@ -16,6 +16,36 @@ using System.Threading.Tasks;
 
 namespace RoutingStudio
 {
+    [Flags]
+    internal enum UniVpnCertificateIssue
+    {
+        None = 0, Missing = 1, UntrustedRoot = 2, ChainInvalid = 4, NameMismatch = 8, TimeInvalid = 16, PinMismatch = 32
+    }
+
+    internal sealed class UniVpnCertificateException(UniVpnCertificateIssue issue, Exception cause)
+        : AuthenticationException(Describe(issue), cause)
+    {
+        internal UniVpnCertificateIssue Issue => issue;
+
+        private static string Describe(UniVpnCertificateIssue issue) => issue switch
+        {
+            _ when issue.HasFlag(UniVpnCertificateIssue.PinMismatch) =>
+                "UniVPN 网关证书与已固定的指纹不符。请检查网关，并通过可信渠道重新核对完整 SHA-256 指纹。",
+            _ when issue.HasFlag(UniVpnCertificateIssue.TimeInvalid) =>
+                "UniVPN 网关证书已过期或尚未生效。请核对系统时间，并联系网关管理员更新证书。",
+            _ when issue.HasFlag(UniVpnCertificateIssue.Missing) =>
+                "UniVPN 网关未提供服务器证书，无法确认网关身份。",
+            _ when issue.HasFlag(UniVpnCertificateIssue.UntrustedRoot) &&
+                issue.HasFlag(UniVpnCertificateIssue.NameMismatch) =>
+                "UniVPN 网关证书不受系统信任，且 TLS 服务名不匹配。请检查网关，通过可信渠道核对证书指纹后确认信任。",
+            _ when issue.HasFlag(UniVpnCertificateIssue.UntrustedRoot) =>
+                "UniVPN 网关证书不受系统信任。请检查网关，通过可信渠道核对证书指纹后确认信任。",
+            _ when issue.HasFlag(UniVpnCertificateIssue.NameMismatch) =>
+                "UniVPN TLS 服务名与网关证书不匹配。请检查网关证书及认证设置中的 TLS 服务名。",
+            _ => "UniVPN 网关证书链或吊销状态校验失败。请检查网关证书及当前网络。"
+        };
+    }
+
     internal sealed class UniVpnSession : IAsyncDisposable
     {
         private readonly SslStream _control;
@@ -188,20 +218,42 @@ namespace RoutingStudio
             Socket socket, string tlsServerName, CancellationToken cancellation, string certificateSha256 = null)
         {
             SslStream tls = null;
+            UniVpnCertificateIssue certificateIssue = UniVpnCertificateIssue.None;
             try
             {
                 var peer = (IPEndPoint)socket.RemoteEndPoint;
                 socket.NoDelay = true;
                 byte[] pin = certificateSha256 == null ? null : Convert.FromHexString(certificateSha256);
                 if (pin != null && pin.Length != 32) throw new ArgumentException("UniVPN 证书指纹必须为 SHA-256。");
-                tls = pin == null ? new SslStream(new NetworkStream(socket, ownsSocket: true))
-                    : new SslStream(new NetworkStream(socket, ownsSocket: true), false, (_, certificate, _, _) =>
+                tls = new SslStream(new NetworkStream(socket, ownsSocket: true), false, (_, certificate, chain, errors) =>
                     {
-                        if (certificate == null) return false;
+                        certificateIssue = UniVpnCertificateIssue.None;
+                        if (certificate == null)
+                        {
+                            certificateIssue = UniVpnCertificateIssue.Missing;
+                            return false;
+                        }
                         using var leaf = X509CertificateLoader.LoadCertificate(certificate.GetRawCertData());
                         DateTime now = DateTime.UtcNow;
-                        return now >= leaf.NotBefore.ToUniversalTime() && now <= leaf.NotAfter.ToUniversalTime() &&
-                            CryptographicOperations.FixedTimeEquals(pin, leaf.GetCertHash(HashAlgorithmName.SHA256));
+                        if (now < leaf.NotBefore.ToUniversalTime() || now > leaf.NotAfter.ToUniversalTime())
+                            certificateIssue |= UniVpnCertificateIssue.TimeInvalid;
+                        if (pin != null)
+                        {
+                            if (!CryptographicOperations.FixedTimeEquals(pin, leaf.GetCertHash(HashAlgorithmName.SHA256)))
+                                certificateIssue |= UniVpnCertificateIssue.PinMismatch;
+                        }
+                        else
+                        {
+                            if ((errors & SslPolicyErrors.RemoteCertificateNameMismatch) != 0)
+                                certificateIssue |= UniVpnCertificateIssue.NameMismatch;
+                            if ((errors & SslPolicyErrors.RemoteCertificateChainErrors) != 0)
+                                certificateIssue |= chain != null && chain.ChainStatus.Any(status =>
+                                    (status.Status & (X509ChainStatusFlags.UntrustedRoot | X509ChainStatusFlags.PartialChain)) != 0)
+                                    ? UniVpnCertificateIssue.UntrustedRoot : UniVpnCertificateIssue.ChainInvalid;
+                        }
+                        // 未固定指纹时保持系统校验；固定后仍严格检查指纹和有效期。
+                        return certificateIssue == UniVpnCertificateIssue.None &&
+                            (pin != null || errors == SslPolicyErrors.None);
                     });
                 await tls.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
                 {
@@ -211,12 +263,14 @@ namespace RoutingStudio
                 }, cancellation).ConfigureAwait(false);
                 return (tls, peer);
             }
-            catch
+            catch (Exception error)
             {
                 if (tls != null)
                     tls.Dispose();
                 else
                     socket.Dispose();
+                if (error is AuthenticationException && certificateIssue != UniVpnCertificateIssue.None)
+                    throw new UniVpnCertificateException(certificateIssue, error);
                 throw;
             }
         }

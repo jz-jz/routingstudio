@@ -1,5 +1,6 @@
 using System.Collections.ObjectModel;
 using System.ComponentModel;
+using System.Diagnostics;
 using System.Net.Sockets;
 using System.Net.NetworkInformation;
 using System.Net;
@@ -13,17 +14,18 @@ internal sealed class RuleEntry
     public string Target { get; set; }
     public string Port { get; set; }
     public string Policy { get; set; }
+    public bool Enabled { get; set; } = true;
 }
 
 internal sealed record ExitCheckResult(string entry, string proxyIp, string localIp, string error, string checkedAt,
     string proxySource, string localSource);
 internal sealed record LocalNetworkAddress(string name, string address);
 
-internal sealed class DesktopWorkspace
+internal sealed partial class DesktopWorkspace
 {
     private static readonly TimeSpan MonitorInterval = TimeSpan.FromSeconds(1);
     private static readonly TimeSpan MonitorTimeout = TimeSpan.FromSeconds(3);
-    private const string RecoveryMessage = "网络接管资源的恢复尚未确认。请重新打开应用完成安全恢复后再启动代理。";
+    private const string RecoveryMessage = "网络接管资源尚未确认恢复，请点击「重试恢复」查看处理结果。";
     private readonly WorkspaceSettings settings;
     private readonly UniVpnCoordinator uniVpn = new();
     private readonly Dictionary<(string Host, int Port), UniVpnServerIdentity> uniVpnServers = new();
@@ -40,6 +42,8 @@ internal sealed class DesktopWorkspace
     private Task<bool> stopTask = Task.FromResult(true);
     private Task<bool> closeTask;
     private AggregateException recoveryFailure;
+    private readonly List<SystemCaptureSession> recoverySessions = new();
+    internal IReadOnlyList<NetworkRecoveryDiagnostic> RecoveryDetails { get; private set; } = [];
     private bool recovering;
     private bool closing;
     private bool stopping;
@@ -55,7 +59,7 @@ internal sealed class DesktopWorkspace
 
     internal Profile Profile { get; private set; }
     internal string ProfileIssue => profileNeedsConfirmation
-        ? "原 Clash 配置在上次确认后已变化。请重新预览并确认导入。" : Profile?.RuntimeIssue;
+        ? "原 Clash 配置在上次确认后已变化。请重新预览并确认导入。" : ProfileIssueWithOverrides;
     internal string ClashSubscriptionName => Profile == null ? null : settings.ClashSubscriptionName;
     internal string CoreName => "RoutingStudio 自研核心";
     internal string CaptureMode => settings.CaptureMode;
@@ -78,10 +82,11 @@ internal sealed class DesktopWorkspace
         }
     internal string RulesPath { get; private set; }
     internal string RulesRestoreIssue { get; private set; }
-    internal string RecoveryIssue => recoveryFailure == null ? null : RecoveryMessage;
+    internal string RecoveryIssue => recoveryFailure == null ? null : RecoveryDetails.Count == 0 ? RecoveryMessage :
+        new NetworkRecoveryReport(RecoveryDetails, []).RecoveryMessage + " 请点击「重试恢复」。";
     internal bool Dirty { get; private set; }
     internal bool PolicySelectionDirty => pendingPolicyChoices.Count != 0;
-    internal bool PendingChanges => Running && (runtimePending || Dirty || PolicySelectionDirty);
+    internal bool PendingChanges => Running && (runtimePending || RuleChangesDirty || PolicySelectionDirty);
     internal PolicyGroupState[] PolicyGroups
     {
         get
@@ -97,6 +102,7 @@ internal sealed class DesktopWorkspace
     internal bool CheckingExit => exitCancellation != null;
     internal ExitCheckResult ExitCheck { get; private set; }
     internal LocalNetworkAddress[] LocalAddresses { get; private set; } = [];
+    internal LocalNetworkAddress[] LocalMachineAddresses { get; private set; } = [];
     internal string LocalNetworkIssue { get; private set; }
     internal ActiveConnection[] ActiveConnections { get; private set; } = [];
     internal string ConnectionsIssue { get; private set; }
@@ -151,7 +157,17 @@ internal sealed class DesktopWorkspace
         UniVpnGateway gateway = SavedUniVpn(index);
         var key = (gateway.Host, gateway.Port);
         if (!uniVpnServerChecks.Add(key)) return;
-        try { uniVpnServers[key] = await UniVpnServerProbe.InspectAsync(gateway, shutdown.Token); }
+        try
+        {
+            var identity = await UniVpnServerProbe.InspectAsync(gateway, shutdown.Token);
+            uniVpnServers[key] = identity;
+            // 身份恢复与无账号协议探测分开判断，认证域不同不能继续锁住已修复的证书状态。
+            if (gateway.CertificateSha256 == null ? identity.certificateTrusted :
+                string.Equals(gateway.CertificateSha256, identity.certificateSha256, StringComparison.OrdinalIgnoreCase) &&
+                DateTime.UtcNow >= DateTime.Parse(identity.validFrom, null, System.Globalization.DateTimeStyles.RoundtripKind) &&
+                DateTime.UtcNow <= DateTime.Parse(identity.validTo, null, System.Globalization.DateTimeStyles.RoundtripKind))
+                uniVpn.ClearCertificateFailure(gateway);
+        }
         catch (OperationCanceledException) when (shutdown.IsCancellationRequested) { }
         finally
         {
@@ -174,6 +190,7 @@ internal sealed class DesktopWorkspace
         gateways[index] = gateway with { CertificateSha256 = sha256 };
         settings.SaveUniVpn(gateways, UniVpnAutoImport);
         Profile?.SetUniVpn(gateways);
+        uniVpn.ClearCertificateFailure(gateway);
     }
 
     internal void SubmitUniVpnOtp(int index, string code) => uniVpn.SubmitOtp(SavedUniVpn(index), code);
@@ -189,7 +206,13 @@ internal sealed class DesktopWorkspace
             throw new InvalidDataException("该 UniVPN 站点已不存在，请重新打开列表。");
         if (uniVpn.GetState(gateways[index]).status is "armed" or "connecting" or "waitingOtp" or "authenticated" or "disconnecting")
             throw new InvalidDataException("请先断开此 UniVPN 账号，再修改用户名。");
-        gateways[index] = gateways[index] with { Username = username.Length == 0 ? null : username };
+        var gateway = gateways[index];
+        gateways[index] = gateway with
+        {
+            Username = username.Length == 0 ? null : username,
+            // 补填或更改用户名不能让已经保存的规则、默认出口和别名失去引用。
+            PolicyId = gateway.PolicyId ?? RoutingStudio.Profile.UniVpnPolicyId(gateway)
+        };
         settings.SaveUniVpn(gateways, UniVpnAutoImport, false);
         Profile?.SetUniVpn(gateways);
         runtimePending = Running;
@@ -240,7 +263,9 @@ internal sealed class DesktopWorkspace
 
     internal void BeginRecoveryCheck()
     {
+        if (recovering) return;
         recovering = true;
+        State = "正在检查网络恢复";
         recoveryCheck = ConfirmPreviousRecoveryAsync();
     }
 
@@ -251,8 +276,50 @@ internal sealed class DesktopWorkspace
         var cleanup = new NetworkCleanup();
         await cleanup.TryAsync(() => Task.Run(() => SystemProxyLease.RecoverPrevious(recoveryDirectory)));
         RecordRecoveryFailure(cleanup);
+        State = RecoveryIssue == null ? "已停止" : "恢复未确认";
         recovering = false;
         Changed?.Invoke();
+    }
+
+    internal Task RetryRecoveryAsync()
+    {
+        if (!Idle) throw new InvalidDataException("请等待当前操作结束后再恢复网络。");
+        recovering = true;
+        State = "正在恢复网络";
+        return recoveryCheck = RetryRecoveryCoreAsync();
+    }
+
+    private async Task RetryRecoveryCoreAsync()
+    {
+        // IPC 先返回恢复中的状态，资源核验不在命令分发栈上同步等待。
+        await Task.Yield();
+        var cleanup = new NetworkCleanup();
+        var elapsed = Stopwatch.StartNew();
+        try
+        {
+            foreach (var session in recoverySessions.ToArray())
+            {
+                try
+                {
+                    var report = await session.RetryRecoveryAsync();
+                    if (report.Confirmed) recoverySessions.Remove(session);
+                    else cleanup.Add(new NetworkRecoveryException(report));
+                }
+                catch (Exception error) { cleanup.Add(new NetworkRecoveryException(new(
+                    [NetworkRecoveryDiagnostic.FromException(NetworkRecoveryStage.Capture, error)], []))); }
+            }
+            if (recoverySessions.Count == 0)
+                await cleanup.TryAsync(() => Task.Run(() => SystemProxyLease.RecoverPrevious(recoveryDirectory)));
+            recoveryFailure = null;
+            RecoveryDetails = [];
+            RecordRecoveryFailure(cleanup);
+            State = RecoveryIssue == null ? "已停止" : "恢复未确认";
+            if (RecoveryIssue == null) Report("网络恢复已确认，可以重新启动代理。");
+            else Report(RecoveryIssue, true);
+            Log(RecoveryIssue == null ? "info" : "warning", "网络恢复",
+                $"本次核验耗时 {elapsed.ElapsedMilliseconds} ms，{(RecoveryIssue == null ? "已确认恢复" : "仍有资源待确认")}。");
+        }
+        finally { recovering = false; Changed?.Invoke(); }
     }
 
     internal void Poll()
@@ -335,20 +402,27 @@ internal sealed class DesktopWorkspace
     }
 
     internal void ApplyProfile(Profile profile, bool reset, string subscriptionName = null,
-        IReadOnlyDictionary<string, string> importedChoices = null)
+        IReadOnlyDictionary<string, string> importedChoices = null, string subscriptionUid = null)
     {
+        // Clash 导入结果只包含原配置出口；当前工作区的 UniVPN 账号仍需作为可选出口参与规则校验。
+        profile.SetUniVpn(UniVpnGateways);
+        InvalidateApplicationRoutes();
         runtimePending = Running;
         Profile = profile;
         pendingPolicyChoices.Clear();
+        pendingDisabledImportedRules = null;
+        importedRulesRevision = Guid.NewGuid().ToString("N");
         settings.ImportPolicyChoices(profile.ContentFingerprint, importedChoices);
         profileNeedsConfirmation = false;
         Validated = false;
         settings.ProfilePath = profile.FilePath;
         settings.ProfileFingerprint = profile.ContentFingerprint;
         settings.ClashSubscriptionName = subscriptionName;
+        settings.ClashSubscriptionUid = subscriptionUid;
         if (reset)
             ReplaceRules(Array.Empty<RouteRule>(), null);
-        Report(profile.RuntimeIssue ?? "已导入配置。", profile.RuntimeIssue != null);
+        var issue = ProfileIssue;
+        Report(issue ?? "已导入配置。", issue != null);
         Remember();
     }
 
@@ -392,11 +466,12 @@ internal sealed class DesktopWorkspace
         {
             RuleEntry[] entries = WorkspaceSettings.Read<RuleEntry[]>(path);
             if (entries == null || entries.Any(entry => entry == null || entry.Target == null ||
-                entry.Port == null || !Profile.Policies.Contains(entry.Policy)))
+                entry.Port == null || (entry.Enabled && !Profile.Policies.Contains(entry.Policy))))
                 throw new InvalidDataException("规则文件无效，或引用了当前配置缺少的出口。");
-            return entries.Select(entry => new RouteRule(entry.Kind, entry.Target, entry.Port, entry.Policy)).ToArray();
+            return entries.Select(entry => new RouteRule(entry.Kind, entry.Target, entry.Port, entry.Policy, entry.Enabled)).ToArray();
         }
         catch (InvalidDataException error) { Report(error.Message, true); }
+        catch (ArgumentException error) { Report(error.Message, true); }
         catch (Exception error) when (IsFileError(error)) { Report("无法读取规则文件。请检查文件位置、权限和编码。", true); }
         return null;
     }
@@ -441,6 +516,7 @@ internal sealed class DesktopWorkspace
 
     internal void MarkEdited()
     {
+        InvalidateApplicationRoutes();
         Dirty = true;
         runtimePending = Running;
         Validated = false;
@@ -461,13 +537,13 @@ internal sealed class DesktopWorkspace
                 return false;
             WorkspaceSettings.Write(path, Rules.Select(rule => new RuleEntry
             {
-                Kind = rule.Kind, Target = rule.Target, Port = rule.Port, Policy = rule.Policy
+                Kind = rule.Kind, Target = rule.Target, Port = rule.Port, Policy = rule.Policy, Enabled = rule.Enabled
             }).ToArray());
             RulesPath = settings.RulesPath = path;
-            if (!SavePolicySelections()) return false;
+            if (!SaveRoutingSelections()) return false;
+            settings.Save();
             Dirty = false;
             Report("规则已保存。");
-            Remember();
             return true;
         }
         catch (Exception error) when (IsFileError(error)) { Report("保存失败。请检查目标目录是否可写。", true); }
@@ -481,7 +557,7 @@ internal sealed class DesktopWorkspace
             path = Path.GetFullPath(path);
             if (!IndependentPath(path, true))
                 return false;
-            WorkspaceSettings.WriteText(path, RoutingStudio.Profile.Export(Rules));
+            WorkspaceSettings.WriteText(path, Profile.ExportWithOverrides(Rules, DisabledImportedRules));
             Report("已导出 Clash 脚本。");
             return true;
         }
@@ -526,9 +602,7 @@ internal sealed class DesktopWorkspace
         if (!engine.EndpointsKnown)
             throw new InvalidDataException("无法确认当前运行配置，请先停止代理，再重新启动。");
         runtimePending = true;
-        if (Dirty && !SaveRules(RulesPath ?? settings.DefaultRulesPath))
-            return Task.CompletedTask;
-        if (!SavePolicySelections())
+        if (!SavePendingRules())
             return Task.CompletedTask;
         pending = ReloadCore();
         return pending;
@@ -536,6 +610,7 @@ internal sealed class DesktopWorkspace
 
     private async Task ReloadCore()
     {
+        InvalidateApplicationRoutes();
         using var cancellation = new CancellationTokenSource();
         operation = cancellation;
         State = "正在热更新";
@@ -549,7 +624,7 @@ internal sealed class DesktopWorkspace
                 ProxyEngine.CheckPort(port);
             var profile = Profile;
             string configuration = await profile.RuntimeConfigAsync(rules, endpoints, cancellation.Token,
-                settings.PolicyChoices(profile.ContentFingerprint), settings.EnableIpv6);
+                settings.PolicyChoices(profile.ContentFingerprint), settings.EnableIpv6, DisabledImportedRules);
             using (var validation = new ProxyEngine(endpoints))
             {
                 if (!await validation.SubmitAsync(configuration, true, cancellation.Token))
@@ -645,19 +720,21 @@ internal sealed class DesktopWorkspace
     {
         try
         {
-            LocalAddresses = NetworkInterface.GetAllNetworkInterfaces()
+            LocalMachineAddresses = NetworkInterface.GetAllNetworkInterfaces()
                 .Where(network => network.OperationalStatus == OperationalStatus.Up &&
                     network.NetworkInterfaceType != NetworkInterfaceType.Loopback)
                 .SelectMany(network => network.GetIPProperties().UnicastAddresses
-                    .Where(item => !IPAddress.IsLoopback(item.Address) && !item.Address.IsIPv6LinkLocal &&
+                    .Where(item => !IPAddress.IsLoopback(item.Address) &&
                         item.Address.AddressFamily is AddressFamily.InterNetwork or AddressFamily.InterNetworkV6)
                     .Select(item => new LocalNetworkAddress(network.Name, item.Address.ToString())))
                 .ToArray();
+            LocalAddresses = LocalMachineAddresses.Where(item => !IPAddress.Parse(item.address).IsIPv6LinkLocal).ToArray();
             LocalNetworkIssue = null;
         }
         catch (NetworkInformationException)
         {
             LocalAddresses = [];
+            LocalMachineAddresses = [];
             LocalNetworkIssue = "系统未能读取本机网络接口。";
         }
     }
@@ -669,7 +746,7 @@ internal sealed class DesktopWorkspace
         if (recovering) throw new InvalidDataException("正在检查上一次系统代理是否已恢复。");
         if (CanStart)
         {
-            if (!check && !(Dirty ? SaveRules(RulesPath ?? settings.DefaultRulesPath) : SavePolicySelections()))
+            if (!check && !SavePendingRules())
                 return Task.CompletedTask;
             pending = RunCore(check);
         }
@@ -678,6 +755,8 @@ internal sealed class DesktopWorkspace
 
     private async Task RunCore(bool check)
     {
+        InvalidateApplicationRoutes();
+        var elapsed = Stopwatch.StartNew();
         using var cancellation = new CancellationTokenSource();
         operation = cancellation;
         Validated = false;
@@ -691,8 +770,15 @@ internal sealed class DesktopWorkspace
             bool useTun = !check && CaptureMode == "tun";
             candidate = await Task.Run(() => LaunchCore(rules, check, cancellation.Token));
             if (useTun)
+            {
+                var progress = new Progress<CaptureStartupStage>(stage =>
+                {
+                    if (ReferenceEquals(operation, cancellation) && !cancellation.IsCancellationRequested && !stopping)
+                        Report($"正在{CaptureStartupException.StageLabel(stage)}。");
+                });
                 candidateCapture = await Task.Run(() => SystemCaptureSession.StartAsync(candidate, uniVpn,
-                    UniVpnGateways, recoveryDirectory, cancellation.Token), cancellation.Token);
+                    UniVpnGateways, recoveryDirectory, cancellation.Token, progress), cancellation.Token);
+            }
             cancellation.Token.ThrowIfCancellationRequested();
             State = check ? "已停止" : "运行中";
             Validated = check;
@@ -719,6 +805,7 @@ internal sealed class DesktopWorkspace
             Report(check ? "自研核心已完成配置校验。" : useTun
                 ? "系统流量接入已通过双向自检，新连接按当前规则分流。"
                 : "仅本地代理入口已运行；此高级模式不会接管系统流量。");
+            Log("info", "代理启停", $"{(check ? "校验" : "启动")}完成，耗时 {elapsed.ElapsedMilliseconds} ms。");
             if (!check && settings.ProfileFingerprint == null)
             {
                 // 旧工作区没有指纹，以首次成功启动所使用的配置建立基线。
@@ -732,7 +819,11 @@ internal sealed class DesktopWorkspace
             engine = null;
             capture = null;
             var cleanup = new NetworkCleanup();
-            if (error is AggregateException) cleanup.Add(error);
+            if (error is CaptureStartupRecoveryException startupRecovery)
+            {
+                recoverySessions.Add(startupRecovery.Session);
+                cleanup.Add(new NetworkRecoveryException(startupRecovery.Report));
+            }
             await ReleaseRuntimeAsync(candidateCapture, candidate, cleanup);
             await cleanup.TryAsync(() => captureObserver);
             captureObserver = Task.CompletedTask;
@@ -784,9 +875,10 @@ internal sealed class DesktopWorkspace
         }
         var profile = Profile;
         string configuration = await profile.RuntimeConfigAsync(rules, endpoints, cancellation,
-                settings.PolicyChoices(profile.ContentFingerprint), settings.EnableIpv6).ConfigureAwait(false);
+                settings.PolicyChoices(profile.ContentFingerprint), settings.EnableIpv6, DisabledImportedRules).ConfigureAwait(false);
         cancellation.ThrowIfCancellationRequested();
         var candidate = new ProxyEngine(endpoints);
+        candidate.UseCoreAssembly(coreAssemblyPath);
         try
         {
             if (!await candidate.SubmitAsync(configuration, check, cancellation).ConfigureAwait(false) ||
@@ -853,6 +945,7 @@ internal sealed class DesktopWorkspace
 
     private async Task<bool> FinishStop(string reason, bool warning)
     {
+        var elapsed = Stopwatch.StartNew();
         // 先让 IPC 返回“正在停止”，不会在消息线程等待互斥锁或监护进程。
         await Task.Yield();
         var cleanup = new NetworkCleanup();
@@ -876,24 +969,44 @@ internal sealed class DesktopWorkspace
         RecordRecoveryFailure(cleanup);
         stopping = false;
         ReportStopped(reason, warning);
+        Log(RecoveryIssue == null ? "info" : "warning", "代理启停",
+            $"停止{(RecoveryIssue == null ? "完成" : "后恢复待确认")}，耗时 {elapsed.ElapsedMilliseconds} ms。");
         return RecoveryIssue == null;
     }
 
     private async Task ReleaseRuntimeAsync(SystemCaptureSession closingCapture, ProxyEngine closingEngine,
         NetworkCleanup cleanup, bool log = true)
     {
-        if (closingCapture != null)
-        {
-            await cleanup.TryAsync(() => closingCapture.DisposeAsync().AsTask());
-            cleanup.Try(() =>
-            {
-                while (closingCapture.TryReadLog(out RuntimeLog entry)) AppendLog(entry);
-            });
-        }
+        // 捕获先同步接收取消信号，之后与核心并行收尾，避免停止过程中继续提交新流。
+        Task captureStop = closingCapture == null ? Task.CompletedTask : ReleaseCaptureAsync(closingCapture, cleanup);
+        // 及时取消入口与透明转发，避免捕获收尾等待仍在拨号或认证的旧连接。
+        Task<bool> engineStop = closingEngine == null ? Task.FromResult(true) :
+            cleanup.TryAsync(closingEngine.StopProcessAsync);
+        await captureStop;
         if (closingEngine == null) return;
-        await cleanup.TryAsync(closingEngine.StopProcessAsync);
+        await engineStop;
         if (log) cleanup.Try(() => DrainConnections(closingEngine, int.MaxValue));
         await cleanup.TryAsync(() => Task.Run(closingEngine.Dispose));
+    }
+
+    private async Task ReleaseCaptureAsync(SystemCaptureSession closingCapture, NetworkCleanup cleanup)
+    {
+        try { await closingCapture.DisposeAsync(); }
+        catch (Exception error)
+        {
+            var report = error is NetworkRecoveryException recovery ? recovery.Report : closingCapture.RecoveryReport ??
+                new([NetworkRecoveryDiagnostic.FromException(NetworkRecoveryStage.Capture, error)], []);
+            if (report.Confirmed) cleanup.Add(error);
+            else
+            {
+                if (!recoverySessions.Contains(closingCapture)) recoverySessions.Add(closingCapture);
+                cleanup.Add(new AggregateException(error, new NetworkRecoveryException(report)));
+            }
+        }
+        cleanup.Try(() =>
+        {
+            while (closingCapture.TryReadLog(out RuntimeLog entry)) AppendLog(entry);
+        });
     }
 
     private void DrainConnections() => DrainConnections(engine, 64);
@@ -913,15 +1026,26 @@ internal sealed class DesktopWorkspace
     private void RecordRecoveryFailure(NetworkCleanup cleanup)
     {
         if (!cleanup.Failed) return;
-        bool first = recoveryFailure == null;
-        if (!first) cleanup.Add(recoveryFailure);
+        var diagnostics = cleanup.ToException("").Flatten().InnerExceptions.OfType<NetworkRecoveryException>()
+            .SelectMany(error => error.Report.Pending).Distinct().ToArray();
+        if (diagnostics.Length == 0)
+        {
+            // 监控、探测或会话故障不等于网卡、代理或防火墙尚未恢复。
+            foreach (var error in cleanup.Failures)
+                Log("warning", "运行收尾", NetworkRecoveryDiagnostic.FromException(NetworkRecoveryStage.Capture, error).Message);
+            return;
+        }
+        if (recoveryFailure != null) cleanup.Add(recoveryFailure);
         recoveryFailure = cleanup.ToException(RecoveryMessage);
+        RecoveryDetails = RecoveryDetails.Concat(diagnostics).Distinct().ToArray();
         if (!Running && !stopping) State = "恢复未确认";
-        if (first) Report(RecoveryMessage, true);
+        Message = RecoveryIssue;
+        Warning = true;
     }
 
     private void ReportStopped(string reason, bool warning)
     {
+        InvalidateApplicationRoutes();
         State = stopping ? "正在停止" : RecoveryIssue == null ? "已停止" : "恢复未确认";
         runtimePending = false;
         ExitCheck = null;

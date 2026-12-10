@@ -39,12 +39,12 @@ internal static partial class NativeEgress
         await RejectAsync<InvalidDataException>(() => Task.FromResult(ReadDnsQuestion(query[..^1])), "short question");
         await RejectAsync<InvalidDataException>(() => Task.FromResult(ReadDnsQuestion(new byte[65536])), "oversize query");
 
-        using var listener = new TcpListener(IPAddress.Loopback, 0);
-        listener.Start();
+        var pair = BindDnsPair(IPAddress.Loopback);
+        using var listener = pair.Tcp;
+        using var udp = pair.Udp;
         var endpoint = (IPEndPoint)listener.LocalEndpoint;
-        using var udp = new UdpClient(endpoint);
         var server = ServeTruncatedAsync(udp, listener, cancellation);
-        var answer = await ExchangeDnsAsync(query, question, endpoint, null, cancellation);
+        var answer = await ExchangeDnsAsync(query, question, endpoint, null, preferTcp: false, cancellation);
         await server;
         Check(Read16(answer, 0) == 0x1234 && Read16(query, 0) == 0x1234, "transaction ID restored without changing caller buffer");
         var addresses = ReadAddressAnswers(answer, question, out string alias);
@@ -58,12 +58,12 @@ internal static partial class NativeEgress
             Write16(r6, 0, Read16(request, 0));
             return r6;
         }, cancellation);
-        var answer6 = await ExchangeDnsAsync(query6, q6, endpoint, null, cancellation);
+        var answer6 = await ExchangeDnsAsync(query6, q6, endpoint, null, preferTcp: false, cancellation);
         await udpServer;
         Check(ReadAddressAnswers(answer6, q6, out _).Single().Equals(IPAddress.Parse("2001:db8::42")), "UDP AAAA");
 
         var negativeServer = ServeReplyAsync(udp, request => Reply(request, 0x83), cancellation);
-        var negative = await ExchangeDnsAsync(query, question, endpoint, null, cancellation);
+        var negative = await ExchangeDnsAsync(query, question, endpoint, null, preferTcp: false, cancellation);
         await negativeServer;
         Check((negative[3] & 15) == 3 && ReadAddressAnswers(negative, question, out _).Length == 0, "NXDOMAIN preserved");
         var unrelated = Reply(BuildQuery(new DnsQuestion("unrelated.example", A, Internet)), 0x80);
@@ -76,15 +76,21 @@ internal static partial class NativeEgress
         await RejectAsync<InvalidDataException>(() => Task.FromResult(ReadAddressAnswers(answer[..^1], question, out _)), "short record");
 
         var dropped = udp.ReceiveAsync(cancellation).AsTask();
-        await RejectAsync<TimeoutException>(() => ExchangeDnsAsync(query, question, endpoint, null, cancellation), "DNS peer timeout");
+        var timeout = await RejectAsync<TimeoutException>(
+            () => ExchangeDnsAsync(query, question, endpoint, null, preferTcp: false, cancellation), "DNS peer timeout");
         await dropped;
+        Check(!listener.Pending(), "UDP timeout does not retry over TCP");
+        Check(GetDnsAttempt(timeout) is { Transport: "UDP", ElapsedMilliseconds: > 0 } details &&
+            details.Server.Equals(endpoint), "UDP timeout identifies actual upstream and attempt duration");
         using var cancelled = new CancellationTokenSource();
         var nextRequest = udp.ReceiveAsync(cancellation).AsTask();
-        var interrupted = ExchangeDnsAsync(query, question, endpoint, null, cancelled.Token);
+        var interrupted = ExchangeDnsAsync(query, question, endpoint, null, preferTcp: false, cancelled.Token);
         await nextRequest;
         cancelled.Cancel();
         await RejectAsync<OperationCanceledException>(() => interrupted, "caller cancellation");
-        await RejectAsync<InvalidOperationException>(() => QueryDnsAsync(query, null, cancellation), "DNS forwarder requires active binding");
+        await RejectAsync<InvalidOperationException>(() => QueryDnsAsync(query, null, preferTcp: true, cancellation),
+            "DNS forwarder requires active binding");
+        await CheckTcpOnlyDnsAsync(query, question, cancellation);
 
         using var connected = await ConnectAsync("127.0.0.1", endpoint.Port, false, cancellation);
         using var accepted = await listener.AcceptSocketAsync(cancellation);
@@ -94,7 +100,7 @@ internal static partial class NativeEgress
             "ordinary socket without a physical binding is not registered");
         await RejectAsync<SocketException>(() => ConnectAsync("::1", endpoint.Port, false, cancellation), "IPv6 disabled");
         await RejectAsync<ArgumentOutOfRangeException>(() => ConnectAsync("127.0.0.1", 0, false, cancellation), "invalid port");
-        Console.WriteLine("PASS: loopback TCP, DNS UDP/TCP fallback, ID/name/type checks, A/AAAA/CNAME, NXDOMAIN, malformed packets, timeout and cancellation");
+        Console.WriteLine("PASS: loopback TCP, direct TCP DNS without UDP, DNS UDP/TCP fallback, ID/name/type checks, A/AAAA/CNAME, NXDOMAIN, malformed packets, timeout and cancellation");
 
         if (OperatingSystem.IsWindows())
         {
@@ -102,6 +108,31 @@ internal static partial class NativeEgress
             if (Socket.OSSupportsIPv6) await CheckBoundLoopbackAsync(AddressFamily.InterNetworkV6, cancellation);
             Console.WriteLine("PASS: Winsock binding and exact live egress registration for TCP, UDP and DNS on loopback");
         }
+    }
+
+    static async Task CheckTcpOnlyDnsAsync(byte[] query, DnsQuestion question, CancellationToken cancellation)
+    {
+        var pair = BindDnsPair(IPAddress.Loopback);
+        using var listener = pair.Tcp;
+        using var udp = pair.Udp;
+        var endpoint = (IPEndPoint)listener.LocalEndpoint;
+        var responder = ServeTcpReplyAsync(listener, cancellation);
+        var answer = await ExchangeDnsAsync(query, question, endpoint, null, preferTcp: true, cancellation);
+        await responder;
+        Check(Read16(answer, 0) == 0x1234 && Read16(query, 0) == 0x1234 &&
+            ReadDnsQuestion(query) == question &&
+            ReadAddressAnswers(answer, question, out _).Single().Equals(IPAddress.Parse("192.0.2.42")),
+            "direct TCP DNS returns the correct answer and restores the caller ID");
+        Check(udp.Available == 0, "direct TCP DNS never sends a UDP datagram");
+
+        using var caller = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
+        var interrupted = ExchangeDnsAsync(query, question, endpoint, null, preferTcp: true, caller.Token);
+        using var peer = await listener.AcceptTcpClientAsync(cancellation);
+        using var stream = peer.GetStream();
+        await ReadTcpQueryAsync(stream, cancellation);
+        caller.Cancel();
+        await RejectAsync<OperationCanceledException>(() => interrupted, "caller cancellation while waiting for TCP DNS reply");
+        Check(udp.Available == 0, "cancelled TCP DNS never sends a UDP datagram");
     }
 
     static async Task CheckBoundLoopbackAsync(AddressFamily family, CancellationToken cancellation)
@@ -113,17 +144,17 @@ internal static partial class NativeEgress
         CheckWin32(ConvertInterfaceIndexToLuid((uint)index, out ulong luid));
         var binding = ipv4 ? new Binding(new(index, 0, address, null, []), luid, 0) :
             new Binding(new(0, index, null, address, []), 0, luid);
-        using var listener = new TcpListener(address, 0);
-        listener.Start();
+        var pair = BindDnsPair(address);
+        using var listener = pair.Tcp;
+        using var udp = pair.Udp;
         var endpoint = (IPEndPoint)listener.LocalEndpoint;
-        using var udp = new UdpClient(endpoint);
         var question = new DnsQuestion("dns.example", A, Internet);
         var responder = ServeTruncatedAsync(udp, listener, cancellation, index);
-        var answer = await ExchangeDnsAsync(BuildQuery(question), question, endpoint, binding, cancellation);
+        var answer = await ExchangeDnsAsync(BuildQuery(question), question, endpoint, binding, preferTcp: false, cancellation);
         await responder;
         Check(ReadAddressAnswers(answer, question, out _).Length == 1, "bound loopback resolver");
 
-        using (var tcp = OpenPeerSocket(endpoint, SocketType.Stream, binding, out var tcpRegistration))
+        using (var tcp = OpenPeerSocket(ref endpoint, SocketType.Stream, binding, out var tcpRegistration))
         using (tcpRegistration)
         {
             var tcpFlow = EgressFlow(ProtocolType.Tcp, (IPEndPoint)tcp.LocalEndPoint, endpoint);
@@ -137,7 +168,7 @@ internal static partial class NativeEgress
             Check(!MatchesOwnedOutbound(tcpFlow, index, Stopwatch.GetTimestamp()), "closed TCP is not exempt");
         }
 
-        using var datagram = OpenPeerSocket(endpoint, SocketType.Dgram, binding, out var registration);
+        using var datagram = OpenPeerSocket(ref endpoint, SocketType.Dgram, binding, out var registration);
         using var udpRegistration = registration;
         var local = (IPEndPoint)datagram.LocalEndPoint;
         var flow = EgressFlow(ProtocolType.Udp, local, endpoint);
@@ -168,7 +199,7 @@ internal static partial class NativeEgress
         }
 
         datagram.Dispose();
-        using var replacement = OpenSocket(family, SocketType.Dgram, binding);
+        using var replacement = OpenSocket(family, SocketType.Dgram, binding.EgressInterfaces.Single());
         replacement.ExclusiveAddressUse = true;
         replacement.Bind(local);
         Check(!MatchesOwnedOutbound(flow, index, Stopwatch.GetTimestamp()),
@@ -182,6 +213,31 @@ internal static partial class NativeEgress
 
     static NativeNatFlow EgressFlow(ProtocolType protocol, IPEndPoint local, IPEndPoint peer) =>
         new(protocol, local.Address, (ushort)local.Port, peer.Address, (ushort)peer.Port);
+
+    static (TcpListener Tcp, UdpClient Udp) BindDnsPair(IPAddress address)
+    {
+        // 两种协议的动态端口保留区间不同；从非动态端口区间申请真实的双协议测试入口。
+        SocketException last = null;
+        for (int attempt = 0; attempt < 8; attempt++)
+        {
+            var endpoint = new IPEndPoint(address, Random.Shared.Next(1024, 49152));
+            var udp = new UdpClient(address.AddressFamily);
+            var tcp = new TcpListener(endpoint);
+            try
+            {
+                udp.Client.Bind(endpoint);
+                tcp.Start();
+                return (tcp, udp);
+            }
+            catch (SocketException error) when (error.SocketErrorCode is SocketError.AccessDenied or SocketError.AddressAlreadyInUse)
+            {
+                tcp.Stop();
+                udp.Dispose();
+                last = error;
+            }
+        }
+        throw last;
+    }
 
     static async Task ServeTruncatedAsync(UdpClient udp, TcpListener listener, CancellationToken cancellation,
         int ownedInterface = 0)
@@ -208,10 +264,7 @@ internal static partial class NativeEgress
             Check(MatchesOwnedOutbound(EgressFlow(ProtocolType.Tcp, (IPEndPoint)peer.Client.RemoteEndPoint, (IPEndPoint)listener.LocalEndpoint),
                 ownedInterface, Stopwatch.GetTimestamp()), "physical DNS TCP fallback connects on a registered socket");
         using var stream = peer.GetStream();
-        var length = new byte[2];
-        await stream.ReadExactlyAsync(length.AsMemory(), cancellation);
-        var wire = new byte[Read16(length, 0)];
-        await stream.ReadExactlyAsync(wire.AsMemory(), cancellation);
+        var wire = await ReadTcpQueryAsync(stream, cancellation);
         Check(wire.SequenceEqual(request.Buffer), "TCP retries the same query");
         byte[] alias = [5, (byte)'a', (byte)'l', (byte)'i', (byte)'a', (byte)'s', 0xC0, 16];
         var head = Reply(wire, 0x80, 2);
@@ -219,10 +272,32 @@ internal static partial class NativeEgress
         var address = Record(A, [192, 0, 2, 42]);
         address[1] = checked((byte)(head.Length + 12));
         byte[] reply = [.. head, .. cname, .. address];
+        var length = new byte[2];
         Write16(length, 0, (ushort)reply.Length);
         await stream.WriteAsync(length.AsMemory(0, 1), cancellation);
         await stream.WriteAsync(length.AsMemory(1), cancellation);
         await stream.WriteAsync(reply.AsMemory(), cancellation);
+    }
+
+    static async Task ServeTcpReplyAsync(TcpListener listener, CancellationToken cancellation)
+    {
+        using var peer = await listener.AcceptTcpClientAsync(cancellation);
+        using var stream = peer.GetStream();
+        var wire = await ReadTcpQueryAsync(stream, cancellation);
+        byte[] reply = [.. Reply(wire, 0x80, 1), .. Record(A, [192, 0, 2, 42])];
+        var length = new byte[2];
+        Write16(length, 0, (ushort)reply.Length);
+        await stream.WriteAsync(length.AsMemory(), cancellation);
+        await stream.WriteAsync(reply.AsMemory(), cancellation);
+    }
+
+    static async Task<byte[]> ReadTcpQueryAsync(Stream stream, CancellationToken cancellation)
+    {
+        var length = new byte[2];
+        await stream.ReadExactlyAsync(length.AsMemory(), cancellation);
+        var wire = new byte[Read16(length, 0)];
+        await stream.ReadExactlyAsync(wire.AsMemory(), cancellation);
+        return wire;
     }
 
     static async Task ServeReplyAsync(UdpClient udp, Func<byte[], byte[]> answer, CancellationToken cancellation)
@@ -248,10 +323,10 @@ internal static partial class NativeEgress
         return record;
     }
 
-    static async Task RejectAsync<T>(Func<Task> run, string label) where T : Exception
+    static async Task<T> RejectAsync<T>(Func<Task> run, string label) where T : Exception
     {
         try { await run(); }
-        catch (T) { return; }
+        catch (T error) { return error; }
         throw new InvalidOperationException("Expected rejection: " + label);
     }
 

@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.ComponentModel;
 using System.Globalization;
 using System.Net;
 using System.Runtime.InteropServices;
@@ -41,6 +42,9 @@ internal sealed partial class SystemProxyLease : IDisposable
     readonly Guid id;
     readonly Process watchdog;
     EventWaitHandle stop;
+    readonly bool preparationFailed;
+    bool releasing, journalCleared, proxyWriteStarted;
+    volatile bool tunHandlesClosed;
 
     internal sealed record FirewallRuleFingerprint(string Name, string ApplicationName, string LocalAddresses,
         string RemoteAddresses, string LocalPorts, int Protocol, int Direction, int Action, int Profiles, bool Enabled)
@@ -70,13 +74,22 @@ internal sealed partial class SystemProxyLease : IDisposable
         public override string ToString() => nameof(Journal);
     }
 
-    SystemProxyLease(string journalPath, string mutexName, Guid id, EventWaitHandle stop, Process watchdog)
+    SystemProxyLease(string journalPath, string mutexName, Guid id, EventWaitHandle stop, Process watchdog,
+        bool preparationFailed = false)
     {
         this.journalPath = journalPath;
         this.mutexName = mutexName;
         this.id = id;
         this.stop = stop;
         this.watchdog = watchdog;
+        this.preparationFailed = preparationFailed;
+    }
+
+    internal sealed class PreparationRecoveryException(SystemProxyLease lease, Exception startupFailure, Exception cleanupFailure)
+        : IOException("网络租约登记失败且尚未确认清理。", cleanupFailure)
+    {
+        internal SystemProxyLease Lease { get; } = lease;
+        internal Exception StartupFailure { get; } = startupFailure;
     }
 
     internal static SystemProxyLease Acquire(int loopbackPort, string recoveryDirectory, Func<Guid, Process> startWatchdog,
@@ -115,9 +128,10 @@ internal sealed partial class SystemProxyLease : IDisposable
         string mutex = UserMutexName();
         return UnderMutex(mutex, () =>
         {
-            EnsureRecoveryDirectory(path, create: true);
-            if (ReadJournal(path) != null)
-                throw new InvalidOperationException("当前工作区仍有网络资源守护记录，请先确认上次资源已恢复。");
+            AtRecoveryStage(NetworkRecoveryStage.LeaseJournal, () => EnsureRecoveryDirectory(path, create: true));
+            var existing = AtRecoveryStage(NetworkRecoveryStage.LeaseJournal, () => ReadJournal(path));
+            if (existing != null)
+                throw new NetworkRecoveryException(NetworkRecoveryStage.LeaseJournal, "record_exists");
             int pid = Environment.ProcessId;
             using var process = OpenProcess(ProcessQueryLimitedAndSynchronize, false, (uint)pid);
             if (process.IsInvalid) throw LastError("打开系统代理租约所属进程");
@@ -144,7 +158,10 @@ internal sealed partial class SystemProxyLease : IDisposable
                 try { if (ReadJournal(path)?.Id == pending.Id) WriteJournal(path, null); }
                 catch (Exception cleanup)
                 {
-                    throw new AggregateException("网络资源守护启动失败，且未能清除待登记记录。", failure, cleanup);
+                    // 仍须用原 ID 恢复；活着的 owner 不允许走上次租约恢复入口。
+                    prepared = true;
+                    throw new PreparationRecoveryException(
+                        new SystemProxyLease(path, mutex, pending.Id, stop, watchdog, preparationFailed: true), failure, cleanup);
                 }
                 throw;
             }
@@ -215,19 +232,21 @@ internal sealed partial class SystemProxyLease : IDisposable
         });
     }
 
+    internal void MarkTunHandlesClosed() => tunHandlesClosed = true;
+
     // 正常停止先还原代理，但把防火墙/网卡记录留给监护，直到捕获确实停止。
     internal void RestoreProxy()
     {
-        UnderMutex(mutexName, () =>
+        if (Volatile.Read(ref stop) == null) return;
+        WithRecoveryMutex(mutexName, () =>
         {
-            var journal = ReadJournal(journalPath);
-            if (journal?.Id != id) throw new IOException("网络资源守护记录已变化。");
-            if (journal.Before != null)
+            if (journalCleared) return;
+            var journal = ReadCurrentForRelease();
+            if (journal?.Before != null)
             {
-                RecoverProxy(journal);
+                if (proxyWriteStarted) AtRecoveryStage(NetworkRecoveryStage.SystemProxy, () => RecoverProxy(journal));
                 WriteJournal(journalPath, journal with { Before = null });
             }
-            return true;
         });
     }
 
@@ -265,6 +284,7 @@ internal sealed partial class SystemProxyLease : IDisposable
                 throw;
             }
 
+            proxyWriteStarted = true;
             if (WriteSettings(current, applied)) NotifySettingsChanged();
             if (!SameSettings(ReadSettings(), applied))
                 throw new IOException("Windows 未确认系统代理租约设置。");
@@ -277,6 +297,7 @@ internal sealed partial class SystemProxyLease : IDisposable
     Journal ReadOwnedJournal()
     {
         EnsureWatchdog();
+        if (releasing) throw new InvalidOperationException("网络资源租约正在释放。");
         var journal = ReadJournal(journalPath);
         if (journal?.Id != id) throw new IOException("网络资源守护记录已变化。");
         return journal;
@@ -295,16 +316,13 @@ internal sealed partial class SystemProxyLease : IDisposable
             throw new IOException("系统流量接入已中断，不能提交代理租约。");
     }
 
-    internal static void RecoverPrevious(string recoveryDirectory) => RecoverPrevious(recoveryDirectory, default);
-
-    static void RecoverPrevious(string recoveryDirectory, CancellationToken cancellation)
+    internal static void RecoverPrevious(string recoveryDirectory, CancellationToken cancellation = default)
     {
         if (!OperatingSystem.IsWindows()) return;
         string path = JournalPath(recoveryDirectory);
-        UnderMutex(UserMutexName(), () =>
+        WithRecoveryMutex(UserMutexName(), () =>
         {
             if (EnsureRecoveryDirectory(path, create: false)) RecoverPreviousRecord(path);
-            return true;
         }, cancellation);
     }
 
@@ -312,28 +330,48 @@ internal sealed partial class SystemProxyLease : IDisposable
     {
         var previous = ReadJournal(path);
         if (previous == null) return;
-        using var owner = OpenOwner(previous);
-        if (owner != null && !owner.WaitOne(0))
-            throw new InvalidOperationException("当前 Windows 用户已有活动的系统代理租约。");
-        try { Recover(path, previous, ownerExited: true); }
-        catch (Exception error)
+        AtRecoveryStage(NetworkRecoveryStage.LeaseOwner, () =>
         {
-            throw new AggregateException("上一次系统代理租约未能恢复。", error);
-        }
+            using var owner = OpenOwner(previous);
+            if (owner != null && !owner.WaitOne(0))
+                throw new NetworkRecoveryException(NetworkRecoveryStage.LeaseOwner, "owner_active");
+        });
+        Recover(path, previous, ownerExited: true);
     }
 
     public void Dispose()
     {
-        var signal = Interlocked.Exchange(ref stop, null);
-        if (signal == null) return;
-        using (signal)
-        using (watchdog)
+        if (Volatile.Read(ref stop) == null) return;
+        WithRecoveryMutex(mutexName, () =>
         {
-            if (!UnderMutex(mutexName, () => RecoverIfCurrent(journalPath, id)))
-                throw new IOException("代理租约恢复记录已变化，无法确认恢复结果。");
-            // 恢复失败时让监护进程继续等 owner 退出，不发正常停止信号。
-            signal.Set();
-        }
+            var signal = stop;
+            if (signal == null) return;
+            releasing = true;
+            if (!journalCleared)
+            {
+                var current = ReadCurrentForRelease();
+                if (current != null)
+                    Recover(journalPath, current, ownerExited: false, proxyWriteStarted, tunHandlesClosed);
+                journalCleared = true;
+            }
+
+            // 只有在资源和记录均已核验后才通知监护。失败时保留两个句柄供同一租约重试。
+            AtRecoveryStage(NetworkRecoveryStage.Watchdog, () =>
+            {
+                if (!signal.Set()) throw new NetworkRecoveryException(NetworkRecoveryStage.Watchdog, "stop_signal_failed");
+            });
+            Volatile.Write(ref stop, null);
+            signal.Dispose();
+            watchdog?.Dispose();
+        });
+    }
+
+    Journal ReadCurrentForRelease()
+    {
+        var journal = ReadJournal(journalPath);
+        if (journal?.Id == id || (journal == null && preparationFailed)) return journal;
+        throw new NetworkRecoveryException(NetworkRecoveryStage.LeaseJournal,
+            journal == null ? "record_missing" : "record_changed");
     }
 
     // 子命令只接收目录和随机 ID。退出码 1 表示恢复失败，保留加密记录供下次处理。
@@ -348,24 +386,25 @@ internal sealed partial class SystemProxyLease : IDisposable
             var journal = ReadJournal(path);
             if (journal?.Id != leaseId) return 0;
             using var owner = OpenOwner(journal);
-            bool ownerExited = owner == null || owner.WaitOne(0);
-            if (!ownerExited && EventWaitHandle.TryOpenExisting(SignalName(leaseId, "stop"), out var stop))
+            if (owner != null && !owner.WaitOne(0))
             {
-                // 打开父进程的真实句柄并核验创建时间，避免 PID 重用导致等错对象。
-                using (stop)
+                if (EventWaitHandle.TryOpenExisting(SignalName(leaseId, "stop"), out var stop))
                 {
-                    if (EventWaitHandle.TryOpenExisting(SignalName(leaseId, "ready"), out var ready))
-                        using (ready) ready.Set();
-                    ownerExited = WaitHandle.WaitAny([owner, stop]) == 0;
+                    // 活着的 owner 发出正常停止信号时，资源和记录已经清理。
+                    using (stop)
+                    {
+                        if (EventWaitHandle.TryOpenExisting(SignalName(leaseId, "ready"), out var ready))
+                            using (ready) ready.Set();
+                        if (WaitHandle.WaitAny([owner, stop]) == 1) return 0;
+                    }
                 }
+                else owner.WaitOne();
             }
-            try { UnderMutex(mutex, () => RecoverIfCurrent(path, leaseId, ownerExited)); }
-            catch (Exception) when (!ownerExited && owner != null)
+            WithRecoveryMutex(mutex, () =>
             {
-                // 正常收尾失败时不能在父进程仍在使用网卡时强拆；进程退出后再按崩溃路径恢复。
-                owner.WaitOne();
-                UnderMutex(mutex, () => RecoverIfCurrent(path, leaseId, ownerExited: true));
-            }
+                var current = ReadJournal(path);
+                if (current?.Id == leaseId) Recover(path, current, ownerExited: true);
+            });
             return 0;
         }
         catch (Exception)
@@ -375,48 +414,90 @@ internal sealed partial class SystemProxyLease : IDisposable
         }
     }
 
-    static bool RecoverIfCurrent(string path, Guid id, bool ownerExited = false)
+    static void WithRecoveryMutex(string mutexName, Action action, CancellationToken cancellation = default) =>
+        AtRecoveryStage(NetworkRecoveryStage.LeaseJournal,
+            () => UnderMutex(mutexName, () => { action(); return true; }, cancellation));
+
+    static void AtRecoveryStage(NetworkRecoveryStage stage, Action action) =>
+        AtRecoveryStage(stage, () => { action(); return true; });
+
+    static T AtRecoveryStage<T>(NetworkRecoveryStage stage, Func<T> action)
     {
-        var current = ReadJournal(path);
-        if (current?.Id != id) return false;
-        Recover(path, current, ownerExited);
-        return true;
+        try { return action(); }
+        catch (Exception error) when (error is not (NetworkRecoveryException or OperationCanceledException))
+        {
+            throw new NetworkRecoveryException(new NetworkRecoveryReport(
+                [NetworkRecoveryDiagnostic.FromException(stage, error)], []));
+        }
     }
 
-    static void Recover(string path, Journal journal, bool ownerExited)
+    static bool TryRecover(List<NetworkRecoveryDiagnostic> pending, NetworkRecoveryStage stage, Action action)
     {
-        var cleanup = new NetworkCleanup();
-        if (journal.Before != null) cleanup.Try(() => RecoverProxy(journal));
+        try
+        {
+            AtRecoveryStage(stage, action);
+            return true;
+        }
+        catch (NetworkRecoveryException error)
+        {
+            pending.AddRange(error.Report.Pending);
+            return false;
+        }
+    }
+
+    static void Recover(string path, Journal journal, bool ownerExited, bool restoreProxy = true, bool tunClosed = false)
+    {
+        var pending = new List<NetworkRecoveryDiagnostic>();
+        var remaining = journal;
+        if (journal.Before != null && (!restoreProxy ||
+            TryRecover(pending, NetworkRecoveryStage.SystemProxy, () => RecoverProxy(journal))))
+            remaining = remaining with { Before = null };
         if (journal.FirewallRules is { Length: > 0 } firewall)
         {
-            foreach (var rule in firewall.Reverse()) cleanup.Try(() => RecoverFirewallRule(rule));
-            if (ownerExited)
+            var failed = new List<FirewallRuleFingerprint>();
+            for (int index = firewall.Length - 1; index >= 0; index--)
             {
-                // 父进程可能在防火墙服务提交最后一次 Rules.Add 时退出。
-                // 崩溃恢复在清空记录之前再检查最后一条；正常停止没有这次等待。
-                Thread.Sleep(CrashResourceRecheckDelay);
-                cleanup.Try(() => RecoverFirewallRule(firewall[^1]));
+                var rule = firewall[index];
+                if (!TryRecover(pending, NetworkRecoveryStage.Firewall, () =>
+                    {
+                        if (ownerExited && index == firewall.Length - 1)
+                        {
+                            // 父进程可能在防火墙服务提交最后一次 Rules.Add 时退出。
+                            try { RecoverFirewallRule(rule); }
+                            finally { Thread.Sleep(CrashResourceRecheckDelay); }
+                        }
+                        RecoverFirewallRule(rule);
+                    }))
+                    failed.Add(rule);
+            }
+            if (failed.Count != firewall.Length)
+            {
+                failed.Reverse();
+                remaining = remaining with { FirewallRules = [.. failed] };
             }
         }
-        if (journal.TunAdapter is { } adapter) cleanup.Try(() => RecoverTunAdapter(adapter, ownerExited));
-        cleanup.ThrowIfFailed("网络资源未能完整恢复。");
-        WriteJournal(path, null);
+        if (journal.TunAdapter is { } adapter &&
+            TryRecover(pending, NetworkRecoveryStage.TunAdapter, () => RecoverTunAdapter(adapter, ownerExited, tunClosed)))
+            remaining = remaining with { TunAdapter = null };
+
+        // 分阶段保留失败项；重试时不要再碰已经交还给用户的资源。
+        if (pending.Count == 0 || remaining != journal)
+            TryRecover(pending, NetworkRecoveryStage.LeaseJournal,
+                () => WriteJournal(path, pending.Count == 0 ? null : remaining));
+        if (pending.Count != 0) throw new NetworkRecoveryException(new NetworkRecoveryReport(pending, []));
     }
 
     static string WintunInstanceId(Guid id) => @"SWD\WINTUN\" + id.ToString("B").ToUpperInvariant();
 
-    static void RecoverTunAdapter(TunAdapterFingerprint expected, bool ownerExited)
+    static void RecoverTunAdapter(TunAdapterFingerprint expected, bool ownerExited, bool tunClosed)
     {
-        ulong? active = FindTunLuid(expected.InterfaceGuid);
-        if (!ownerExited)
-        {
-            if (active != null) throw new IOException("本次 TUN 网卡尚未关闭，保留恢复记录。");
-            return;
-        }
+        if (!ownerExited && !tunClosed)
+            throw new NetworkRecoveryException(NetworkRecoveryStage.TunAdapter, "handles_not_closed");
 
+        ulong? active = FindTunLuid(expected.InterfaceGuid);
         using var devices = OpenDeviceSet();
         bool found = TryOpenDevice(devices, expected, out var device);
-        if (!found && active == null && expected.Luid == 0)
+        if (!found && active == null && ownerExited && expected.Luid == 0)
         {
             // WintunCreateAdapter 可能已提交 SwDevice 创建请求，父进程在取得 LUID 前退出。
             Thread.Sleep(CrashResourceRecheckDelay);
@@ -425,35 +506,41 @@ internal sealed partial class SystemProxyLease : IDisposable
         }
         if (!found)
         {
-            if (active != null) throw new IOException("TUN 网卡仍存在，但无法核对本次设备实例。");
+            if (active != null) ConfirmTunAdapterRemoved(expected);
             return;
         }
-        VerifyTunAdapter(devices, ref device, expected, active);
 
         // 只对重新核验过的精确 devnode 发 DIF_REMOVE，不卸载驱动包、不遍历或清理其他设备。
-        var remove = new RemoveDeviceParameters {
-            HeaderSize = 2 * sizeof(uint), Function = RemoveDeviceFunction, Scope = 1
-        };
-        if (!SetupDiSetClassInstallParamsW(devices, ref device, in remove, (uint)Marshal.SizeOf<RemoveDeviceParameters>()) ||
-            !SetupDiCallClassInstaller(RemoveDeviceFunction, devices, ref device))
+        try
         {
-            int error = Marshal.GetLastWin32Error();
-            devices.Dispose();
-            using var check = OpenDeviceSet();
-            if (!DeviceInstanceMissing(error) || TryOpenDevice(check, expected, out _) ||
-                FindTunLuid(expected.InterfaceGuid) != null)
-                throw SystemError("移除本次 Wintun 设备", error);
-            return;
+            VerifyTunAdapter(devices, ref device, expected, active);
+            var remove = new RemoveDeviceParameters {
+                HeaderSize = 2 * sizeof(uint), Function = RemoveDeviceFunction, Scope = 1
+            };
+            if (!SetupDiSetClassInstallParamsW(devices, ref device, in remove, (uint)Marshal.SizeOf<RemoveDeviceParameters>()) ||
+                !SetupDiCallClassInstaller(RemoveDeviceFunction, devices, ref device))
+                throw LastError("移除本次 Wintun 设备");
         }
-        devices.Dispose();
+        catch (Win32Exception error) when (DeviceInstanceMissing(error.NativeErrorCode))
+        {
+            // WintunCloseAdapter 后 PnP 仍可能正在移除设备，由下面的查询确认结果。
+        }
+        finally { devices.Dispose(); }
+        ConfirmTunAdapterRemoved(expected);
+    }
 
+    internal static void ConfirmTunAdapterRemoved(Guid requestedGuid) =>
+        ConfirmTunAdapterRemoved(new TunAdapterFingerprint(requestedGuid, WintunInstanceId(requestedGuid), 0));
+
+    static void ConfirmTunAdapterRemoved(TunAdapterFingerprint expected)
+    {
         long started = Stopwatch.GetTimestamp();
         while (true)
         {
             using var check = OpenDeviceSet();
             if (FindTunLuid(expected.InterfaceGuid) == null && !TryOpenDevice(check, expected, out _)) return;
             if (Stopwatch.GetElapsedTime(started) >= DeviceRemovalTimeout)
-                throw new IOException("Windows 未确认本次 Wintun 设备已移除。");
+                throw new NetworkRecoveryException(NetworkRecoveryStage.TunAdapter, "removal_unconfirmed");
             Thread.Sleep(100);
         }
     }
@@ -494,21 +581,21 @@ internal sealed partial class SystemProxyLease : IDisposable
         if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException("Wintun 设备核验仅支持 Windows。");
         var hardwareIds = new byte[1024];
         if (device.ClassGuid != NetworkDeviceClass)
-            throw new IOException("设备类别与本次 Wintun 网卡不符，未移除设备。");
+            throw new NetworkRecoveryException(NetworkRecoveryStage.TunAdapter, "identity_mismatch");
         if (!SetupDiGetDeviceRegistryPropertyW(devices, ref device, 1 /* SPDRP_HARDWAREID */,
             out uint registryType, hardwareIds, (uint)hardwareIds.Length, out uint size))
             throw LastError("核对本次 Wintun 硬件 ID");
         if (registryType != 7 /* REG_MULTI_SZ */ || size > hardwareIds.Length || (size & 1) != 0 ||
             !Encoding.Unicode.GetString(hardwareIds, 0, (int)size).Split('\0')
                 .Any(value => string.Equals(value, "Wintun", StringComparison.OrdinalIgnoreCase)))
-            throw new IOException("设备硬件 ID 与 Wintun 不符，未移除设备。");
+            throw new NetworkRecoveryException(NetworkRecoveryStage.TunAdapter, "identity_mismatch");
         using var key = SetupDiOpenDevRegKey(devices, ref device, 1 /* DICS_FLAG_GLOBAL */, 0, 2 /* DIREG_DRV */, 1 /* KEY_QUERY_VALUE */);
         if (key.IsInvalid) throw LastError("读取本次 Wintun 设备身份");
         using var settings = RegistryKey.FromHandle(key);
         if (settings.GetValue("NetCfgInstanceId") is not string id || !Guid.TryParse(id, out Guid actual) ||
             settings.GetValue("NetLuidIndex") is not int index || settings.GetValue("*IfType") is not int type ||
             !MatchesTunIdentity(expected, actual, index, type, active))
-            throw new IOException("设备 GUID 或 LUID 与本次 Wintun 网卡不符，未移除设备。");
+            throw new NetworkRecoveryException(NetworkRecoveryStage.TunAdapter, "identity_mismatch");
     }
 
     static bool MatchesTunIdentity(TunAdapterFingerprint expected, Guid actual, int index, int type, ulong? active)
@@ -527,7 +614,7 @@ internal sealed partial class SystemProxyLease : IDisposable
         bool wrote = WriteSettings(current, restored, recovering: true);
         NotifySettingsChanged();
         if (wrote && !RestoredOwnedFields(current, restored, ReadSettings()))
-            throw new IOException("Windows 未确认本次系统代理字段已恢复。");
+            throw new NetworkRecoveryException(NetworkRecoveryStage.SystemProxy, "restore_unconfirmed");
     }
 
     static bool ValidFirewallRule(FirewallRuleFingerprint rule) => rule?.Name != null &&
@@ -598,7 +685,7 @@ internal sealed partial class SystemProxyLease : IDisposable
             try { rules.Remove(expected.Name); }
             catch (Exception error) when (IsFirewallRuleMissing(error)) { }
             if (HasOwnedFirewallRule(rules, expected))
-                throw new IOException("Windows 未确认本次 TUN 防火墙规则已移除。");
+                throw new NetworkRecoveryException(NetworkRecoveryStage.Firewall, "removal_unconfirmed");
         }
         finally
         {
@@ -616,14 +703,19 @@ internal sealed partial class SystemProxyLease : IDisposable
     {
         var iterator = (IEnumVARIANT)rules.NewEnum;
         var values = new object[1];
-        bool found = false;
+        int matches = 0;
         bool owned = false;
         try
         {
             while (true)
             {
                 int status = iterator.Next(1, values, IntPtr.Zero);
-                if (status == 1) return owned;
+                if (status == 1)
+                {
+                    if (owned && matches > 1)
+                        throw new NetworkRecoveryException(NetworkRecoveryStage.Firewall, "ownership_ambiguous");
+                    return owned;
+                }
                 if (status != 0) throw SystemError("枚举防火墙规则", status);
                 object item = values[0];
                 try
@@ -631,9 +723,9 @@ internal sealed partial class SystemProxyLease : IDisposable
                     dynamic rule = item;
                     string name = rule.Name;
                     if (!SameFirewallName(name, expected.Name)) continue;
-                    // Remove 只接受名称；如果出现重名，不能确认它只会移除本次规则。
-                    if (found) return false;
-                    found = true;
+                    // Remove 只接受名称；仅在同名规则中仍有原指纹时，重名才会阻止恢复。
+                    matches++;
+                    if (owned) continue;
                     int protocol = rule.Protocol;
                     if (protocol != expected.Protocol) continue; // 其他协议的端口属性可能不可读。
                     owned = MatchesFirewallRule(expected, new FirewallRuleFingerprint(name, (string)rule.ApplicationName,
@@ -1017,8 +1109,8 @@ internal sealed partial class SystemProxyLease : IDisposable
     }
 
     static InvalidDataException InvalidJournal() => new("系统代理恢复记录无效。");
-    static IOException LastError(string operation) => SystemError(operation, Marshal.GetLastWin32Error());
-    static IOException SystemError(string operation, int error) => new($"{operation}失败（Windows 错误 {error}）。");
+    static Win32Exception LastError(string operation) => SystemError(operation, Marshal.GetLastWin32Error());
+    static Win32Exception SystemError(string operation, int error) => new(error, $"{operation}失败（Windows 错误 {error}）。");
 
     [StructLayout(LayoutKind.Explicit)]
     struct OptionValue

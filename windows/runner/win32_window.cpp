@@ -177,6 +177,13 @@ bool Win32Window::Create(const std::wstring& title,
     return false;
   }
 
+  // 自定义标题栏已不再提供最大化与最小化按钮，系统菜单同步移除对应冗余项。
+  if (const HMENU system_menu = GetSystemMenu(window, FALSE)) {
+    DeleteMenu(system_menu, SC_MINIMIZE, MF_BYCOMMAND);
+    DeleteMenu(system_menu, SC_MAXIMIZE, MF_BYCOMMAND);
+    DrawMenuBar(window);
+  }
+
   UpdateTheme(window);
   // 保留一个像素的 DWM 边框，用于系统阴影和圆角。
   const MARGINS margins{0, 0, 0, 1};

@@ -11,33 +11,71 @@ class StudioBridge {
         .transform(const LineSplitter())
         .listen(_receive, onError: _disconnect, onDone: _disconnect);
     _process.stderr.drain<void>();
+    unawaited(_process.stdin.done.then<void>((_) {}, onError: _disconnect));
   }
 
   final Process _process;
   final _pending = <int, Completer<Json>>{};
+  final _disconnected = Completer<void>();
   int _sequence = 0;
-  bool _closed = false;
   bool _inputClosed = false;
+  bool _hostClosed = false;
+  static String? _applicationDirectory;
+  static String? updateNonce;
+
+  static String get applicationDirectory =>
+      _applicationDirectory ?? File(Platform.resolvedExecutable).parent.path;
+
+  Future<void> get disconnected => _disconnected.future;
+  bool get isDisconnected => _disconnected.isCompleted;
+
+  static const _connectionLost = BridgeFailure(
+    '工作区连接已中断，可以重新连接。',
+    disconnected: true,
+  );
+
+  static void configure(List<String> arguments) {
+    final root = arguments.indexOf('--runtime-root');
+    if (root >= 0 && root + 1 < arguments.length) {
+      _applicationDirectory = Directory(arguments[root + 1]).absolute.path;
+    }
+    final nonce = arguments.indexOf('--update-nonce');
+    if (nonce >= 0 && nonce + 1 < arguments.length) {
+      updateNonce = arguments[nonce + 1];
+    }
+  }
 
   static Future<StudioBridge> open() async {
-    final directory = File(Platform.resolvedExecutable).parent.path;
+    final directory = applicationDirectory;
     return StudioBridge._(
-      await Process.start('$directory\\bridge\\RoutingBridge.exe', const []),
+      await Process.start('$directory\\bridge\\RoutingBridge.exe', [
+        '--attach',
+        '$directory\\bridge\\workspace\\workspace.json',
+      ]),
     );
   }
 
   Future<Json> send(String command, [Json parameters = const {}]) async {
-    if (_closed || _inputClosed) throw const BridgeFailure('工作区连接已关闭，请重新打开应用。');
+    if (_disconnected.isCompleted || _inputClosed) throw _connectionLost;
     final id = ++_sequence;
-    final result = Completer<Json>();
-    _pending[id] = result;
     try {
       _process.stdin.writeln(
         jsonEncode({'id': id, 'command': command, ...parameters}),
       );
+    } on IOException {
+      _disconnect();
+      throw _connectionLost;
+    } on StateError {
+      _disconnect();
+      throw _connectionLost;
+    }
+    final result = Completer<Json>();
+    _pending[id] = result;
+    try {
       return await result.future.timeout(
-        const Duration(seconds: 12),
-        onTimeout: () => throw const BridgeFailure('工作区未响应，请重新打开应用。'),
+        Duration(seconds: command == 'closeRuntime' ? 30 : 12),
+        onTimeout: () =>
+            throw const BridgeFailure('工作区响应较慢，正在等待恢复。', transient: true),
       );
     } finally {
       _pending.remove(id);
@@ -54,19 +92,37 @@ class StudioBridge {
   }
 
   void _disconnect([Object? error, StackTrace? stack]) {
-    _closed = true;
+    if (_disconnected.isCompleted) return;
+    _disconnected.complete();
     for (final request in _pending.values) {
-      request.completeError(
-        const BridgeFailure('工作区连接已中断，请重新打开 RoutingStudio。'),
-      );
+      request.completeError(_connectionLost);
     }
     _pending.clear();
   }
 
   Future<void> closeGracefully() async {
+    if (!_hostClosed) {
+      final response = await send('closeRuntime');
+      if (response['error'] case final String error) {
+        throw BridgeFailure(
+          error,
+          recoveryUnconfirmed:
+              (response['state'] as Json?)?['recoveryIssue'] != null,
+        );
+      }
+      _hostClosed = true;
+    }
+    await detachUi();
+  }
+
+  Future<void> detachUi() async {
     if (!_inputClosed) {
       _inputClosed = true;
-      await _process.stdin.close();
+      try {
+        await _process.stdin.close();
+      } on IOException {
+        // 连接代理可能已随宿主结束，最终退出码负责报告结果。
+      }
     }
     final int result;
     try {
@@ -74,21 +130,17 @@ class StudioBridge {
     } on TimeoutException {
       throw const BridgeFailure('后台仍在关闭连接并恢复网络设置，请稍后重试退出。');
     }
-    if (result == 4) {
-      throw const BridgeFailure(
-        '网络已恢复，但更新助手未能启动，旧版尚未替换。请重新打开应用后重试。',
-        recoveryUnconfirmed: false,
-      );
-    }
-    if (result == 5) {
-      throw const BridgeFailure(
-        '网络已恢复，但更新暂存文件未能回收。可以退出，重新打开应用后将再次检查清理。',
-        recoveryUnconfirmed: false,
-      );
-    }
     if (result != 0) {
-      throw const BridgeFailure('工作区未能确认网络设置已恢复。请重新打开应用检查恢复状态。');
+      throw _hostClosed
+          ? const BridgeFailure('未能确认网络宿主已正常完成收尾。请重新连接核对状态。')
+          : const BridgeFailure('界面连接未正常结束，网络宿主的状态需要重新核对。');
     }
+  }
+
+  Future<void> closeForRecovery() async {
+    final answer = await send('closeRuntimeForRecovery');
+    if (answer['error'] case final String error) throw BridgeFailure(error);
+    await detachUi();
   }
 
   void dispose() {
@@ -101,7 +153,14 @@ class StudioBridge {
 }
 
 class BridgeFailure implements Exception {
-  const BridgeFailure(this.message, {this.recoveryUnconfirmed = true});
+  const BridgeFailure(
+    this.message, {
+    this.recoveryUnconfirmed = false,
+    this.transient = false,
+    this.disconnected = false,
+  });
   final String message;
   final bool recoveryUnconfirmed;
+  final bool transient;
+  final bool disconnected;
 }

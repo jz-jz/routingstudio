@@ -15,6 +15,7 @@ part 'studio_components.dart';
 part 'studio_apps.dart';
 part 'studio_accounts.dart';
 part 'studio_connections.dart';
+part 'studio_trace.dart';
 part 'studio_feedback.dart';
 
 const paper = routingCanvas;
@@ -46,8 +47,9 @@ class Studio extends StatefulWidget {
     required this.snapshot,
     required this.working,
     required this.command,
-    this.readClashRules,
+    this.readImportedRules,
     this.readApplications,
+    this.readTrace,
     this.platformNotice,
   });
   final int page;
@@ -55,8 +57,9 @@ class Studio extends StatefulWidget {
   final Json snapshot;
   final bool working;
   final StudioCommand command;
-  final Future<List<String>> Function(int)? readClashRules;
+  final Future<List<Json>> Function(int, String?)? readImportedRules;
   final Future<List<Json>> Function()? readApplications;
+  final Future<Json> Function(String, int)? readTrace;
   final String? platformNotice;
 
   @override
@@ -68,6 +71,9 @@ class _StudioState extends State<Studio> {
   bool onlyFailures = false;
   bool _validationRequested = false;
   bool _quickRouteWaiting = false;
+  bool? _showClashRules;
+  int? _updatingRule;
+  bool _savingRules = false;
   ({int? page, String message})? _actionIssue;
   _ConnectionMode connectionMode = _ConnectionMode.records;
   final connectionSearch = TextEditingController();
@@ -110,6 +116,33 @@ class _StudioState extends State<Studio> {
   }
 
   List<Json> rows(String key) => (data[key] as List? ?? const []).cast<Json>();
+  Map<String, String> get policyAliases =>
+      (data['policyAliases'] as Map?)?.cast<String, String>() ?? const {};
+  Map<String, Json> get _uniVpnOutlets => {
+    for (final gateway
+        in ((data['uniVpn'] as Json?)?['gateways'] as List? ?? const [])
+            .cast<Json>())
+      if (gateway['policy'] case final String policy) policy: gateway,
+  };
+
+  List<String> get _routeOutlets {
+    final policies = (data['policies'] as List? ?? const []).cast<String>();
+    final uniVpn = _uniVpnOutlets;
+    return [
+      for (final policy in policies)
+        if (policy == 'DIRECT' || policy == 'REJECT') policy,
+      for (final policy in policies)
+        if (uniVpn.containsKey(policy)) policy,
+      for (final policy in policies)
+        if (policy != 'DIRECT' &&
+            policy != 'REJECT' &&
+            !uniVpn.containsKey(policy))
+          policy,
+    ];
+  }
+
+  bool get _manualCapture => (data['capture'] as Json?)?['mode'] == 'manual';
+
   String get runtimeStatus => switch (data) {
     _ when widget.platformNotice != null => '不可用',
     _ when data.isEmpty => '正在读取',
@@ -168,7 +201,6 @@ class _StudioState extends State<Studio> {
               _Header(
                 page: widget.page,
                 narrow: narrow,
-                showWorkspaceLabel: bounds.maxWidth >= 840,
                 navigate: widget.onNavigate,
                 running: data.isEmpty ? null : running,
               ),
@@ -183,7 +215,9 @@ class _StudioState extends State<Studio> {
                     : null,
                 action: _runtimeAction(),
               ),
-              if (running && pendingChanges) _applyBar(padding),
+              if ((running && pendingChanges) ||
+                  (!running && widget.page == 0 && data['dirty'] == true))
+                _applyBar(padding),
               if (widget.page == 2)
                 Padding(
                   padding: EdgeInsets.fromLTRB(padding, 12, padding, 0),
@@ -254,7 +288,13 @@ class _StudioState extends State<Studio> {
 
   Widget _runtimeAction() {
     if (data['recoveryIssue'] != null) {
-      return const SizedBox.shrink();
+      return FilledButton.icon(
+        onPressed: canChange && data['canRetryRecovery'] == true
+            ? () => _perform('retryRecovery')
+            : null,
+        icon: const Icon(Icons.restore_rounded, size: 18),
+        label: Text(data['busy'] == true ? '正在恢复网络' : '重试恢复'),
+      );
     }
     final busy = data['busy'] == true;
     final canStart = data['canStart'] == true;
@@ -311,32 +351,80 @@ class _StudioState extends State<Studio> {
     );
   }
 
-  Widget _applyBar(double padding) => ColoredBox(
-    color: accentWash,
-    child: Padding(
-      padding: EdgeInsets.symmetric(horizontal: padding, vertical: 4),
-      child: Row(
-        children: [
-          Expanded(
-            child: Semantics(
-              liveRegion: true,
-              child: const Text('有变更待应用，代理继续运行。'),
+  Widget _applyBar(double padding) {
+    final applying =
+        running && data['busy'] == true && data['status'] == '正在热更新';
+    return ColoredBox(
+      color: accentWash,
+      child: Padding(
+        padding: EdgeInsets.symmetric(horizontal: padding, vertical: 4),
+        child: Row(
+          children: [
+            Expanded(
+              child: Semantics(
+                liveRegion: true,
+                child: Text(
+                  applying
+                      ? '正在热应用，已有连接继续运行。'
+                      : running
+                      ? '有变更待应用。'
+                      : '有未保存的规则修改。',
+                ),
+              ),
             ),
-          ),
-          const SizedBox(width: 8),
-          FilledButton(
-            key: const ValueKey('apply-changes'),
-            onPressed: canChange ? () => _perform('apply') : null,
-            child: const Text('保存并应用'),
-          ),
-        ],
+            const SizedBox(width: 8),
+            FilledButton(
+              key: const ValueKey('apply-changes'),
+              onPressed: canChange && !_savingRules
+                  ? () => _saveRuleChanges(running ? 'apply' : 'saveRules')
+                  : null,
+              child: Text(
+                applying
+                    ? '正在应用…'
+                    : _savingRules
+                    ? '正在保存…'
+                    : running
+                    ? '保存并应用'
+                    : '保存规则',
+              ),
+            ),
+          ],
+        ),
       ),
-    ),
-  );
+    );
+  }
+
+  Future<void> _saveRuleChanges(String command) async {
+    setState(() => _savingRules = true);
+    try {
+      await _perform(command);
+    } finally {
+      if (mounted) setState(() => _savingRules = false);
+    }
+  }
+
+  Future<void> _setRuleEnabled(int index, bool enabled) async {
+    setState(() => _updatingRule = index);
+    try {
+      await _perform('setRuleEnabled', {'index': index, 'enabled': enabled});
+    } finally {
+      if (mounted) setState(() => _updatingRule = null);
+    }
+  }
+
+  void _openClashRules() {
+    setState(() => _showClashRules = true);
+    widget.onNavigate(0);
+  }
 
   Widget _rules(bool narrow) {
     final rules = rows('rules');
     final clash = data['clash'] as Json?;
+    final aliases = policyAliases;
+    final gateways = _uniVpnOutlets;
+    final importedCount = clash?['ruleCount'] as int? ?? 0;
+    final showingClash =
+        importedCount > 0 && (_showClashRules ?? rules.isEmpty);
     final current = rules.isEmpty ? -1 : math.min(selected, rules.length - 1);
     final list = Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -347,6 +435,8 @@ class _StudioState extends State<Studio> {
             title: data['profile'] == null ? '还没有配置' : '还没有自定义规则',
             description: data['profile'] == null
                 ? setupHint
+                : gateways.isNotEmpty
+                ? '已导入的 UniVPN 站点可以在「新建规则」中选为出口。'
                 : '没有自定义规则时，直接使用原配置的匹配顺序。',
             action: data['profile'] == null
                 ? TextButton(
@@ -363,9 +453,15 @@ class _StudioState extends State<Studio> {
                 _RuleTile(
                   key: ValueKey('rule-$index'),
                   rule: rules[index],
+                  alias: aliases[rules[index]['policy']],
+                  uniVpn: gateways[rules[index]['policy']],
                   index: index,
                   narrow: narrow,
                   selected: current == index,
+                  updating: _updatingRule == index,
+                  onEnabled: editable && _updatingRule == null
+                      ? (enabled) => _setRuleEnabled(index, enabled)
+                      : null,
                   onTap: () {
                     setState(() => selected = index);
                     if (narrow) _showRuleDetails(index, rules);
@@ -380,8 +476,7 @@ class _StudioState extends State<Studio> {
       children: [
         _Section(
           title: '分流规则',
-          caption:
-              '${rules.length} 条自定义 · ${clash?['ruleCount'] ?? 0} 条导入${data['dirty'] == true ? ' · 有修改' : ''}',
+          caption: '${rules.length} 条自定义 · $importedCount 条 Clash 导入',
           action: FilledButton.icon(
             key: const ValueKey('new-rule'),
             onPressed: editable ? () => _edit(-1) : null,
@@ -399,47 +494,62 @@ class _StudioState extends State<Studio> {
             onConnections: () => _viewConnections(),
             copy: _copy,
           ),
+        if (importedCount > 0) ...[
+          const SizedBox(height: 12),
+          Align(
+            alignment: Alignment.centerLeft,
+            child: SegmentedButton<bool>(
+              key: const ValueKey('rule-source'),
+              showSelectedIcon: false,
+              segments: const [
+                ButtonSegment(value: false, label: Text('自定义')),
+                ButtonSegment(value: true, label: Text('Clash 导入')),
+              ],
+              selected: {showingClash},
+              onSelectionChanged: (source) =>
+                  setState(() => _showClashRules = source.single),
+            ),
+          ),
+        ],
         if (data['profile'] != null) ...[
           const SizedBox(height: 7),
           Wrap(
             spacing: narrow ? 0 : 6,
             children: [
-              OutlinedButton.icon(
-                key: const ValueKey('choose-application'),
-                onPressed: editable ? _newApplicationRule : null,
-                icon: const Icon(Icons.apps_rounded, size: 18),
-                label: const Text('选择应用'),
-              ),
-              Tooltip(
-                message: data['dirty'] == true ? '先保存当前修改' : '打开本地规则文件',
-                child: TextButton(
-                  onPressed:
-                      canChange &&
-                          data['profile'] != null &&
-                          data['dirty'] != true
-                      ? _openRules
-                      : null,
-                  child: Text(rulesBlocked ? '重新打开规则' : '打开规则'),
+              if (!showingClash) ...[
+                OutlinedButton.icon(
+                  key: const ValueKey('choose-application'),
+                  onPressed: editable ? _newApplicationRule : null,
+                  icon: const Icon(Icons.apps_rounded, size: 18),
+                  label: const Text('选择应用'),
                 ),
-              ),
-              if (!running)
+                Tooltip(
+                  message: data['dirty'] == true ? '先保存当前修改' : '打开本地规则文件',
+                  child: TextButton(
+                    onPressed: canChange && data['dirty'] != true
+                        ? _openRules
+                        : null,
+                    child: Text(rulesBlocked ? '重新打开规则' : '打开规则'),
+                  ),
+                ),
+              ],
+              if (!showingClash ||
+                  (clash?['disabledRuleCount'] as int? ?? 0) > 0)
                 TextButton(
-                  onPressed: editable && data['dirty'] == true
-                      ? _saveRules
+                  onPressed:
+                      (rules.isNotEmpty ||
+                              (clash?['disabledRuleCount'] as int? ?? 0) > 0 ||
+                              (data['defaultOutlet'] as Json?)?['selected'] !=
+                                  null) &&
+                          canChange
+                      ? _exportRules
                       : null,
-                  child: const Text('保存规则'),
+                  child: const Text('导出脚本'),
                 ),
-              TextButton(
-                onPressed:
-                    rules.isNotEmpty && !widget.working && data['busy'] != true
-                    ? _exportRules
-                    : null,
-                child: const Text('导出脚本'),
-              ),
             ],
           ),
         ],
-        if (data['profile'] != null && !rulesBlocked)
+        if (data['profile'] != null && !rulesBlocked && !showingClash)
           _HelpDetails(
             title: '如何检查规则生效',
             message: (data['capture'] as Json?)?['mode'] == 'manual'
@@ -447,11 +557,9 @@ class _StudioState extends State<Studio> {
                 : '启动系统分流 → 在目标应用访问 → 到「连接」核对命中规则。',
           ),
         const SizedBox(height: 14),
-        if (clash != null && rules.isEmpty) ...[
-          _clashRuleSummary(clash),
-          const SizedBox(height: 12),
-        ],
-        if (narrow || current < 0)
+        if (showingClash)
+          _clashRules(clash!)
+        else if (narrow || current < 0)
           list
         else
           Row(
@@ -462,61 +570,37 @@ class _StudioState extends State<Studio> {
               SizedBox(width: 268, child: _inspector(current, rules)),
             ],
           ),
-        if (clash != null && rules.isNotEmpty) ...[
-          const SizedBox(height: 12),
-          _clashRuleSummary(clash),
-        ],
       ],
     );
   }
 
-  Widget _clashRuleSummary(Json clash) {
+  Widget _clashRules(Json clash) {
     final count = clash['ruleCount'] as int;
-    final read = widget.readClashRules;
-    final preview = (clash['rulePreview'] as List? ?? const []).cast<String>();
-    return _Panel(
-      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            children: [
-              const Icon(Icons.rule_folder_outlined, size: 20, color: accent),
-              const SizedBox(width: 8),
-              Expanded(
-                child: Text(
-                  'Clash 原规则 · $count 条',
-                  style: const TextStyle(fontWeight: FontWeight.w700),
-                ),
-              ),
-              if (count > 0 && read != null)
-                TextButton(
-                  onPressed: () => showDialog<void>(
-                    context: context,
-                    builder: (_) => _ImportedClashRulesDialog(
-                      ruleCount: count,
-                      readPage: read,
-                    ),
-                  ),
-                  child: const Text('查看 Clash 原规则'),
-                ),
-            ],
-          ),
-          for (final (index, rule) in preview.indexed)
-            Padding(
-              padding: const EdgeInsets.only(top: 3),
-              child: Tooltip(
-                message: rule,
-                child: Text(
-                  '${index + 1}. $rule',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(fontSize: 12, color: gray),
-                ),
-              ),
-            ),
-        ],
-      ),
+    final revision = clash['rulesRevision'] as String?;
+    final read = widget.readImportedRules;
+    final preview =
+        (clash['rulePreviewRows'] as List?)?.cast<Json>() ??
+        [
+          for (final (index, text)
+              in (clash['rulePreview'] as List? ?? const []).indexed)
+            {'index': index, 'text': text, 'enabled': true},
+        ];
+    return _ImportedClashRules(
+      key: ValueKey(revision ?? data['profile']),
+      ruleCount: count,
+      disabledCount: clash['disabledRuleCount'] as int? ?? 0,
+      preview: preview,
+      readPage: read == null ? null : (offset) => read(offset, revision),
+      aliases: policyAliases,
+      canEdit: editable,
+      running: running,
+      setEnabled: revision == null || read == null
+          ? null
+          : (index, enabled) => widget.command('setImportedRuleEnabled', {
+              'revision': revision,
+              'index': index,
+              'enabled': enabled,
+            }),
     );
   }
 
@@ -560,6 +644,10 @@ class _StudioState extends State<Studio> {
   }) {
     final rule = rules[index];
     final port = rule['port'] as String;
+    final policy = rule['policy'] as String;
+    final alias = policyAliases[policy];
+    final gateway = _uniVpnOutlets[policy];
+    final enabled = rule['enabled'] != false;
     void act(String action) {
       if (close == null) {
         _ruleAction(action, index);
@@ -605,13 +693,48 @@ class _StudioState extends State<Studio> {
               child: VerticalDivider(width: 1, color: hairline),
             ),
           ),
-          _PathNode('配置的出口', rule['policy'] as String, endpoint: true),
+          _PathNode(
+            '配置的出口',
+            alias ?? (gateway == null ? policy : _uniVpnOutletName(gateway)),
+            endpoint: true,
+            original: alias == null ? null : policy,
+          ),
+          if (gateway != null)
+            Text(
+              _uniVpnOutletStatus(gateway),
+              style: const TextStyle(color: gray),
+            ),
+          if (!enabled)
+            const Padding(
+              padding: EdgeInsets.only(top: 8),
+              child: Text('规则已停用', style: TextStyle(color: gray)),
+            ),
           const SizedBox(height: 8),
           TextButton.icon(
-            onPressed: () => _viewConnections(rule['target'] as String),
+            onPressed: rule['kind'] == 0
+                ? data['checkingApplicationRoute'] == true
+                      ? null
+                      : () => _perform('diagnoseApplicationRoute', {
+                          'index': index,
+                        })
+                : () => _viewConnections(rule['target'] as String),
             icon: const Icon(Icons.fact_check_outlined, size: 17),
-            label: const Text('检查这条规则'),
+            label: Text(
+              rule['kind'] == 0 && data['checkingApplicationRoute'] == true
+                  ? '正在诊断…'
+                  : '检查这条规则',
+            ),
           ),
+          if (rule['kind'] == 0) ...[
+            if (data['applicationRouteDiagnosis'] case final Json diagnosis
+                when diagnosis['application'] == rule['target'] &&
+                    diagnosis['policy'] == policy)
+              _ApplicationRouteDiagnosis(diagnosis),
+            TextButton(
+              onPressed: () => _viewConnections(rule['target'] as String),
+              child: const Text('查看应用连接记录'),
+            ),
+          ],
           const SizedBox(height: 15),
           const Divider(height: 1),
           const SizedBox(height: 9),
@@ -798,8 +921,11 @@ class _StudioState extends State<Studio> {
       monitoring: data['monitoringConnections'] == true,
       stale: data['connectionsStale'] == true,
       running: running,
+      manualCapture: _manualCapture,
       probe: _connectionProbe(),
       onRoute: editable ? _quickRoute : null,
+      readTrace: widget.readTrace,
+      command: widget.command,
     ),
     _ConnectionMode.records => _connectionRecords(),
     _ConnectionMode.logs => _RuntimeLogs(
@@ -830,11 +956,40 @@ class _StudioState extends State<Studio> {
 
   Widget _connectionRecords() {
     final all = rows('records');
-    final failures = all.where((item) => item['problem'] != null).toList();
+    final certificatePending = all
+        .where((item) => item['certificatePending'] == true)
+        .toList();
+    final outletUnavailable = all
+        .where(
+          (item) =>
+              item['certificatePending'] != true &&
+              (item['problem'] as String?)?.startsWith('UniVPN 账号未认证') == true,
+        )
+        .toList();
+    final failures = all
+        .where(
+          (item) =>
+              item['problem'] != null &&
+              item['certificatePending'] != true &&
+              (item['problem'] as String?)?.startsWith('UniVPN 账号未认证') != true,
+        )
+        .toList();
+    final pendingOutlets = certificatePending
+        .map((item) => item['outlet'] as String?)
+        .whereType<String>()
+        .toSet();
+    final pendingCount = certificatePending.length;
+    final unavailableCount = outletUnavailable.length;
+    final unavailableOutlets = outletUnavailable
+        .map((item) => item['outlet'] as String?)
+        .whereType<String>()
+        .toSet();
     final shown = (onlyFailures ? failures : all)
         .where(
           (item) =>
-              '${item['target']} ${item['matchedRule'] ?? ''} ${item['outlet']}'
+              '${item['target']} ${item['matchedRule'] ?? ''} ${item['outlet']} '
+                      '${item['process'] ?? ''} ${item['application'] ?? ''} '
+                      '${(item['processAncestors'] as List? ?? const []).join(' ')}'
                   .toLowerCase()
                   .contains(connectionQuery),
         )
@@ -842,10 +997,96 @@ class _StudioState extends State<Studio> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        if (pendingCount > 0) ...[
+          _Panel(
+            padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    const Icon(
+                      Icons.verified_user_outlined,
+                      size: 20,
+                      color: caution,
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        '证书待确认 · ${pendingOutlets.length} 个出口',
+                        style: const TextStyle(fontWeight: FontWeight.w700),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  '这些连接已命中 UniVPN 规则，但认证前被安全拒绝。'
+                  '期间有 $pendingCount 条连接因此未转发；'
+                  '确认证书后请新建连接。',
+                  style: const TextStyle(color: gray),
+                ),
+                for (final outlet in pendingOutlets) ...[
+                  const SizedBox(height: 6),
+                  Text(outlet, overflow: TextOverflow.ellipsis),
+                ],
+                TextButton(
+                  onPressed: _showUniVpnSites,
+                  child: const Text('核对网关证书'),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 12),
+        ],
+        if (unavailableCount > 0) ...[
+          _Panel(
+            padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    const Icon(
+                      Icons.key_off_outlined,
+                      size: 20,
+                      color: caution,
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        'UniVPN 待认证 · ${unavailableOutlets.length} 个出口',
+                        style: const TextStyle(fontWeight: FontWeight.w700),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  '这些连接已命中 UniVPN 规则，但账号尚未认证，本次未发起连接。'
+                  '期间有 $unavailableCount 条连接因此未转发；'
+                  '完成认证后请新建连接。',
+                  style: const TextStyle(color: gray),
+                ),
+                for (final outlet in unavailableOutlets) ...[
+                  const SizedBox(height: 6),
+                  Text(outlet, overflow: TextOverflow.ellipsis),
+                ],
+                TextButton(
+                  onPressed: _showUniVpnSites,
+                  child: const Text('前往认证'),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 12),
+        ],
         _Section(
           title: '连接记录',
           caption:
-              '${data['running'] == true ? '本次会话' : '上次会话（代理已停止）'} · ${all.length} 条 · ${failures.length} 条拦截或失败',
+              '${data['running'] == true ? '本次会话' : '上次会话（代理已停止）'} · ${all.length} 条 · '
+              '${failures.length} 条拦截或失败${pendingCount > 0 ? ' · $pendingCount 条证书待确认' : ''}'
+              '${unavailableCount > 0 ? ' · $unavailableCount 条待认证' : ''}',
           action: FilterChip(
             label: const Text('仅拦截/失败'),
             selected: onlyFailures,
@@ -918,6 +1159,13 @@ class _StudioState extends State<Studio> {
                           overflow: TextOverflow.ellipsis,
                           style: const TextStyle(color: gray),
                         ),
+                        if (item['process'] != null ||
+                            item['application'] != null)
+                          Text(
+                            _connectionApplication(item),
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(color: gray, fontSize: 12),
+                          ),
                         Text(
                           '命中：${_matchedRuleLabel(item['matchedRule'] as String?)}',
                           maxLines: 2,
@@ -927,6 +1175,20 @@ class _StudioState extends State<Studio> {
                       ],
                     ),
                   ),
+                  if ((widget.readTrace, item['id']) case (
+                    final read?,
+                    final String flowId,
+                  ))
+                    IconButton(
+                      tooltip: '查看连接报文',
+                      onPressed: () => _showConnectionTrace(
+                        context,
+                        flowId: flowId,
+                        target: item['target'] as String,
+                        readTrace: read,
+                      ),
+                      icon: const Icon(Icons.data_object_rounded, size: 20),
+                    ),
                   _ConnectionActions(
                     item: item,
                     onRoute: editable ? _quickRoute : null,
@@ -935,10 +1197,26 @@ class _StudioState extends State<Studio> {
                   ConstrainedBox(
                     constraints: const BoxConstraints(maxWidth: 112),
                     child: Tooltip(
-                      message: item['problem'] as String? ?? '核心已将此连接交给显示的出口',
+                      message: item['certificatePending'] == true
+                          ? '证书待确认，本次未发起认证'
+                          : (item['problem'] as String?)?.startsWith(
+                                  'UniVPN 账号未认证',
+                                ) ==
+                                true
+                          ? 'UniVPN 账号未认证，本次未发起连接'
+                          : item['problem'] as String? ?? '核心已将此连接交给显示的出口',
                       child: _Chip(
-                        item['problem'] as String? ?? '已转发',
-                        warning: item['problem'] != null,
+                        item['certificatePending'] == true
+                            ? '证书待确认'
+                            : (item['problem'] as String?)?.startsWith(
+                                    'UniVPN 账号未认证',
+                                  ) ==
+                                  true
+                            ? '待认证'
+                            : item['problem'] as String? ?? '已转发',
+                        warning:
+                            item['problem'] != null ||
+                            item['certificatePending'] == true,
                       ),
                     ),
                   ),
@@ -954,13 +1232,18 @@ class _StudioState extends State<Studio> {
     final ready = widget.platformNotice == null && data.isNotEmpty;
     final canImport = ready && canChange;
     final policyGroups = rows('policyGroups');
+    final renameablePolicies = {
+      ..._routeOutlets,
+      for (final group in policyGroups)
+        ...(group['options'] as List).cast<String>(),
+    }.where((policy) => policy != 'DIRECT' && policy != 'REJECT').toList();
     final detected = data['detectedClash'] as Json?;
     final preview = data['clashImportPreview'] as Json?;
     final clash = data['clash'] as Json?;
     final clashCard = _setting(
       Icons.description_outlined,
       'Clash 配置',
-      data['profile'] as String? ?? '尚未导入',
+      clash == null ? '尚未导入' : data['profile'] as String? ?? '尚未导入',
       null,
       Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -978,10 +1261,11 @@ class _StudioState extends State<Studio> {
               Text(
                 'YAML 节点提供器：${(clash['proxyProviderNames'] as List).join('、')}',
               ),
-            TextButton(
-              onPressed: () => widget.onNavigate(0),
-              child: Text('已导入 ${clash['ruleCount']} 条原规则 · 前往规则'),
-            ),
+            if (clash['ruleCount'] as int > 0)
+              TextButton(
+                onPressed: _openClashRules,
+                child: Text('已导入 ${clash['ruleCount']} 条原规则 · 前往规则'),
+              ),
             const Divider(),
           ],
           if (ready) ...[
@@ -1159,11 +1443,18 @@ class _StudioState extends State<Studio> {
         _Section(
           title: '工作区配置',
           caption: data['profile'] == null ? setupHint : '管理配置、出口和流量接入。',
-          action: OutlinedButton(
-            onPressed: ready && data['canStart'] == true && !widget.working
-                ? () => _perform('validate')
-                : null,
-            child: const Text('校验配置'),
+          action: Wrap(
+            spacing: 8,
+            runSpacing: 6,
+            children: [
+              OutlinedButton(
+                onPressed: ready && data['canStart'] == true && !widget.working
+                    ? () => _perform('validate')
+                    : null,
+                child: const Text('校验配置'),
+              ),
+              WindowExitButton(enabled: !widget.working),
+            ],
           ),
         ),
         const SizedBox(height: 13),
@@ -1172,35 +1463,78 @@ class _StudioState extends State<Studio> {
           _Notice(issue, warning: true),
           const SizedBox(height: 8),
         ],
-        if (policyGroups.isNotEmpty) ...[
+        if (data['defaultOutlet'] is Json ||
+            policyGroups.isNotEmpty ||
+            renameablePolicies.isNotEmpty) ...[
           _setting(
             Icons.alt_route_rounded,
-            '策略组选项',
-            running
+            '出口与策略组',
+            policyGroups.isEmpty
+                ? '${_routeOutlets.length} 个可选出口'
+                : running
                 ? (pendingChanges ? '待应用选择' : '当前选中的出口')
                 : (policySelectionDirty ? '待保存选择' : '已选出口 · 启动后生效'),
             null,
             Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
+                if (data['defaultOutlet'] case final Json fallback) ...[
+                  _defaultOutlet(fallback),
+                  const SizedBox(height: 10),
+                ],
+                if (renameablePolicies.isNotEmpty)
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: OutlinedButton.icon(
+                      key: const ValueKey('manage-policy-aliases'),
+                      onPressed: canImport
+                          ? () => showDialog<void>(
+                              context: context,
+                              builder: (_) => _PolicyAliasesDialog(
+                                policies: renameablePolicies,
+                                aliases: policyAliases,
+                                uniVpnOutlets: _uniVpnOutlets,
+                                submit: (policy, alias) => widget.command(
+                                  'setPolicyAlias',
+                                  {'policy': policy, 'alias': alias},
+                                ),
+                              ),
+                            )
+                          : null,
+                      icon: const Icon(Icons.drive_file_rename_outline_rounded),
+                      label: const Text('管理出口名称'),
+                    ),
+                  ),
                 for (final (index, group) in policyGroups.indexed) ...[
-                  if (index > 0) const SizedBox(height: 12),
+                  if (index > 0 || renameablePolicies.isNotEmpty)
+                    const SizedBox(height: 12),
                   _policyGroup(group),
                 ],
-                _HelpDetails(
-                  title: '出口选择说明',
-                  message: running
-                      ? '切换后点击「保存并应用」，新连接使用更新后的选择，代理继续运行。'
-                      : '选择后可先保存，启动代理时生效。',
-                ),
-                if (!running && policySelectionDirty) ...[
+                if (policyGroups.isNotEmpty)
+                  _HelpDetails(
+                    title: '出口选择说明',
+                    message: running
+                        ? '切换后点击「保存并应用」，新连接使用更新后的选择，代理继续运行。'
+                        : '选择后可先保存，启动代理时生效。',
+                  ),
+                if (!running &&
+                    (policySelectionDirty || data['dirty'] == true)) ...[
                   const SizedBox(height: 12),
                   Align(
                     alignment: Alignment.centerLeft,
                     child: FilledButton.tonal(
                       key: const ValueKey('save-policy-selection'),
-                      onPressed: editable ? _saveRules : null,
-                      child: const Text('保存策略组选择'),
+                      onPressed: editable && !_savingRules
+                          ? () => _saveRuleChanges('saveRules')
+                          : null,
+                      child: Text(
+                        _savingRules
+                            ? '正在保存…'
+                            : policySelectionDirty &&
+                                  data['defaultOutlet'] == null
+                            ? '保存策略组选择'
+                            : '保存规则与出口',
+                      ),
                     ),
                   ),
                 ],
@@ -1226,6 +1560,7 @@ class _StudioState extends State<Studio> {
             update: update,
             startup: data['startup'] as Json?,
             enabled: ready && !widget.working && data['busy'] != true,
+            canRecheckRecovery: data['canRecheckUpdateRecovery'] == true,
             command: _perform,
           ),
           const SizedBox(height: 14),
@@ -1248,24 +1583,87 @@ class _StudioState extends State<Studio> {
     );
   }
 
+  Widget _defaultOutlet(Json state) {
+    final inherited = state['inherited'] as String;
+    final selected = state['selected'] as String?;
+    final policy = selected ?? inherited;
+    final options = _routeOutlets;
+    final aliases = policyAliases;
+    final gateways = _uniVpnOutlets;
+    final gateway = gateways[policy];
+    final inheritedName = aliases[inherited] ?? _builtInOutlet(inherited);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        InputDecorator(
+          decoration: const InputDecoration(labelText: '默认出口'),
+          child: DropdownButtonHideUnderline(
+            child: DropdownButton<String>(
+              key: const ValueKey('default-outlet'),
+              isExpanded: true,
+              itemHeight: null,
+              value: selected ?? '',
+              items: [
+                DropdownMenuItem(
+                  value: '',
+                  child: _OutletLabel(
+                    inherited,
+                    builtInLabel: '跟随配置（$inheritedName）',
+                  ),
+                ),
+                for (final option in options)
+                  DropdownMenuItem(
+                    value: option,
+                    child: _OutletLabel(
+                      option,
+                      alias: aliases[option],
+                      uniVpn: gateways[option],
+                      builtInLabel: _builtInOutlet(option),
+                    ),
+                  ),
+                if (selected != null && !options.contains(selected))
+                  DropdownMenuItem(
+                    value: selected,
+                    enabled: false,
+                    child: _OutletLabel(selected, builtInLabel: '出口已缺失'),
+                  ),
+              ],
+              onChanged: editable
+                  ? (value) {
+                      if (value == null || value == (selected ?? '')) return;
+                      _perform('setDefaultOutlet', {
+                        'policy': value.isEmpty ? null : value,
+                      });
+                    }
+                  : null,
+            ),
+          ),
+        ),
+        const SizedBox(height: 6),
+        const Text('只用于未命中前面规则的新连接。', style: TextStyle(color: gray)),
+        if (gateway != null)
+          _UniVpnOutletNotice(
+            gateway: gateway,
+            manualCapture: _manualCapture,
+            onAccounts: _showUniVpnSites,
+          ),
+      ],
+    );
+  }
+
   Widget _policyGroup(Json group) {
     final name = group['name'] as String;
     final options = (group['options'] as List).cast<String>();
     final selectedPolicy = group['selected'] as String?;
-
-    Widget label(String text) => Tooltip(
-      message: text,
-      child: Text(text, maxLines: 1, overflow: TextOverflow.ellipsis),
+    final aliases = policyAliases;
+    final gateways = _uniVpnOutlets;
+    Widget label(String policy, {bool isDefault = false}) => _OutletLabel(
+      policy,
+      alias: aliases[policy],
+      uniVpn: gateways[policy],
+      builtInLabel: policy == 'DIRECT' ? '直连·使用本机出口' : null,
+      isDefault: isDefault,
     );
-
-    String policyLabel(String policy) =>
-        policy == 'DIRECT' ? '直连·使用本机出口' : policy;
-
-    final hint = options.isEmpty
-        ? '请先校验配置以加载出口'
-        : selectedPolicy == null
-        ? '默认：首项（${policyLabel(options.first)}）'
-        : policyLabel(selectedPolicy);
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1273,21 +1671,23 @@ class _StudioState extends State<Studio> {
         label(name),
         const SizedBox(height: 4),
         Semantics(
-          label: '$name 的出口',
+          label: '${aliases[name] ?? name} 的出口',
           child: InputDecorator(
             decoration: const InputDecoration(isDense: true),
             child: DropdownButtonHideUnderline(
               child: DropdownButton<String>(
                 key: ValueKey('policy-group-$name'),
                 isExpanded: true,
+                itemHeight: null,
                 value: options.contains(selectedPolicy) ? selectedPolicy : null,
-                hint: label(hint),
+                hint: options.isEmpty
+                    ? const Text('请先校验配置以加载出口')
+                    : selectedPolicy == null
+                    ? label(options.first, isDefault: true)
+                    : label(selectedPolicy),
                 items: [
                   for (final policy in options)
-                    DropdownMenuItem(
-                      value: policy,
-                      child: label(policyLabel(policy)),
-                    ),
+                    DropdownMenuItem(value: policy, child: label(policy)),
                 ],
                 onChanged: canChange && options.isNotEmpty
                     ? (value) {
@@ -1354,7 +1754,7 @@ class _StudioState extends State<Studio> {
       return;
     }
     if (command == 'confirmClashImport') {
-      widget.onNavigate(0);
+      _openClashRules();
     }
     if (!const {
       'validate',
@@ -1423,8 +1823,15 @@ class _StudioState extends State<Studio> {
   Future<void> _showUniVpnSites() => showDialog<void>(
     context: context,
     builder: (_) => _SavedUniVpnSites(
-      readGateways: () =>
-          ((data['uniVpn'] as Json)['gateways'] as List).cast<Json>(),
+      credentialCommand: canChange ? widget.command : null,
+      readGateways: () => [
+        for (final gateway
+            in ((data['uniVpn'] as Json)['gateways'] as List).cast<Json>())
+          if (policyAliases[gateway['policy']] case final alias?)
+            {...gateway, 'policyAlias': alias}
+          else
+            gateway,
+      ],
       copy: _copyText,
       systemCaptureActive:
           data['capture'] is Json &&
@@ -1470,7 +1877,6 @@ class _StudioState extends State<Studio> {
 
   Future<void> _openRules() =>
       _pick('loadRules', const XTypeGroup(label: '分流规则', extensions: ['json']));
-  Future<void> _saveRules() => _perform('saveRules');
   Future<void> _exportRules() =>
       _saveFile('exportRules', 'routing-rules.js', 'js');
 
@@ -1498,7 +1904,10 @@ class _StudioState extends State<Studio> {
     final changed = await showDialog<bool>(
       context: context,
       builder: (_) => _Editor(
-        options: (data['policies'] as List).cast<String>(),
+        readOutlets: () => (policies: _routeOutlets, gateways: _uniVpnOutlets),
+        aliases: policyAliases,
+        manualCapture: _manualCapture,
+        onAccounts: _showUniVpnSites,
         initialKind: kind,
         initialTarget: target,
         quick: true,
@@ -1552,7 +1961,10 @@ class _StudioState extends State<Studio> {
       context: context,
       builder: (_) => _Editor(
         rule: index == -1 ? null : entries[index],
-        options: (data['policies'] as List).cast<String>(),
+        readOutlets: () => (policies: _routeOutlets, gateways: _uniVpnOutlets),
+        aliases: policyAliases,
+        manualCapture: _manualCapture,
+        onAccounts: _showUniVpnSites,
         initialKind: initialKind,
         readApplications: widget.readApplications,
         initialTarget: application,
@@ -1561,7 +1973,10 @@ class _StudioState extends State<Studio> {
       ),
     );
     if (changed == true && mounted) {
-      setState(() => selected = index == -1 ? entries.length : index);
+      setState(() {
+        selected = index == -1 ? entries.length : index;
+        _showClashRules = false;
+      });
     }
   }
 

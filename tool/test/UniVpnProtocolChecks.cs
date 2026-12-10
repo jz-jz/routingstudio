@@ -33,12 +33,72 @@ public static class UniVpnProtocolChecks
         await VerifyRejectionsAsync(ct);
         await VerifyPhysicalDialRejectsLocalFallbackAsync(ct);
         await VerifyTlsFailureAsync(ct);
+        await VerifyAuthenticationDeadlinesAsync(ct);
         await VerifyLegacyHelloAsync(ct);
         await VerifyLegacyLoginAsync(ct);
         await VerifyLegacyLeaseAsync(ct);
         VerifyShortPacketPadding();
         await VerifyPinnedTlsAndLegacySessionAsync(ct);
         await VerifyLegacyLeaseRevokedAsync(ct);
+    }
+
+    private static async Task VerifyAuthenticationDeadlinesAsync(CancellationToken ct)
+    {
+        using X509Certificate2 certificate = CreateLoopbackCertificate(DateTimeOffset.UtcNow.AddDays(-1),
+            DateTimeOffset.UtcNow.AddDays(1));
+        string pin = certificate.GetCertHashString(HashAlgorithmName.SHA256);
+        TimeSpan networkTimeout = TimeSpan.FromSeconds(2);
+        foreach (bool waitForOtp in new[] { false, true })
+        {
+            await WithLoopbackTlsAsync(certificate, async (socket, gateway, handshake, token) =>
+            {
+                var account = new UniVpnGateway("127.0.0.1", ((IPEndPoint)socket.RemoteEndPoint).Port, "deadline", pin);
+                int attempts = 0;
+                await using var coordinator = new UniVpnCoordinator(openSession: async (options, password, otp, deadline) =>
+                {
+                    Interlocked.Increment(ref attempts);
+                    var (tls, _) = await UniVpnSession.AuthenticateTlsAsync(socket, TlsName, deadline, pin);
+                    using (tls)
+                    {
+                        byte[] result = await UniVpnProtocol.AuthenticateAsync(tls, options, password, otp, deadline);
+                        CryptographicOperations.ZeroMemory(result);
+                        throw new InvalidOperationException("静默网关不应返回认证结果");
+                    }
+                }, authenticationTimeout: networkTimeout);
+
+                coordinator.Connect(account, "loopback-test", "realm", TlsName, onDemand: waitForOtp);
+                Task<UniVpnSession> remaining = coordinator.EnsureConnectedAsync(account, token);
+                await handshake;
+                // 收到了完整 Hello，服务端保持 TLS 连接，客户端只能靠自己的期限结束等待。
+                await gateway.ReadExactlyAsync(new byte[340], token);
+                if (waitForOtp)
+                {
+                    await gateway.WriteAsync(Convert.FromHexString("C192A4D60100000400000000"), token);
+                    CryptographicOperations.ZeroMemory(await ReadWireAsync(gateway, 0x01, token));
+                    await gateway.WriteAsync(Convert.FromHexString("C192A4D60101000D00000001000000000002000101"), token);
+                    while (coordinator.GetState(account).status == "connecting")
+                        await Task.Delay(10, token);
+                    Check(coordinator.GetState(account).needsOtp, "等待网关验证码挑战");
+
+                    using var quitter = CancellationTokenSource.CreateLinkedTokenSource(token);
+                    Task<UniVpnSession> waiting = coordinator.EnsureConnectedAsync(account, quitter.Token);
+                    quitter.Cancel();
+                    await RejectAsync<OperationCanceledException>(() => waiting);
+                    await Task.Delay(networkTimeout + TimeSpan.FromMilliseconds(200), token);
+                    Check(coordinator.GetState(account) is { status: "waitingOtp", needsOtp: true } && !remaining.IsCompleted,
+                        "人工等待可超过网关期限，单条流量取消不影响共享认证");
+
+                    coordinator.SubmitOtp(account, "123456");
+                    CryptographicOperations.ZeroMemory(await ReadWireAsync(gateway, 0x02, token));
+                }
+
+                Check(await remaining.WaitAsync(token) == null &&
+                    coordinator.GetState(account) is { status: "failed", onDemand: false, error: "连接 UniVPN 网关超时。" },
+                    waitForOtp ? "提交验证码后网关静默，认证退出并报告超时" : "TLS 后 Hello 静默，手动认证退出并报告超时");
+                Check(await coordinator.EnsureConnectedAsync(account, token) == null && Volatile.Read(ref attempts) == 1,
+                    "超时后不会重新发送已保存的密码");
+            }, ct);
+        }
     }
 
     private static async Task VerifyTranscriptsAsync(CancellationToken ct)
@@ -429,8 +489,10 @@ public static class UniVpnProtocolChecks
                 await VerifyLegacySessionAsync(client, server, token);
             }
         }, ct, receivedTls);
-        await WithLoopbackTlsAsync(valid, (socket, _, _, token) =>
-            RejectPinAsync(socket, wrongPin, token), ct);
+        await VerifyCertificateRejectionAsync(valid, TlsName, null, UniVpnCertificateIssue.UntrustedRoot, ct);
+        await VerifyCertificateRejectionAsync(valid, "different-gateway.test", null,
+            UniVpnCertificateIssue.UntrustedRoot | UniVpnCertificateIssue.NameMismatch, ct);
+        await VerifyCertificateRejectionAsync(valid, TlsName, wrongPin, UniVpnCertificateIssue.PinMismatch, ct);
 
         // 先确认对端确实能够呈现该过期证书；随后由生产校验拒绝同一个指纹。
         await WithLoopbackTlsAsync(expired, async (socket, _, serverHandshake, token) =>
@@ -444,8 +506,7 @@ public static class UniVpnProtocolChecks
             }, token);
             await serverHandshake;
         }, ct);
-        await WithLoopbackTlsAsync(expired, (socket, _, _, token) =>
-            RejectPinAsync(socket, expiredPin, token), ct);
+        await VerifyCertificateRejectionAsync(expired, TlsName, expiredPin, UniVpnCertificateIssue.TimeInvalid, ct);
     }
 
     private static async Task VerifyShortTlsFramesAsync(SslStream client, SslStream server,
@@ -489,13 +550,34 @@ public static class UniVpnProtocolChecks
         finally { CryptographicOperations.ZeroMemory(pfx); }
     }
 
-    private static async Task RejectPinAsync(Socket socket, string pin, CancellationToken ct)
+    private static async Task VerifyCertificateRejectionAsync(X509Certificate2 certificate, string name, string pin,
+        UniVpnCertificateIssue expected, CancellationToken ct)
     {
-        await RejectAsync<AuthenticationException>(async () =>
+        await WithLoopbackTlsAsync(certificate, async (socket, server, serverHandshake, token) =>
         {
-            var (candidate, _) = await UniVpnSession.AuthenticateTlsAsync(socket, TlsName, ct, pin);
-            using (candidate) { }
-        });
+            var error = await RejectAsync<UniVpnCertificateException>(async () =>
+            {
+                var (candidate, _) = await UniVpnSession.AuthenticateTlsAsync(socket, name, token, pin);
+                using (candidate) { }
+            });
+            Check(error.Issue == expected, $"证书故障应为 {expected}，实际为 {error.Issue}");
+
+            try { await serverHandshake; }
+            catch (AuthenticationException) { return; }
+            catch (IOException) { return; }
+
+            int read;
+            try
+            {
+                read = await server.ReadAsync(new byte[1].AsMemory(), token);
+            }
+            catch (IOException readError) when (readError.InnerException is System.ComponentModel.Win32Exception)
+            {
+                // 服务端先完成握手时，Schannel 可能在第一次读取时才报告证书拒绝告警。
+                return;
+            }
+            Check(read == 0, "客户端拒绝证书后，服务端不得收到任何解密应用数据");
+        }, ct);
     }
 
     private static async Task WithLoopbackTlsAsync(X509Certificate2 certificate,
@@ -510,8 +592,9 @@ public static class UniVpnProtocolChecks
         using var client = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
         await client.ConnectAsync(listener.LocalEndpoint, token);
         using Socket peer = await listener.AcceptSocketAsync(token);
-        using var server = new SslStream(receivedTls == null
-            ? new NetworkStream(peer, ownsSocket: true) : new RecordingNetworkStream(peer, receivedTls));
+        using NetworkStream transport = receivedTls == null
+            ? new NetworkStream(peer, ownsSocket: true) : new RecordingNetworkStream(peer, receivedTls);
+        using var server = new SslStream(transport, leaveInnerStreamOpen: true);
         Task serverHandshake = server.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
         {
             ServerCertificate = certificate,
@@ -523,11 +606,17 @@ public static class UniVpnProtocolChecks
         }
         finally
         {
-            await step.CancelAsync();
+            client.Dispose();
             try { await serverHandshake; }
             catch (AuthenticationException) { }
             catch (IOException) { }
             catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        }
+        if (receivedTls != null)
+        {
+            // 握手失败时 SslStream 可能提早停止读包，继续从 TCP 读到关闭，覆盖迟到的记录。
+            byte[] buffer = new byte[4096];
+            while (await transport.ReadAsync(buffer.AsMemory(), token) != 0) { }
         }
     }
 
@@ -595,10 +684,10 @@ public static class UniVpnProtocolChecks
         return bytes;
     }
 
-    private static async Task RejectAsync<T>(Func<Task> action) where T : Exception
+    private static async Task<T> RejectAsync<T>(Func<Task> action) where T : Exception
     {
         try { await action(); }
-        catch (T) { return; }
+        catch (T error) { return error; }
         throw new InvalidOperationException("未拒绝无效输入：" + typeof(T).Name);
     }
 

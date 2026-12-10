@@ -171,8 +171,7 @@ internal sealed class UniVpnPacketOutlet : IAsyncDisposable
             throw new UniVpnIpv4TargetException("所选 UniVPN 通道仅支持 IPv4；此目标只有 IPv6 地址且没有可信域名 [univpn_ipv6_unsupported]。");
         try
         {
-            return await NativeEgress.ResolveAsync(host, allowIpv6: false, cancellation, requirePhysicalDns: true)
-                .ConfigureAwait(false);
+            return await NativeEgress.ResolveTunnelIpv4Async(host, cancellation).ConfigureAwait(false);
         }
         catch (SocketException error) when (error.SocketErrorCode is SocketError.HostNotFound or SocketError.NoData)
         {
@@ -869,13 +868,12 @@ internal sealed class UniVpnPacketOutlet : IAsyncDisposable
 
 internal static partial class NativeEgress
 {
-    // 代理入口需要同一份活动物理出口快照，域名不能退回系统默认 DNS。
-    internal static Task<IPAddress[]> ResolveAsync(string host, bool allowIpv6, CancellationToken cancellation,
-        bool requirePhysicalDns)
+    // A 查询仍通过物理 DNS 发送，返回的 IPv4 地址由隧道使用。
+    internal static Task<IPAddress[]> ResolveTunnelIpv4Async(string host, CancellationToken cancellation)
     {
         var binding = Volatile.Read(ref current);
-        if (requirePhysicalDns && binding == null && !IPAddress.TryParse(host, out _))
+        if (binding == null && !IPAddress.TryParse(host, out _))
             throw new IOException("UniVPN 代理出口尚未配置物理 DNS，请先启用捕获或使用 IPv4 地址。");
-        return ResolveAsync(host, allowIpv6, binding, cancellation);
+        return ResolveAsync(host, allowIpv6: false, binding, cancellation);
     }
 }

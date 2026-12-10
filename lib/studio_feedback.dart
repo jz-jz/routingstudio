@@ -116,6 +116,75 @@ class _RoutingFeedback extends StatelessWidget {
   }
 }
 
+class _ApplicationRouteDiagnosis extends StatelessWidget {
+  const _ApplicationRouteDiagnosis(this.data);
+  final Json data;
+
+  @override
+  Widget build(BuildContext context) {
+    final hops = (data['localHops'] as List).cast<Json>();
+    final active = data['activeConnections'] as int;
+    final selected = data['selectedOutletConnections'] as int;
+    final outlets = (data['observedOutlets'] as List).cast<String>();
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          '分流诊断 · ${data['checkedAt']}',
+          style: const TextStyle(color: gray),
+        ),
+        if (data['issue'] case final String issue)
+          _Notice(issue, warning: true)
+        else ...[
+          if (data['enabled'] == false)
+            const Text('规则已停用；已有连接可能继续保持原出口，新连接会匹配剩余规则。')
+          else if (data['running'] != true)
+            const Text('代理未运行，已保存的规则还没有接管应用流量。')
+          else if (data['pendingChanges'] == true)
+            const Text('规则有待应用变更，当前连接仍使用之前的运行配置。')
+          else if (data['captureMode'] == 'tun' &&
+              data['captureActive'] != true)
+            const Text('系统流量接入尚未确认，不能据此判断应用已被接管。')
+          else if (data['connectionsFresh'] != true)
+            const Text('连接快照尚未更新，暂不能确认这条规则的实际出口。')
+          else if (active == 0)
+            const Text('尚未观察到此应用经过本工作台的实时连接，不能确认出口已生效。')
+          else ...[
+            Text('$active 条实时连接，$selected 条使用配置的出口。'),
+            if (selected < active)
+              Text('观察到的出口：${outlets.join('、')}。热应用保留了已有连接，应用重新连接后才会匹配新规则。'),
+          ],
+          for (final hop in hops)
+            Padding(
+              padding: const EdgeInsets.only(top: 8),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    hop['managed'] == true
+                        ? '已接入本工作台 · ${hop['connections']} 条'
+                        : '检测到其他本机连接 · ${hop['connections']} 条',
+                    style: const TextStyle(fontWeight: FontWeight.w600),
+                  ),
+                  if (hop['managed'] != true)
+                    const Text('若应用仍复用之前的代理连接，暂时无法确认这些连接的原始应用和出口。'),
+                ],
+              ),
+            ),
+          if (hops.any((hop) => hop['managed'] != true))
+            const Padding(
+              padding: EdgeInsets.only(top: 6),
+              child: Text(
+                '本机回环连接保持排除，局域网目标继续按规则分流。',
+                style: TextStyle(color: gray),
+              ),
+            ),
+        ],
+      ],
+    );
+  }
+}
+
 class _ExitCheckProgress extends StatelessWidget {
   const _ExitCheckProgress();
 

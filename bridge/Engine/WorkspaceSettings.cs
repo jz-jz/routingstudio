@@ -10,6 +10,8 @@ namespace RoutingStudio
     internal sealed class WorkspaceSettings
     {
         private static readonly UTF8Encoding Utf8 = new UTF8Encoding(false, true);
+        private static readonly IReadOnlySet<string> NoDisabledRules = new HashSet<string>(StringComparer.Ordinal);
+        private static readonly IReadOnlyDictionary<string, string> NoAliases = new Dictionary<string, string>(StringComparer.Ordinal);
         private readonly string path;
         private SettingsData data;
 
@@ -25,6 +27,10 @@ namespace RoutingStudio
             if (data.PolicySelections == null || data.PolicySelections.Values.Any(selection =>
                 selection?.Imported == null || selection.Saved == null))
                 throw new InvalidDataException("工作区策略组选择格式有误。");
+            if (data.DisabledImportedRules == null || data.DisabledImportedRules.Values.Any(rules => rules == null) ||
+                data.PolicyAliases == null || data.PolicyAliases.Values.Any(aliases => aliases == null ||
+                    aliases.Values.Any(alias => string.IsNullOrWhiteSpace(alias) || !ValidPolicyAlias(alias))))
+                throw new InvalidDataException("工作区规则覆盖或出口别名格式有误。");
             foreach (var choices in data.PolicySelections.Values)
                 foreach (var entry in choices.Imported.Concat(choices.Saved))
                 {
@@ -46,11 +52,15 @@ namespace RoutingStudio
             data.Applications = applications;
             if (data.CaptureMode is not ("tun" or "manual"))
                 throw new InvalidDataException("工作区流量接入模式无效。");
+            if ((data.UniVpnGateways ?? []).Any(gateway => gateway.PolicyId is { } id &&
+                (id.Length != 12 || id.Any(character => character is not (>= '0' and <= '9' or >= 'A' and <= 'F')))))
+                throw new InvalidDataException("工作区 UniVPN 出口标识无效。");
         }
 
         internal string ProfilePath { get { return data.ProfilePath; } set { data.ProfilePath = value; } }
         internal string ProfileFingerprint { get => data.ProfileFingerprint; set => data.ProfileFingerprint = value; }
         internal string ClashSubscriptionName { get => data.ClashSubscriptionName; set => data.ClashSubscriptionName = value; }
+        internal string ClashSubscriptionUid { get => data.ClashSubscriptionUid; set => data.ClashSubscriptionUid = value; }
         internal string RulesPath { get { return data.RulesPath; } set { data.RulesPath = value; } }
         internal string DefaultRulesPath => Path.Combine(Path.GetDirectoryName(path), "rules.json");
         internal bool UniVpnAutoImport => data.UniVpnAutoImport;
@@ -96,6 +106,33 @@ namespace RoutingStudio
             Save(updated);
         }
 
+        internal IReadOnlySet<string> DisabledImportedRules(string source) =>
+            source != null && data.DisabledImportedRules.TryGetValue(source, out var rules) ? rules : NoDisabledRules;
+
+        internal void SaveDisabledImportedRules(string source, IReadOnlySet<string> disabled)
+        {
+            SettingsData updated = data.Copy();
+            if (disabled.Count == 0) updated.DisabledImportedRules.Remove(source);
+            else updated.DisabledImportedRules[source] = new HashSet<string>(disabled, StringComparer.Ordinal);
+            Save(updated);
+        }
+
+        internal IReadOnlyDictionary<string, string> PolicyAliases(string source) =>
+            source != null && data.PolicyAliases.TryGetValue(source, out var aliases) ? aliases : NoAliases;
+
+        internal void SavePolicyAlias(string source, string policy, string alias)
+        {
+            SettingsData updated = data.Copy();
+            var aliases = new Dictionary<string, string>(PolicyAliases(source), StringComparer.Ordinal);
+            if (alias.Length == 0) aliases.Remove(policy);
+            else aliases[policy] = alias;
+            if (aliases.Count == 0) updated.PolicyAliases.Remove(source);
+            else updated.PolicyAliases[source] = aliases;
+            Save(updated);
+        }
+
+        internal static bool ValidPolicyAlias(string alias) => alias.Length <= 128 && !alias.Any(char.IsControl);
+
         internal void SetCaptureMode(string mode)
         {
             if (mode is not ("tun" or "manual"))
@@ -124,16 +161,54 @@ namespace RoutingStudio
             Save(updated);
         }
 
-        internal UniVpnGateway[] MergeUniVpn(UniVpnGateway[] gateways, bool preserveMissingUsername = true) =>
-            gateways.Select(gateway =>
+        internal UniVpnGateway[] MergeUniVpn(UniVpnGateway[] gateways, bool preserveMissingUsername = true)
+        {
+            var merged = gateways.Select(gateway =>
             {
-                var previous = UniVpnGateways.Where(saved => saved.Host == gateway.Host && saved.Port == gateway.Port).ToArray();
-                return previous.Length == 1 ? gateway with
+                string host = UniVpnCoordinator.NormalizeGatewayHost(gateway.Host);
+                var sameSite = UniVpnGateways.Where(saved =>
+                    UniVpnCoordinator.NormalizeGatewayHost(saved.Host) == host && saved.Port == gateway.Port).ToArray();
+                var previous = sameSite.FirstOrDefault(saved => saved.Username == gateway.Username);
+                if (previous == null && sameSite.Length == 1 &&
+                    (gateway.Username == null || sameSite[0].Username == null) &&
+                    gateways.Count(item => UniVpnCoordinator.NormalizeGatewayHost(item.Host) == host &&
+                        item.Port == gateway.Port) == 1)
+                    previous = sameSite[0];
+                return gateway with
                 {
-                    Username = preserveMissingUsername && gateway.Username == null ? previous[0].Username : gateway.Username,
-                    CertificateSha256 = gateway.CertificateSha256 ?? previous[0].CertificateSha256
-                } : gateway;
+                    Host = previous?.Host ?? gateway.Host,
+                    Username = preserveMissingUsername && gateway.Username == null ? previous?.Username : gateway.Username,
+                    CertificateSha256 = gateway.CertificateSha256 ?? previous?.CertificateSha256,
+                    PolicyId = gateway.PolicyId ?? (previous == null ? null :
+                        previous.PolicyId ?? Profile.UniVpnPolicyId(previous))
+                };
             }).ToArray();
+            if (merged.GroupBy(gateway => (UniVpnCoordinator.NormalizeGatewayHost(gateway.Host),
+                gateway.Port, Username: gateway.Username ?? "")).Any(group => group.Count() > 1))
+                throw new InvalidDataException("同一 UniVPN 网关不能重复保存相同账号，请使用已有站点。");
+
+            // 先保留所有旧标识，避免改名后重导入旧账号时抢占已有规则引用。
+            var reserved = UniVpnGateways.Select(gateway => gateway.PolicyId ?? Profile.UniVpnPolicyId(gateway))
+                .Concat(merged.Where(gateway => gateway.PolicyId != null).Select(gateway => gateway.PolicyId))
+                .ToHashSet(StringComparer.Ordinal);
+            var assigned = new HashSet<string>(StringComparer.Ordinal);
+            for (int index = 0; index < merged.Length; index++)
+            {
+                var gateway = merged[index];
+                string id = gateway.PolicyId;
+                if (id == null)
+                {
+                    id = Profile.UniVpnPolicyId(gateway);
+                    while (reserved.Contains(id))
+                        id = Guid.NewGuid().ToString("N")[..12].ToUpperInvariant();
+                    reserved.Add(id);
+                }
+                if (!assigned.Add(id))
+                    throw new InvalidDataException("UniVPN 出口标识重复，请检查已保存的站点。");
+                merged[index] = gateway with { PolicyId = id };
+            }
+            return merged;
+        }
 
         internal bool IsSettingsFile(string file) { return string.Equals(path, file, StringComparison.OrdinalIgnoreCase); }
         internal int GetPort(string application)
@@ -164,9 +239,11 @@ namespace RoutingStudio
 
         internal ProxyEndpoints GetEndpoints(IEnumerable<RouteRule> rules, int probePort = 0)
         {
-            var active = rules.Where(rule => rule.Kind == RuleKind.Application)
-                .Select(rule => rule.Target).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
-            string[] missing = active.Where(name => !data.Applications.ContainsKey(name)).ToArray();
+            var applications = rules.Where(rule => rule.Kind == RuleKind.Application).ToArray();
+            var active = applications.Where(rule => rule.Enabled)
+                .Select(rule => rule.Target).Distinct(StringComparer.OrdinalIgnoreCase);
+            string[] missing = applications.Select(rule => rule.Target).Distinct(StringComparer.OrdinalIgnoreCase)
+                .Where(name => !data.Applications.ContainsKey(name)).ToArray();
             int missingDefault = data.DefaultPort == 0 ? 1 : 0;
             var used = new HashSet<int>(data.Applications.Values) { data.DefaultPort, probePort };
             int[] ports = ProxyEngine.AvailablePorts(missing.Length + missingDefault + 1, used);
@@ -259,8 +336,11 @@ namespace RoutingStudio
         public bool UniVpnAutoImport { get; set; }
         public bool AutomaticUpdate { get; set; }
         public string ClashSubscriptionName { get; set; }
+        public string ClashSubscriptionUid { get; set; }
         public UniVpnGateway[] UniVpnGateways { get; set; }
         public Dictionary<string, SavedPolicyChoices> PolicySelections { get; set; } = new(StringComparer.Ordinal);
+        public Dictionary<string, HashSet<string>> DisabledImportedRules { get; set; } = new(StringComparer.Ordinal);
+        public Dictionary<string, Dictionary<string, string>> PolicyAliases { get; set; } = new(StringComparer.Ordinal);
         public string CaptureMode { get; set; } = "tun";
         public bool? EnableIpv6 { get; set; }
 
@@ -269,6 +349,8 @@ namespace RoutingStudio
             var copy = (SettingsData)MemberwiseClone();
             copy.Applications = new Dictionary<string, int>(Applications, StringComparer.OrdinalIgnoreCase);
             copy.PolicySelections = new Dictionary<string, SavedPolicyChoices>(PolicySelections, StringComparer.Ordinal);
+            copy.DisabledImportedRules = new(DisabledImportedRules, StringComparer.Ordinal);
+            copy.PolicyAliases = new(PolicyAliases, StringComparer.Ordinal);
             return copy;
         }
     }

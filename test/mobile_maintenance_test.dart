@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:routing_studio/mobile_maintenance.dart';
+import 'package:routing_studio/routing_design.dart';
 
 void main() {
   const channel = MethodChannel('routingstudio/app_maintenance');
@@ -93,7 +94,7 @@ void main() {
     await tester.tap(startup);
     await tester.pumpAndSettle();
     expect(find.text('请先导入并保存配置。'), findsOneWidget);
-    expect(tester.widget<SwitchListTile>(startup).value, isFalse);
+    expect(tester.widget<RoutingSwitchTile>(startup).value, isFalse);
     expect(tester.takeException(), isNull);
   });
 }

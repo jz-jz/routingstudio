@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:ui' as ui;
@@ -7,6 +8,7 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:routing_studio/bridge.dart';
+import 'package:routing_studio/routing_design.dart';
 import 'package:routing_studio/studio.dart';
 
 final snapshots = Platform.environment['ROUTINGSTUDIO_TEST_SNAPSHOTS'];
@@ -75,7 +77,7 @@ void main() {
     int page = 0,
     Size size = const Size(1120, 760),
     StudioCommand? command,
-    Future<List<String>> Function(int)? readClashRules,
+    Future<List<Json>> Function(int, String?)? readImportedRules,
     Future<List<Json>> Function()? readApplications,
   }) async {
     tester.view.devicePixelRatio = 1;
@@ -99,7 +101,7 @@ void main() {
                 if (context.mounted) setState(() {});
                 return error;
               },
-              readClashRules: readClashRules,
+              readImportedRules: readImportedRules,
               readApplications: readApplications,
             ),
           ),
@@ -362,7 +364,7 @@ void main() {
   });
 
   testWidgets(
-    'captures the desktop window menu offscreen',
+    'captures the desktop window controls offscreen',
     (tester) async {
       const channel = MethodChannel('routingstudio/window_chrome');
       final messenger = tester.binding.defaultBinaryMessenger;
@@ -375,10 +377,9 @@ void main() {
       if (previews != null) debugDisableShadows = false;
       try {
         await show(tester, sample('ready'));
-        await tester.tap(find.byTooltip('窗口菜单'));
-        await tester.pumpAndSettle();
-        expect(find.text('退出程序'), findsOneWidget);
-        await preview(tester, '12-window-menu');
+        expect(find.byTooltip('窗口菜单'), findsNothing);
+        expect(find.text('本机工作区'), findsNothing);
+        await preview(tester, '12-window-controls');
       } finally {
         debugDisableShadows = oldDisableShadows;
       }
@@ -401,14 +402,18 @@ void main() {
       tester,
       state,
       page: 3,
-      readClashRules: (offset) async {
+      readImportedRules: (offset, revision) async {
         requests.add(offset);
-        return offset == 0
+        final texts = offset == 0
             ? List.generate(
                 50,
                 (index) => 'DOMAIN,fixture-$index.example,DIRECT',
               )
             : ['MATCH,REJECT'];
+        return [
+          for (final (index, text) in texts.indexed)
+            {'index': offset + index, 'text': text, 'enabled': true},
+        ];
       },
     );
     expect(find.text('订阅来源：验收订阅'), findsOneWidget);
@@ -416,19 +421,435 @@ void main() {
     await tester.ensureVisible(find.text('已导入 51 条原规则 · 前往规则'));
     await tester.tap(find.text('已导入 51 条原规则 · 前往规则'));
     await tester.pumpAndSettle();
-    expect(requests, isEmpty);
-    await tester.tap(find.text('查看 Clash 原规则'));
-    await tester.pumpAndSettle();
+    expect(requests, [0]);
     expect(
       find.text('1. DOMAIN,fixture-0.example,DIRECT', findRichText: true),
       findsOneWidget,
     );
-    await tester.tap(find.text('下一页'));
+    await tester.tap(find.byTooltip('下一页'));
     await tester.pumpAndSettle();
     expect(find.text('51. MATCH,REJECT', findRichText: true), findsOneWidget);
     expect(requests, [0, 50]);
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets('rule preferences keep an edited rule off until enabled', (
+    tester,
+  ) async {
+    final rule = <String, dynamic>{
+      'kind': 1,
+      'target': 'internal.example',
+      'port': '',
+      'policy': 'office-node',
+    };
+    final state = <String, dynamic>{
+      'profile': 'test.yaml',
+      'running': true,
+      'capture': {'mode': 'manual'},
+      'rules': [rule],
+      'policies': ['DIRECT', 'REJECT', 'office-node'],
+      'policyAliases': {'office-node': '办公出口'},
+    };
+    final actions = <Json>[];
+    await show(
+      tester,
+      state,
+      command: (name, [arguments = const {}]) async {
+        actions.add({'command': name, ...arguments});
+        if (name == 'setRuleEnabled') {
+          rule['enabled'] = arguments['enabled'];
+          state['pendingChanges'] = true;
+        } else if (name == 'setRule') {
+          rule.addAll(arguments['rule'] as Json);
+        } else if (name == 'apply') {
+          state['pendingChanges'] = false;
+        }
+        return null;
+      },
+    );
+
+    final toggle = find.byKey(const ValueKey('rule-enabled-0'));
+    expect(tester.widget<RoutingSwitch>(toggle).value, isTrue);
+    expect(find.text('办公出口', findRichText: true), findsWidgets);
+    expect(find.text('原名：office-node', findRichText: true), findsOneWidget);
+    await tester.tap(toggle);
+    await tester.pumpAndSettle();
+    expect(tester.widget<RoutingSwitch>(toggle).value, isFalse);
+    expect(actions.single, {
+      'command': 'setRuleEnabled',
+      'index': 0,
+      'enabled': false,
+    });
+
+    final edit = find.text('编辑规则');
+    await tester.ensureVisible(edit);
+    await tester.tap(edit);
+    await tester.pumpAndSettle();
+    expect(find.text('此规则已停用，保存修改后仍保持停用。'), findsOneWidget);
+    await tester.enterText(
+      find.byKey(const ValueKey('target')),
+      'changed.example',
+    );
+    await tester.tap(find.text('保存修改'));
+    await tester.pumpAndSettle();
+    expect(tester.widget<RoutingSwitch>(toggle).value, isFalse);
+    expect((actions[1]['rule'] as Json)['policy'], 'office-node');
+    expect((actions[1]['rule'] as Json).containsKey('enabled'), isFalse);
+    await tester.tap(find.byKey(const ValueKey('apply-changes')));
+    await tester.pumpAndSettle();
+    expect(actions.last, {'command': 'apply'});
+    expect(find.byKey(const ValueKey('apply-changes')), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('rule preferences toggle only the selected imported occurrence', (
+    tester,
+  ) async {
+    const raw = 'DOMAIN,duplicate.example,office-node';
+    final state = <String, dynamic>{
+      'profile': 'test.yaml',
+      'canStart': true,
+      'clash': {
+        'ruleCount': 2,
+        'disabledRuleCount': 0,
+        'rulesRevision': 'revision',
+      },
+      'policies': ['DIRECT', 'office-node'],
+      'policyAliases': {'office-node': '办公出口'},
+      'rules': [
+        {'kind': 1, 'target': 'custom.example', 'port': '', 'policy': 'DIRECT'},
+      ],
+    };
+    final imported = <Json>[
+      for (var index = 0; index < 2; index++)
+        {'index': index, 'text': raw, 'policy': 'office-node', 'enabled': true},
+    ];
+    final actions = <Json>[];
+    final pending = Completer<void>();
+    await show(
+      tester,
+      state,
+      readImportedRules: (offset, revision) async {
+        expect(revision, 'revision');
+        return imported.skip(offset).toList();
+      },
+      command: (name, [arguments = const {}]) async {
+        actions.add({'command': name, ...arguments});
+        if (name == 'setImportedRuleEnabled') {
+          await pending.future;
+          imported[arguments['index'] as int]['enabled'] = arguments['enabled'];
+          (state['clash'] as Json)['disabledRuleCount'] = 1;
+          state['dirty'] = true;
+        } else if (name == 'saveRules') {
+          state['dirty'] = false;
+        }
+        return null;
+      },
+    );
+    expect(find.text('custom.example'), findsWidgets);
+    await tester.tap(find.text('Clash 导入'));
+    await tester.pumpAndSettle();
+    final first = find.byKey(const ValueKey('imported-rule-enabled-0'));
+    final second = find.byKey(const ValueKey('imported-rule-enabled-1'));
+    expect(find.text('出口：办公出口（原名：office-node）'), findsNWidgets(2));
+    expect(find.byType(AlertDialog), findsNothing);
+    await tester.tap(second);
+    await tester.pump();
+    expect(tester.widget<RoutingSwitch>(second).updating, isTrue);
+    expect(tester.widget<RoutingSwitch>(first).onChanged, isNull);
+    pending.complete();
+    await tester.pumpAndSettle();
+    expect(tester.widget<RoutingSwitch>(first).value, isTrue);
+    expect(tester.widget<RoutingSwitch>(second).value, isFalse);
+    expect(actions.single, {
+      'command': 'setImportedRuleEnabled',
+      'revision': 'revision',
+      'index': 1,
+      'enabled': false,
+    });
+    expect(find.text('Clash 原规则 · 2 条 · 1 条停用'), findsOneWidget);
+    await preview(tester, '13-imported-rule-toggles');
+    await tester.tap(find.text('保存规则'));
+    await tester.pumpAndSettle();
+    expect(actions.last, {'command': 'saveRules'});
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('rule preferences rename provider members without changing IDs', (
+    tester,
+  ) async {
+    final group = <String, dynamic>{
+      'name': 'office-group',
+      'options': ['DIRECT', 'provider-node'],
+      'selected': 'provider-node',
+    };
+    final aliases = {'office-group': '办公策略'};
+    final state = <String, dynamic>{
+      'profile': 'test.yaml',
+      'running': true,
+      'policies': ['DIRECT', 'REJECT', 'office-group'],
+      'policyGroups': [group],
+      'policyAliases': aliases,
+    };
+    final actions = <Json>[];
+    await show(
+      tester,
+      state,
+      page: 3,
+      command: (name, [arguments = const {}]) async {
+        actions.add({'command': name, ...arguments});
+        final policy = arguments['policy'] as String;
+        final alias = arguments['alias'] as String;
+        if (alias.isEmpty) {
+          aliases.remove(policy);
+        } else {
+          aliases[policy] = alias;
+        }
+        return null;
+      },
+    );
+
+    final manage = find.byKey(const ValueKey('manage-policy-aliases'));
+    final rename = find.byKey(const ValueKey('rename-policy-provider-node'));
+    final choice = find.byKey(const ValueKey('policy-group-office-group'));
+    await tester.ensureVisible(manage);
+    await tester.tap(manage);
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('rename-policy-DIRECT')), findsNothing);
+    expect(find.byKey(const ValueKey('rename-policy-REJECT')), findsNothing);
+    await tester.tap(rename);
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byKey(const ValueKey('policy-alias')), '订阅节点');
+    await tester.tap(find.text('保存别名'));
+    await tester.pumpAndSettle();
+    expect(find.text('原名：provider-node', findRichText: true), findsOneWidget);
+    await tester.tap(find.text('关闭'));
+    await tester.pumpAndSettle();
+    expect(
+      tester.widget<DropdownButton<String>>(choice).value,
+      'provider-node',
+    );
+    expect(find.text('订阅节点'), findsOneWidget);
+    expect(find.byKey(const ValueKey('apply-changes')), findsNothing);
+
+    await tester.tap(manage);
+    await tester.pumpAndSettle();
+    await tester.tap(rename);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('恢复原名'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('关闭'));
+    await tester.pumpAndSettle();
+    expect(find.text('provider-node'), findsOneWidget);
+    expect(actions, [
+      {'command': 'setPolicyAlias', 'policy': 'provider-node', 'alias': '订阅节点'},
+      {'command': 'setPolicyAlias', 'policy': 'provider-node', 'alias': ''},
+    ]);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('UniVPN is selectable in rule edit, quick routing and defaults', (
+    tester,
+  ) async {
+    const policy = 'UniVPN · vpn.example:443 · 832EBF567ABF';
+    const account = 'UniVPN · office-user';
+    final fallback = <String, dynamic>{'selected': null, 'inherited': 'DIRECT'};
+    final authentication = <String, dynamic>{'status': 'disconnected'};
+    final rules = <Json>[];
+    final state = sample('ready')
+      ..['rules'] = rules
+      ..['defaultOutlet'] = fallback
+      ..['policies'] = [
+        'DIRECT',
+        'REJECT',
+        for (var index = 0; index < 50; index++) 'node-$index',
+        policy,
+      ]
+      ..['capture'] = {'mode': 'tun'}
+      ..['uniVpn'] = {
+        'available': 1,
+        'autoImport': false,
+        'gateways': [
+          {
+            'policy': policy,
+            'host': 'vpn.example',
+            'port': 443,
+            'username': 'office-user',
+            'connection': authentication,
+          },
+        ],
+      }
+      ..['records'] = [
+        {
+          'time': '12:00:00',
+          'target': 'host.example:443',
+          'host': 'host.example',
+          'port': 443,
+          'outlet': 'DIRECT',
+          'matchedRule': 'Match',
+          'process': 'App.exe',
+          'problem': null,
+        },
+      ];
+    final actions = <Json>[];
+    await show(
+      tester,
+      state,
+      command: (name, [arguments = const {}]) async {
+        actions.add({'command': name, ...arguments});
+        switch (name) {
+          case 'setRule':
+            final rule = arguments['rule'] as Json;
+            if (arguments['index'] == -1) {
+              rules.add(rule);
+            } else {
+              rules[arguments['index'] as int] = rule;
+            }
+          case 'setDefaultOutlet':
+            fallback['selected'] = arguments['policy'];
+            state['dirty'] = true;
+          case 'saveRules':
+            state['dirty'] = false;
+        }
+        return null;
+      },
+    );
+
+    Future<void> choose(Finder dropdown) async {
+      await tester.ensureVisible(dropdown);
+      await tester.tap(dropdown);
+      await tester.pumpAndSettle();
+      expect(find.text('未认证 · vpn.example:443'), findsWidgets);
+      await tester.tap(find.text(account).last);
+      await tester.pumpAndSettle();
+      expect(find.textContaining('认证失败时连接会报错'), findsOneWidget);
+    }
+
+    final ruleOutlet = find.byKey(const ValueKey('rule-outlet'));
+    final defaultOutlet = find.byKey(const ValueKey('default-outlet'));
+    await tester.tap(find.byKey(const ValueKey('new-rule')));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.byKey(const ValueKey('target')),
+      'internal.example',
+    );
+    await choose(ruleOutlet);
+    await tester.tap(find.text('管理 UniVPN 认证'));
+    await tester.pumpAndSettle();
+    expect(find.text('已保存的 UniVPN 站点（1）'), findsOneWidget);
+    authentication['status'] = 'authenticated';
+    await tester.tap(find.text('关闭'));
+    await tester.pumpAndSettle();
+    expect(find.text('已认证 · vpn.example:443'), findsOneWidget);
+    expect(find.textContaining('认证失败时连接会报错'), findsNothing);
+    await tester.tap(find.text('添加规则'));
+    await tester.pumpAndSettle();
+    expect(rules.single['policy'], policy);
+
+    authentication['status'] = 'disconnected';
+    final edit = find.text('编辑规则');
+    await tester.ensureVisible(edit);
+    await tester.tap(edit);
+    await tester.pumpAndSettle();
+    expect(find.textContaining('认证失败时连接会报错'), findsOneWidget);
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byKey(const ValueKey('nav-2')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('快捷分流'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('域名：host.example'));
+    await tester.pumpAndSettle();
+    await choose(ruleOutlet);
+    await tester.tap(find.text('保存并应用'));
+    await tester.pumpAndSettle();
+    expect(actions.last['command'], 'quickRoute');
+    expect((actions.last['rule'] as Json)['policy'], policy);
+
+    await tester.tap(find.byKey(const ValueKey('nav-3')));
+    await tester.pumpAndSettle();
+    await choose(defaultOutlet);
+    expect(actions.last, {'command': 'setDefaultOutlet', 'policy': policy});
+    await preview(tester, '14-univpn-default');
+    final save = find.text('保存规则与出口');
+    await tester.ensureVisible(save);
+    await tester.tap(save);
+    await tester.pumpAndSettle();
+    expect(actions.last['command'], 'saveRules');
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+    'a saved UniVPN site without a username is selectable while running',
+    (tester) async {
+      const policy = 'UniVPN · vpn.example:443 · 832EBF567ABF';
+      const label = 'UniVPN · vpn.example:443';
+      final fallback = <String, dynamic>{
+        'selected': null,
+        'inherited': 'DIRECT',
+      };
+      final state = sample('running')
+        ..['rules'] = <Json>[]
+        ..['defaultOutlet'] = fallback
+        ..['policies'] = ['DIRECT', 'REJECT', policy]
+        ..['capture'] = {'mode': 'tun', 'active': true}
+        ..['uniVpn'] = {
+          'available': 1,
+          'autoImport': false,
+          'gateways': [
+            {
+              'policy': policy,
+              'host': 'vpn.example',
+              'port': 443,
+              'username': null,
+              'connection': {'status': 'disconnected'},
+            },
+          ],
+        };
+      final actions = <Json>[];
+      await show(
+        tester,
+        state,
+        command: (name, [arguments = const {}]) async {
+          actions.add({'command': name, ...arguments});
+          if (name == 'setDefaultOutlet') {
+            fallback['selected'] = arguments['policy'];
+          }
+          return null;
+        },
+      );
+
+      Future<void> choose(String key) async {
+        final dropdown = find.byKey(ValueKey(key));
+        await tester.ensureVisible(dropdown);
+        await tester.tap(dropdown);
+        await tester.pumpAndSettle();
+        expect(find.text('待填写用户名 · vpn.example:443'), findsWidgets);
+        await tester.tap(find.text(label).last);
+        await tester.pumpAndSettle();
+        expect(find.textContaining('使用前请填写用户名并完成认证'), findsOneWidget);
+      }
+
+      expect(find.text('已导入的 UniVPN 站点可以在「新建规则」中选为出口。'), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('new-rule')));
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.byKey(const ValueKey('target')),
+        'internal.example',
+      );
+      await choose('rule-outlet');
+      await tester.tap(find.text('添加规则'));
+      await tester.pumpAndSettle();
+      expect(actions.single['command'], 'setRule');
+      expect((actions.single['rule'] as Json)['policy'], policy);
+
+      await tester.tap(find.byKey(const ValueKey('nav-3')));
+      await tester.pumpAndSettle();
+      await choose('default-outlet');
+      expect(actions.last, {'command': 'setDefaultOutlet', 'policy': policy});
+    },
+  );
 
   testWidgets('confirmed Clash import opens visible rules and can start', (
     tester,
@@ -643,6 +1064,130 @@ void main() {
     },
   );
 
+  testWidgets(
+    'certificate-pending connections collapse and link to verification',
+    (tester) async {
+      const policy = 'UniVPN · office-user';
+      final state = sample('running');
+      state.addAll({
+        'records': [
+          for (var index = 0; index < 20; index++)
+            {
+              'id': 'pending-$index',
+              'time': '10:33:5$index',
+              'target': 'tns.feishu.cn:443',
+              'outlet': policy,
+              'matchedRule': 'DomainSuffix(feishu.cn)',
+              'process': 'Feishu.exe',
+              'application': 'Feishu.exe',
+              'problem': '证书待确认，本次未发起认证',
+              'certificatePending': true,
+            },
+        ],
+        'uniVpn': {
+          'available': 0,
+          'autoImport': false,
+          'gateways': [
+            {
+              'policy': policy,
+              'host': 'vpn.example',
+              'port': 443,
+              'username': 'office-user',
+              'connection': {
+                'status': 'failed',
+                'certificateIssue': 'UntrustedRoot, NameMismatch',
+              },
+            },
+          ],
+        },
+      });
+      var opened = 0;
+      await show(
+        tester,
+        state,
+        page: 2,
+        command: (name, [arguments = const {}]) async {
+          if (name == 'inspectUniVpn') opened++;
+          return null;
+        },
+      );
+      await tester.tap(find.byKey(const ValueKey('connection-tab-history')));
+      await tester.pumpAndSettle();
+      expect(find.text('证书待确认 · 1 个出口'), findsOneWidget);
+      expect(find.textContaining('期间有 20 条连接因此未转发'), findsOneWidget);
+      expect(find.text('证书待确认 · 1 个出口'), findsOneWidget);
+      expect(find.text('证书待确认'), findsNWidgets(20));
+      final inspect = find.text('核对网关证书');
+      await tester.ensureVisible(inspect);
+      await tester.tap(inspect);
+      await tester.pumpAndSettle();
+      expect(find.text('已保存的 UniVPN 站点（1）'), findsOneWidget);
+      expect(find.text('检查并核对证书'), findsOneWidget);
+      await tester.tap(find.text('检查并核对证书'));
+      await tester.pumpAndSettle();
+      expect(opened, 1);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets('unauthenticated UniVPN connections collapse and link to auth', (
+    tester,
+  ) async {
+    const policy = 'UniVPN · office-user';
+    final state = sample('running');
+    state.addAll({
+      'records': [
+        for (var index = 0; index < 12; index++)
+          {
+            'id': 'unauth-$index',
+            'time': '11:07:22',
+            'target': 'mcs-bd.feishu.cn:443',
+            'outlet': policy,
+            'matchedRule': 'DomainSuffix(feishu.cn)',
+            'process': 'Feishu.exe',
+            'application': 'Feishu.exe',
+            'problem': 'UniVPN 账号未认证，本次未发起连接',
+          },
+      ],
+      'uniVpn': {
+        'available': 0,
+        'autoImport': false,
+        'gateways': [
+          {
+            'policy': policy,
+            'host': 'vpn.example',
+            'port': 443,
+            'username': 'office-user',
+            'connection': {'status': 'disconnected'},
+          },
+        ],
+      },
+    });
+    var opened = 0;
+    await show(
+      tester,
+      state,
+      page: 2,
+      command: (name, [arguments = const {}]) async {
+        if (name == 'inspectUniVpn') opened++;
+        return null;
+      },
+    );
+    await tester.tap(find.byKey(const ValueKey('connection-tab-history')));
+    await tester.pumpAndSettle();
+    expect(find.text('UniVPN 待认证 · 1 个出口'), findsOneWidget);
+    expect(find.textContaining('期间有 12 条连接因此未转发'), findsOneWidget);
+    expect(find.text('待认证'), findsNWidgets(12));
+    expect(find.textContaining('12 条待认证'), findsOneWidget);
+    final auth = find.text('前往认证');
+    await tester.ensureVisible(auth);
+    await tester.tap(auth);
+    await tester.pumpAndSettle();
+    expect(find.text('已保存的 UniVPN 站点（1）'), findsOneWidget);
+    expect(opened, 0);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('unrestored rules block edits and offer the recovery action', (
     tester,
   ) async {
@@ -821,7 +1366,7 @@ void main() {
       },
     );
     expect(find.text('尚无连接记录'), findsOneWidget);
-    expect(find.textContaining('不读取 UniVPN 或 Clash'), findsOneWidget);
+    expect(find.textContaining('显示 RoutingStudio 接管的连接与实际出口'), findsOneWidget);
     await tester.tap(find.byKey(const ValueKey('connection-tab-live')));
     await tester.pumpAndSettle();
     expect(find.text('暂时无法读取代理核心的连接'), findsOneWidget);
@@ -898,6 +1443,223 @@ void main() {
     expect(find.text('停止代理'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets(
+    'application diagnosis distinguishes local proxy hops from rule success',
+    (tester) async {
+      final state = sample('running')
+        ..['rules'] = [
+          {'kind': 0, 'target': 'Feishu.exe', 'port': '', 'policy': '办公出口'},
+        ]
+        ..['applicationRouteDiagnosis'] = {
+          'application': 'Feishu.exe',
+          'policy': '办公出口',
+          'checkedAt': '14:01:05',
+          'running': true,
+          'captureActive': true,
+          'pendingChanges': false,
+          'connectionsFresh': true,
+          'activeConnections': 0,
+          'selectedOutletConnections': 0,
+          'observedOutlets': <String>[],
+          'localHops': [
+            {
+              'endpoint': '127.0.0.1:7897',
+              'process': 'verge-mihomo.exe',
+              'connections': 2,
+              'managed': false,
+            },
+          ],
+          'issue': null,
+        };
+      final commands = <Json>[];
+      await show(
+        tester,
+        state,
+        command: (command, [args = const {}]) async {
+          commands.add({'command': command, ...args});
+          return null;
+        },
+      );
+      expect(find.textContaining('不能确认出口已生效'), findsOneWidget);
+      expect(find.textContaining('检测到其他本机连接'), findsOneWidget);
+      expect(find.textContaining('127.0.0.1:7897'), findsNothing);
+      expect(find.text('复制应用入口'), findsNothing);
+      final check = find.text('检查这条规则');
+      await tester.ensureVisible(check);
+      await tester.tap(check);
+      await tester.pumpAndSettle();
+      expect(commands, [
+        {'command': 'diagnoseApplicationRoute', 'index': 0},
+      ]);
+      await preview(tester, '15-application-route-diagnosis');
+      expect(tester.takeException(), isNull);
+
+      final diagnosis = state['applicationRouteDiagnosis'] as Json;
+      diagnosis['running'] = false;
+      await show(tester, state);
+      expect(find.textContaining('代理未运行，已保存的规则'), findsOneWidget);
+      diagnosis
+        ..['running'] = true
+        ..['pendingChanges'] = true;
+      await show(tester, state);
+      expect(find.textContaining('规则有待应用变更'), findsOneWidget);
+      diagnosis
+        ..['pendingChanges'] = false
+        ..['enabled'] = false;
+      await show(tester, state);
+      expect(find.textContaining('规则已停用；已有连接'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'application search includes actual process and parent application',
+    (tester) async {
+      final state = sample('running')
+        ..['records'] = [
+          {
+            'target': 'old-direct.example:443',
+            'time': '12:00:00',
+            'outlet': 'DIRECT',
+            'matchedRule': 'Match',
+            'problem': null,
+            'process': 'OfficeClient.exe',
+          },
+          {
+            'target': 'shared-target.example:443',
+            'time': '12:00:01',
+            'outlet': '办公出口',
+            'matchedRule': 'Match',
+            'problem': null,
+            'process': 'middle.exe',
+            'application': 'meeting-client.exe',
+            'processAncestors': ['meeting-client.exe', 'launcher.exe'],
+          },
+        ];
+      await show(tester, state, page: 2);
+      final search = find.byKey(const ValueKey('connection-search'));
+      await tester.enterText(search, 'officeclient.exe');
+      await tester.pumpAndSettle();
+      expect(find.text('old-direct.example:443'), findsOneWidget);
+      expect(find.text('shared-target.example:443'), findsNothing);
+      await tester.enterText(search, 'meeting-client.exe');
+      await tester.pumpAndSettle();
+      expect(find.text('shared-target.example:443'), findsOneWidget);
+      expect(find.text('应用：meeting-client.exe'), findsOneWidget);
+      expect(find.text('old-direct.example:443'), findsNothing);
+      await tester.enterText(search, 'launcher.exe');
+      await tester.pumpAndSettle();
+      expect(find.text('shared-target.example:443'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'system capture keeps one proxy control without per application setup',
+    (tester) async {
+      Json diagnosis(
+        String app,
+        int index, {
+        bool running = true,
+        bool pending = false,
+        bool enabled = true,
+        int port = 51000,
+      }) => {
+        'application': app,
+        'policy': '办公出口',
+        'checkedAt': '14:01:05',
+        'index': index,
+        'enabled': enabled,
+        'running': running,
+        'captureMode': 'tun',
+        'captureActive': true,
+        'pendingChanges': pending,
+        'connectionsFresh': true,
+        'activeConnections': 0,
+        'selectedOutletConnections': 0,
+        'observedOutlets': <String>[],
+        'activePort': port,
+        'localHops': <Json>[],
+        'issue': null,
+      };
+      final state = sample('running')
+        ..['rules'] = [
+          for (final app in [
+            'OfficeClient.exe',
+            'meeting-client.exe',
+            'browser.exe',
+          ])
+            {'kind': 0, 'target': app, 'port': '', 'policy': '办公出口'},
+        ]
+        ..['applicationRoutes'] = [
+          diagnosis('OfficeClient.exe', 0)
+            ..['localHops'] = [
+              {
+                'endpoint': '127.0.0.1:7897',
+                'process': 'local-middle.exe',
+                'connections': 1,
+                'managed': false,
+              },
+            ],
+          diagnosis('meeting-client.exe', 1, pending: true),
+          diagnosis('browser.exe', 2, enabled: false, port: 0),
+        ];
+      (state['capture'] as Json)
+        ..['mode'] = 'tun'
+        ..['active'] = true;
+      await show(tester, state);
+      expect(find.text('应用接入检查'), findsNothing);
+      expect(find.text('复制应用入口'), findsNothing);
+      expect(find.text('复制默认代理地址'), findsNothing);
+      expect(find.text('系统分流中'), findsOneWidget);
+      expect(find.text('停止代理'), findsOneWidget);
+      expect(find.byKey(const ValueKey('choose-application')), findsOneWidget);
+      await preview(tester, '16-all-application-routes');
+      await tester.tap(find.byKey(const ValueKey('nav-2')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('connection-tab-live')));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('将本机代理地址填入目标应用'), findsNothing);
+      expect(find.textContaining('按已保存的规则选择出口'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'child connections show one application with optional process details',
+    (tester) async {
+      final state = sample('running')
+        ..['activeConnections'] = [
+          for (final process in ['renderer.exe', 'network-service.exe'])
+            {
+              'id': process,
+              'target': 'office.example:443',
+              'application': 'OfficeClient.exe',
+              'process': process,
+              'network': 'tcp',
+              'outlet': '办公出口',
+              'matchedRule': 'ProcessName(OfficeClient.exe)',
+              'upload': 32,
+              'download': 64,
+              'startedAt': '14:02:00',
+            },
+        ];
+      (state['capture'] as Json)
+        ..['mode'] = 'tun'
+        ..['active'] = true;
+      await show(tester, state, page: 2);
+      await tester.tap(find.byKey(const ValueKey('connection-tab-live')));
+      await tester.pumpAndSettle();
+      expect(find.text('应用：OfficeClient.exe · tcp'), findsNWidgets(2));
+      expect(find.text('应用入口：OfficeClient.exe'), findsNothing);
+      expect(find.text('来源进程：renderer.exe'), findsNothing);
+      await tester.tap(find.text('进程详情').first);
+      await tester.pumpAndSettle();
+      expect(find.text('来源进程：renderer.exe'), findsOneWidget);
+      await preview(tester, '17-unified-application');
+      expect(tester.takeException(), isNull);
+    },
+  );
 
   testWidgets('running Clash import waits for apply without an external core', (
     tester,
@@ -1680,14 +2442,21 @@ void main() {
 
     state
       ..['running'] = false
-      ..['recoveryIssue'] = '网络恢复未确认，请重新打开应用检查。'
-      ..['message'] = '网络恢复未确认，请重新打开应用检查。'
+      ..['recoveryIssue'] = '网络恢复未确认 · TUN 网卡、路由及 DNS [timeout]。请点击「重试恢复」。'
+      ..['message'] = '网络恢复未确认 · TUN 网卡、路由及 DNS [timeout]。请点击「重试恢复」。'
+      ..['canRetryRecovery'] = true
       ..['warning'] = true
       ..['canStart'] = false;
     await show(tester, state);
     expect(find.text('网络恢复待确认'), findsOneWidget);
     expect(find.textContaining('网络恢复未确认'), findsOneWidget);
     expect(find.byKey(const ValueKey('runtime')), findsNothing);
+    expect(
+      tester
+          .widget<FilledButton>(find.widgetWithText(FilledButton, '重试恢复'))
+          .onPressed,
+      isNotNull,
+    );
     expect(find.byType(SnackBar), findsNothing);
     expect(tester.takeException(), isNull);
     await preview(tester, '11-recovery-status');

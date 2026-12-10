@@ -15,10 +15,11 @@ internal sealed record NativeRouteDecision(string Policy, string Outlet, string 
 {
     internal string OutletType { get; init; }
     internal string MappedApplication { get; init; }
+    internal string Application { get; init; }
     internal NativePacketSelection PacketSelection { get; init; }
 }
 
-internal sealed record NativePacketSelection(NativeRoutingPlan Plan, ProxyRequest Request, bool Udp);
+internal sealed record NativePacketSelection(HotCorePlan Plan, ProxyRequest Request, bool Udp);
 
 internal sealed class DirectIpv6UnavailableException(string message, Exception inner) : IOException(message, inner);
 
@@ -42,7 +43,7 @@ internal sealed class NativeRoutingPlan
     private readonly Dictionary<string, string[]> groups = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string> exits = new(StringComparer.Ordinal);
     private readonly Rule[] rules;
-    private readonly bool hasProcessRules;
+    private readonly HashSet<string> processApplications;
     private readonly bool allowIpv6;
     private readonly int? declaredDefaultPort;
     private readonly HashSet<int> declaredAppPorts;
@@ -106,7 +107,8 @@ internal sealed class NativeRoutingPlan
             Resolve(group, new HashSet<string>(StringComparer.Ordinal));
         rules = ReadArray(config, "rules").Select(item => CompileRule(Text(item, "规则"))).ToArray();
         foreach (Rule rule in rules) Resolve(rule.Policy, new HashSet<string>(StringComparer.Ordinal));
-        hasProcessRules = rules.Any(rule => UsesProcess(rule.Condition));
+        processApplications = rules.SelectMany(rule => ProcessNames(rule.Condition))
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
     }
 
     // 源配置只预检会影响实际选路的内容；本应用生成入口配置后，再由 Parse 和 ValidateEndpoints 校验。
@@ -165,8 +167,9 @@ internal sealed class NativeRoutingPlan
             throw Invalid("运行配置中的入口和实际分配的端口不一致");
     }
 
-    private static bool UsesProcess(Condition condition) =>
-        condition.Kind == "PROCESS-NAME" || condition.Children.Any(UsesProcess);
+    private static IEnumerable<string> ProcessNames(Condition condition) =>
+        (condition.Kind == "PROCESS-NAME" ? condition.Values : [])
+            .Concat(condition.Children.SelectMany(ProcessNames));
 
     private bool BlocksIpv6(string host) => !allowIpv6 && IPAddress.TryParse(host, out var address) &&
         address.AddressFamily == AddressFamily.InterNetworkV6;
@@ -180,7 +183,10 @@ internal sealed class NativeRoutingPlan
     {
         cancellation.ThrowIfCancellationRequested();
         string process = request.Process ?? mappedApplication;
-        if (hasProcessRules && process == null)
+        // 按已核实的进程树归入配置的应用；不按目标域名推断应用，也不覆盖真实来源进程。
+        string application = mappedApplication ?? (processApplications.Contains(request.Process)
+            ? request.Process : request.ProcessAncestors.FirstOrDefault(processApplications.Contains));
+        if (processApplications.Count != 0 && process == null)
             return new("REJECT", "REJECT", "无法确认来源进程，进程规则要求拒绝");
 
         string host = request.Host.TrimEnd('.');
@@ -212,7 +218,7 @@ internal sealed class NativeRoutingPlan
                         {
                             try
                             {
-                                resolved = await NativeEgress.ResolveAsync(request.Host, allowIpv6, cancellation)
+                                resolved = await CoreHostNetwork.Resolve(request.Host, allowIpv6, cancellation)
                                     .ConfigureAwait(false);
                             }
                             catch (ArgumentException error)
@@ -248,11 +254,12 @@ internal sealed class NativeRoutingPlan
                 };
                 if (BlocksIpv6(request.DialHost) && !CanProxyDomain(request, type))
                     return new("REJECT", "REJECT", rule.Description + " · IPv6 已禁用，拒绝显式 IPv6 目标")
-                        { OutletType = "reject" };
+                        { OutletType = "reject", MappedApplication = mappedApplication, Application = application };
                 return new(rule.Policy, outlet, rule.Description)
-                    { OutletType = type, MappedApplication = mappedApplication };
+                    { OutletType = type, MappedApplication = mappedApplication, Application = application };
             }
-        return new("REJECT", "REJECT", "未匹配规则，拒绝连接");
+        return new("REJECT", "REJECT", "未匹配规则，拒绝连接")
+            { OutletType = "reject", MappedApplication = mappedApplication, Application = application };
     }
 
     internal async Task<Stream> ConnectAsync(NativeRouteDecision decision, ProxyRequest target, CancellationToken cancellation)
@@ -274,7 +281,7 @@ internal sealed class NativeRoutingPlan
         {
             socket = direct
                 ? await ConnectDirectAsync(decision, target, cancellation).ConfigureAwait(false)
-                : await NativeEgress.ConnectAsync(dialHost, node.Port, allowIpv6, cancellation).ConfigureAwait(false);
+                : await CoreHostNetwork.Connect(dialHost, node.Port, allowIpv6, cancellation).ConfigureAwait(false);
         }
         catch (ArgumentException error) { throw new InvalidDataException("出站目标或地址作用域无效。", error); }
         Stream stream = null;
@@ -316,44 +323,65 @@ internal sealed class NativeRoutingPlan
     {
         try
         {
-            return await NativeEgress.ConnectAsync(target.DialHost, target.Port, allowIpv6, cancellation)
+            return await CoreHostNetwork.Connect(target.DialHost, target.Port, allowIpv6, cancellation)
                 .ConfigureAwait(false);
         }
         catch (SocketException error) when (allowIpv6 && target.OriginalAddress is
             { AddressFamily: AddressFamily.InterNetworkV6, IsIPv4MappedToIPv6: false } &&
             error.SocketErrorCode is SocketError.AddressFamilyNotSupported or SocketError.NetworkUnreachable or
-                SocketError.HostUnreachable or SocketError.ConnectionRefused)
+                SocketError.HostUnreachable or SocketError.AddressNotAvailable or SocketError.ConnectionRefused or
+                SocketError.TimedOut)
         {
+            string ipv6Failure = error.SocketErrorCode.ToString();
             if (!target.HasTrustedDomain)
-                throw new DirectIpv6UnavailableException("IPv6 目标不可达，且没有可信域名可解析 IPv4 [direct_ipv6_unavailable]", error);
+                throw new DirectIpv6UnavailableException(
+                    $"IPv6 拨号失败（{ipv6Failure}），且没有可信域名可解析 IPv4 [direct_ipv6_unavailable]", error);
 
             // 仅在原始 IPv6 拨号失败后尝试同一 DIRECT 出口；不信任任意 HTTP Host。
             IPAddress[] alternatives;
             try
             {
-                alternatives = await NativeEgress.ResolveAsync(target.Host, false, cancellation).ConfigureAwait(false);
+                alternatives = await CoreHostNetwork.Resolve(target.Host, false, cancellation).ConfigureAwait(false);
             }
             catch (SocketException dns) when (dns.SocketErrorCode is SocketError.HostNotFound or SocketError.NoData)
             {
-                throw new DirectIpv6UnavailableException("IPv6 目标不可达，域名也没有可用 IPv4 地址 [direct_no_ipv4_alternative]", dns);
+                throw new DirectIpv6UnavailableException(
+                    $"IPv6 拨号失败（{ipv6Failure}），域名没有可用的 A 记录（{dns.SocketErrorCode}） [direct_no_ipv4_alternative]",
+                    new AggregateException(error, dns));
+            }
+            catch (Exception dns) when (dns is SocketException or IOException or InvalidDataException or TimeoutException)
+            {
+                string dnsFailure = dns switch
+                {
+                    SocketException socket => socket.SocketErrorCode.ToString(),
+                    TimeoutException => "超时",
+                    InvalidDataException => "响应无效",
+                    _ => dns.InnerException is SocketException transport ? transport.SocketErrorCode.ToString() : "传输失败"
+                };
+                throw new DirectIpv6UnavailableException(
+                    $"IPv6 拨号失败（{ipv6Failure}），A 记录查询失败（{dnsFailure}） [direct_ipv4_dns_failed]",
+                    new AggregateException(error, dns));
             }
 
-            SocketException failure = error;
+            SocketException failure = null;
             foreach (IPAddress address in alternatives)
             {
                 // 原 IPv6 已完成选路；替代 IPv4 也必须通过原规则，不能绕过 CIDR 拒绝或改走其他出口。
                 var alternative = target with { OriginalAddress = address };
                 var selected = await SelectAsync(alternative, cancellation, decision.MappedApplication).ConfigureAwait(false);
                 if (!IsDirect(selected) || selected.Outlet != decision.Outlet)
-                    throw new UnauthorizedAccessException("IPv4 备选目标不符合原 DIRECT 出口规则 [direct_alternative_rejected]");
+                    throw new UnauthorizedAccessException(
+                        $"IPv6 拨号失败（{ipv6Failure}），IPv4 备选目标不符合原 DIRECT 出口规则 [direct_alternative_rejected]", error);
                 try
                 {
-                    return await NativeEgress.ConnectAsync(address.ToString(), target.Port, false, cancellation)
+                    return await CoreHostNetwork.Connect(address.ToString(), target.Port, false, cancellation)
                         .ConfigureAwait(false);
                 }
                 catch (SocketException rejected) { failure = rejected; }
             }
-            throw new DirectIpv6UnavailableException("IPv6 和同一出口的 IPv4 备选目标均不可达 [direct_alternatives_unreachable]", failure);
+            throw new DirectIpv6UnavailableException(
+                $"IPv6 拨号失败（{ipv6Failure}），同一出口的 IPv4 备选也未连通（{failure.SocketErrorCode}） [direct_alternatives_unreachable]",
+                new AggregateException(error, failure));
         }
     }
 

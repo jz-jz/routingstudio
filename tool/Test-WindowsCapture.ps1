@@ -350,6 +350,8 @@ internal sealed class NativeTestEntry
         Console.WriteLine("PASS WinDivert 驱动可加载且探针句柄已关闭；此项不验收流量转发");
         await VerifyProxyLeaseAsync();
         var failures = new List<Exception>();
+        try { await VerifyCaptureRestartAsync(dll, divertDll, divertDllSha256, divertDriverSha256); }
+        catch (Exception error) { failures.Add(error); }
         try { await new NativeTestEntry().RunAsync(dll, divertDll, divertDllSha256, divertDriverSha256); }
         catch (Exception error) { failures.Add(error); }
         try { await VerifyCaptureCrashAsync(dll, divertDll, divertDllSha256, divertDriverSha256); }
@@ -357,6 +359,50 @@ internal sealed class NativeTestEntry
         if (failures.Count != 0) throw new AggregateException("Windows Capture CI 验收失败。", failures);
         Console.WriteLine("PASS Windows Capture 全部验收");
         return 0;
+    }
+
+    private static async Task VerifyCaptureRestartAsync(string dll, string divertDll, string dllHash, string driverHash)
+    {
+        Console.WriteLine("RUN 同一进程真实 TUN 连续启停与资源复核");
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(90));
+        string before = SystemProxyLease.CaptureTestFingerprint();
+        for (int round = 1; round <= 3; round++)
+        {
+            if (CaptureAdapter() != null || ProductFirewallRules() != 0)
+                throw new IOException("连续启动前仍有本产品网卡或防火墙规则。");
+            var elapsed = Stopwatch.StartNew();
+            var physical = NativeEgress.ReadPhysicalInterface();
+            NativeEgress.Activate(physical);
+            try
+            {
+                int[] ports = ProxyEngine.AvailablePorts(2, new HashSet<int>());
+                using var engine = new ProxyEngine(new ProxyEndpoints(ports[0], ports[1], new Dictionary<string, int>()));
+                await engine.SubmitAsync("""{"rules":["MATCH,DIRECT"]}""", validate: false, deadline.Token);
+                int watchdogPid = 0;
+                using var guardian = SystemProxyLease.Prepare(NormalLease,
+                    id => StartWatchdog(NormalLease, id, out watchdogPid), deadline.Token);
+                using var watchdog = OpenWatchdogObserver(watchdogPid);
+                await using (var owned = await NativeTunCapture.StartAsync(dll, engine,
+                    (_, _, _) => Task.FromResult(false), deadline.Token, guardian,
+                    openDivert: (index, token) => NativeDivertDevice.StartAsync(divertDll, dllHash, driverHash, index, token),
+                    isOwnEgress: NativeEgress.MatchesOwnedOutbound))
+                {
+                    if (!(await owned.ProbeHealthAsync(deadline.Token)).Healthy)
+                        throw new IOException("连续启动的 TUN 双向挑战失败。");
+                    await owned.ProbePhysicalHealthAsync(physical, deadline.Token);
+                    guardian.Apply(engine.Endpoints.DefaultPort, deadline.Token, () => !owned.Completion.IsCompleted);
+                    AssertLeaseApplied(NormalLease, before, Environment.ProcessId);
+                    guardian.RestoreProxy();
+                    await Task.WhenAll(engine.StopProcessAsync(), owned.DisposeAsync().AsTask()).WaitAsync(deadline.Token);
+                }
+                guardian.Dispose();
+                await AssertLeaseRestoredAsync(NormalLease, before, watchdog);
+                if (CaptureAdapter() != null || ProductFirewallRules() != 0)
+                    throw new IOException("连续停止后仍有本产品网卡或防火墙规则。");
+                Console.WriteLine($"PASS TUN 启停第 {round}/3 轮，{elapsed.ElapsedMilliseconds} ms；系统代理、网卡与防火墙均复核");
+            }
+            finally { NativeEgress.Deactivate(); }
+        }
     }
 
     private static async Task RunCaptureChildAsync(string dll, string divertDll, string divertDllSha256,
@@ -650,7 +696,7 @@ internal sealed class NativeTestEntry
 
     private async Task RunAsync(string dll, string divertDll, string divertDllSha256, string divertDriverSha256)
     {
-        using var time = new CancellationTokenSource(TimeSpan.FromSeconds(90));
+        using var time = new CancellationTokenSource(TimeSpan.FromMinutes(3));
         using var echoDatagrams = udpEcho;
         CancellationToken token = time.Token;
         if (CaptureAdapter() != null || ProductFirewallRules() != 0)
@@ -736,6 +782,10 @@ internal sealed class NativeTestEntry
                 await VerifyCurlAsync(engine, processRule, "ci-curl", token, absoluteOrigin: true);
                 await VerifyStunAsync(engine, stun, stunRule, token);
                 await ExerciseAsync("绑定物理 IPv4", Target4, physical.Address4, v4.Mtu, token, physicalIndex: physical.Index4);
+                Console.WriteLine("RUN 真实捕获 TCP 空闲 40 秒后继续双向传输，不启用保活");
+                await ProbeTcpAsync(Target4, physical.Address4, 127, token, TimeSpan.FromSeconds(40));
+                await ProbeTcpAsync(Target6, capture.Address6, 127, token, TimeSpan.FromSeconds(40));
+                Console.WriteLine("PASS 绑定物理 IPv4 与 TUN IPv6 长连接空闲超过 32 秒后仍能完整收发和半关闭");
                 await VerifyVirtualDnsAsync(engine, plan, token);
                 await VerifyCurlAsync(engine, parentRule, "ci-connect", token, throughLegacyProxy: true);
                 await VerifyCurlAsync(engine, parentRule, "ci-connect", token, throughLegacyProxy: true, socksProxy: true);
@@ -1116,10 +1166,11 @@ internal sealed class NativeTestEntry
         Console.WriteLine($"PASS {label} TCP NAT（大流与半关闭）/ UDP 捕获回注（小报文与 MTU 边界）");
     }
 
-    private async Task ProbeTcpAsync(IPAddress target, IPAddress source, int length, CancellationToken cancellation)
+    private async Task ProbeTcpAsync(IPAddress target, IPAddress source, int length, CancellationToken cancellation,
+        TimeSpan idle = default)
     {
         using var scenario = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
-        scenario.CancelAfter(TimeSpan.FromSeconds(12));
+        scenario.CancelAfter(TimeSpan.FromSeconds(12) + idle);
         CancellationToken token = scenario.Token;
         byte[] payload = Payload(length);
         string clientStage = "bind", echoStage = "accept";
@@ -1127,6 +1178,7 @@ internal sealed class NativeTestEntry
         bool? connectMatched = null;
         int clientSent = 0, clientRead = 0, echoSent = 0, echoRead = 0;
         long started = Stopwatch.GetTimestamp();
+        var connected = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         Task clientTask = DriveClient(), echoTask = ServeEcho();
         try { await Task.WhenAll(clientTask, echoTask); }
         catch
@@ -1154,6 +1206,12 @@ internal sealed class NativeTestEntry
             if (!bound.Address.Equals(source) || bound.Port == 0)
                 throw new IOException("TCP 客户端实际绑定地址或端口与用例不符。");
             var stream = client.GetStream();
+            if (idle > TimeSpan.Zero)
+            {
+                await connected.Task.WaitAsync(token);
+                clientStage = "idle-without-keepalive";
+                await Task.Delay(idle, token);
+            }
             clientStage = "write-request";
             await stream.WriteAsync(payload, token);
             clientSent = length;
@@ -1185,6 +1243,7 @@ internal sealed class NativeTestEntry
                 connectMatched = matched;
                 if (matched) echoStage = "write-CONNECT-200";
             });
+            connected.TrySetResult();
             var request = new byte[length];
             echoStage = "read-request";
             await ReadCountedAsync(stream, request, count => echoRead = count, token);

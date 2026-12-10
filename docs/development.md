@@ -25,6 +25,8 @@ flutter test --no-pub
 
 本机网络回环使用明确选定的 `manual` 模式。TUN、驱动、系统代理和安装卸载由一次性 GitHub 托管 runner 验证。升级测试使用脚本指定的固定基线安装包和校验值，清理旧发行前先检查该依赖。
 
+原生回归包含 WinDivert 启动关闭失败、接收超时后的模块保留和恢复重试，以及真实子进程的最终退出码检查。`tool/Test-WindowsRuntime.ps1 -Bridge <完整包中的桥接程序> -Application <主程序>` 使用独立 manual 工作区验证界面分离、重接原宿主、启停、最终收尾及维护重开后的宿主路径；`tool/Test-WindowsFrame.ps1` 验证窗口与版本指针并统一回收暂存。这些测试不代替真实 TUN 验收。
+
 驱动暂存在 `build`，打包前核对官方来源、散列、签名及原始许可。使用 [Wintun 锁文件](../licenses/Wintun-0.14.1.lock.json)和 [WinDivert 锁文件](../licenses/WinDivert-2.2.2.lock.json)固定输入。遇到 Windows 长路径限制时，用临时盘符映射当前项目。
 
 ## Android
@@ -63,7 +65,7 @@ IPv6 连接的原始地址仍参与规则匹配。可信 DNS 或 TLS SNI 识别�
 
 ## 更新与恢复
 
-Windows 从固定 GitHub 仓库的正式 Release 读取更新，核对版本、包名、体积和 SHA-256。免安装更新以文件清单替换程序并保留用户工作区，安装版由 Windows Installer 处理。等待窗口、桥接和网络恢复确认后提交更新，失败时回滚。Android 还核对包名、versionCode、ABI 和当前安装签名，由系统确认安装。
+Windows 从固定 GitHub 仓库的正式 Release 读取更新，核对版本、包名、体积和 SHA-256。热更新先显示并核验候选窗口，再提交版本指针和路由核心；已有连接和宿主保持运行。正常退出重开后，稳定入口启动指针目录中的真实新版宿主，继续使用稳定目录中的用户工作区。仅回收有本程序归属记录且无进程占用的退役版本。旧版迁入保留更新助手的文件清单替换和 Windows Installer 事务恢复入口。Android 还核对包名、versionCode、ABI 和当前安装签名，由系统确认安装。
 
 免安装更新中断且程序目录暂缺时，先退出目标目录下的工作台和桥接进程，再核对事务目录 `plan.json` 的 `Target`。在确认归属后，以原运行权限运行事务保留的助手：
 

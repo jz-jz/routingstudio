@@ -24,6 +24,7 @@ WindowTray::~WindowTray() {
 
 void WindowTray::Attach(HWND window) {
   window_ = window;
+  hide_hint_shown_ = false;
   taskbar_created_ = RegisterWindowMessageW(L"TaskbarCreated");
   icon_ = static_cast<HICON>(LoadImageW(
       GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON,
@@ -99,6 +100,22 @@ bool WindowTray::RefreshIcon() {
     }
   }
   return registered_;
+}
+
+void WindowTray::ShowHideHint() {
+  if (!registered_ || hide_hint_shown_) {
+    return;
+  }
+  auto data = IconData();
+  data.uFlags |= NIF_INFO;
+  data.dwInfoFlags = NIIF_INFO;
+  StringCchCopyW(data.szInfoTitle, ARRAYSIZE(data.szInfoTitle),
+                 L"RoutingStudio 仍在后台运行");
+  StringCchCopyW(data.szInfo, ARRAYSIZE(data.szInfo),
+                 L"已收进系统托盘。右键图标可重新打开或退出。");
+  if (notify_(NIM_MODIFY, &data)) {
+    hide_hint_shown_ = true;
+  }
 }
 
 void WindowTray::RecoverIfHidden() {
@@ -177,9 +194,10 @@ bool WindowTray::HandleMessage(UINT message, WPARAM wparam, LPARAM lparam) {
   }
   if (message == WM_SYSCOMMAND) {
     const WPARAM command = wparam & 0xFFF0;
-    if ((command == SC_CLOSE || command == SC_MINIMIZE) && RefreshIcon()) {
+    if (command == SC_CLOSE && RefreshIcon()) {
       hidden_by_tray_ = true;
       ShowWindow(window_, SW_HIDE);
+      ShowHideHint();
       return true;
     }
   }

@@ -34,6 +34,11 @@ internal static class NativeRoutingPlanTest
             await RunIpv4OnlyAsync(token);
             return;
         }
+        if (args.SequenceEqual(new[] { "--univpn-domain" }))
+        {
+            await UniVpnDomainAsync(token);
+            return;
+        }
         if (args.SequenceEqual(new[] { "--transparent" }))
         {
             await ValidateAsync(token);
@@ -58,12 +63,79 @@ internal static class NativeRoutingPlanTest
         await OriginalDestinationAsync(token);
         await DirectIpv6AlternativeAsync(token);
         await ApplicationProxyAsync(token);
+        await ApplicationEntryIdentityAsync(token);
+        await ApplicationFamilyIdentityAsync(token);
         await TransparentAsync(token);
         await UdpRelayAsync(token);
         await PolicySelectionAsync(token);
         await RunEngineAsync(token);
         await ObserverFaultAsync(token);
         Console.WriteLine("PASS: native plan, authenticated upstreams, reload, retired cancellation and observer failure.");
+    }
+
+    static async Task ApplicationFamilyIdentityAsync(CancellationToken token)
+    {
+        var endpoints = Endpoints(ProxyEngine.AvailablePorts(1, new HashSet<int>())[0]);
+        var plan = HotCorePlan.Parse("""
+            {"ipv6":false,"rules":["PROCESS-NAME,OfficeClient.exe,DIRECT","MATCH,REJECT"]}
+            """, endpoints);
+        foreach (string child in new[] { "renderer.exe", "network-service.exe" })
+        {
+            var request = new ProxyRequest("shared-target.invalid", 443, child, 0)
+                { ProcessAncestors = ["worker.exe", "OfficeClient.exe"] };
+            var decision = await plan.SelectAsync(request, token);
+            Check(decision.Outlet == "DIRECT" && decision.Application == "OfficeClient.exe" &&
+                request.Process == child && decision.MappedApplication == null,
+                "默认接入按进程树把不同子进程归为同一应用，无需应用专用端口");
+            var rejected = await plan.SelectAsync(request with { Host = "::1" }, token);
+            Check(rejected.OutletType == "reject" && rejected.Application == "OfficeClient.exe",
+                "IPv6 拒绝记录保留所属应用");
+        }
+        var unrelated = await plan.SelectAsync(new("shared-target.invalid", 443, "other.exe", 0), token);
+        Check(unrelated.Outlet == "REJECT" && unrelated.Application == null,
+            "其他应用访问相同目标不冒认来源和出口");
+        var compound = HotCorePlan.Parse("""
+            {"rules":["AND,((OR,((PROCESS-NAME,OfficeClient.exe),(PROCESS-NAME,MeetingClient.exe))),(DST-PORT,443)),DIRECT","MATCH,REJECT"]}
+            """, endpoints);
+        var meeting = await compound.SelectAsync(new("shared-target.invalid", 443, "child.exe", 0)
+            { ProcessAncestors = ["MeetingClient.exe"] }, token);
+        Check(meeting.Application == "MeetingClient.exe" && meeting.Outlet == "DIRECT",
+            "导入的嵌套进程规则也保留同一应用归属");
+        Console.WriteLine("PASS: application families share identity through the default entry, nested rules and rejection.");
+    }
+
+    static async Task ApplicationEntryIdentityAsync(CancellationToken token)
+    {
+        using var firstExit = Server();
+        using var secondExit = Server();
+        using var socks = Server();
+        int[] ports = ProxyEngine.AvailablePorts(3, new HashSet<int>());
+        using var engine = new ProxyEngine(Endpoints(ports[0], ("office-client.exe", ports[1]), ("meeting-client.exe", ports[2])));
+        await engine.SubmitAsync(Configuration(firstExit, secondExit, socks,
+            $"IN-NAME,{ProxyEndpoints.ListenerName(ports[1])},A",
+            $"IN-NAME,{ProxyEndpoints.ListenerName(ports[2])},B", "MATCH,REJECT"), false, token);
+        using var first = await ConnectViaHttpAsync(ports[1], firstExit, "shared-target.invalid", true, token, prefetch: false);
+        using var second = await ConnectViaHttpAsync(ports[2], secondExit, "shared-target.invalid", false, token, prefetch: false);
+        var connections = await engine.ReadConnectionsAsync(token);
+        Check(connections.Any(item => item.application == "office-client.exe" && item.outlet == "A") &&
+            connections.Any(item => item.application == "meeting-client.exe" && item.outlet == "B"),
+            "相同目标经不同应用入口仍分别保留配置应用和各自出口，不按域名猜归属");
+        Check(connections.All(item => item.process == Path.GetFileName(Environment.ProcessPath)),
+            "应用入口身份不能覆盖实际来源进程");
+        var ipv6Rejected = await NativeRoutingPlan.Parse("""{"ipv6":false,"rules":["MATCH,DIRECT"]}""")
+            .SelectAsync(new("::1", 443, "actual-middle.exe", ports[1]), token, "office-client.exe");
+        Check(ipv6Rejected.OutletType == "reject" && ipv6Rejected.MappedApplication == "office-client.exe",
+            "IPv6 失败也必须保留入口应用身份，不能从应用筛选中消失");
+        var records = new List<ConnectionRecord>();
+        while (engine.TryReadConnection(out var record)) records.Add(record);
+        Check(records.Any(item => item.Application == "office-client.exe") &&
+            records.Any(item => item.Application == "meeting-client.exe"),
+            "实时连接和连接记录都保留应用入口身份");
+        using var shared = await ClientAsync(ports[0], token);
+        await SendAsync(shared.GetStream(), "CONNECT shared-target.invalid:443 HTTP/1.1\r\nHost: shared-target.invalid:443\r\n\r\n", token);
+        await ExpectStatusAsync(shared.GetStream(), 403, token);
+        Check(!firstExit.Pending() && !secondExit.Pending(), "默认入口不能冒认任何应用入口身份");
+        Console.WriteLine("PASS: two application entries keep distinct policies and identity for the same target, actual process preserved.");
     }
 
     static async Task UniVpnDomainAsync(CancellationToken token)
@@ -123,6 +195,70 @@ internal static class NativeRoutingPlanTest
             if (log.message.Contains("univpn_no_a_record")) failures.Add(log);
         Check(failures.Count == 1 && failures[0].host == ipv6.Host && failures[0].process == "selected.exe",
             "同一 TCP 出口故障只记录一次，并保留可操作错误码与快捷规则元数据");
+
+        foreach (bool certificatePending in new[] { true, false })
+        {
+            var unavailable = new UniVpnOutletUnavailableException(certificatePending);
+            engine.UniVpnConnect = (_, _, _) => Task.FromException<Stream>(
+                new UniVpnOutletUnavailableException(certificatePending));
+            using (var transparent = await ClientAsync(Port(downstream), token))
+            using (var accepted = await downstream.AcceptTcpClientAsync(token))
+            {
+                try
+                {
+                    await engine.RelayTcpAsync(accepted.GetStream(), ipv6, token);
+                    throw new Exception("不可用 UniVPN 出口接受了透明 TCP");
+                }
+                catch (UniVpnOutletUnavailableException expected) when (expected.CertificatePending == certificatePending) { }
+            }
+
+            var udp = ipv6 with { Host = "blocked-udp.invalid", OriginalAddress = IPAddress.Parse("192.0.2.42"),
+                HasRawPackets = true, FlowId = Guid.NewGuid() };
+            var udpDecision = await engine.SelectPacketAsync(udp, udp: true, token);
+            Check(engine.IsUniVpn(udpDecision), "原始 UDP 命中与 TCP 相同的 UniVPN 出口");
+            engine.RecordRawUniVpnUnavailable(udp, udpDecision, unavailable);
+
+            using (var http = await ClientAsync(ports[2], token))
+            {
+                Stream wire = http.GetStream();
+                await SendAsync(wire, "CONNECT blocked-http.invalid:443 HTTP/1.1\r\nHost: blocked-http.invalid:443\r\n\r\n", token);
+                await ExpectStatusAsync(wire, 502, token);
+                Check(await EofAsync(wire, token), "本地 HTTP 拒绝后关闭连接");
+            }
+            using (var socks = await ClientAsync(ports[2], token))
+            {
+                Stream wire = socks.GetStream();
+                await wire.WriteAsync(new byte[] { 5, 1, 0 }, token);
+                Check((await BytesAsync(wire, 2, token)).SequenceEqual(new byte[] { 5, 0 }), "本地 SOCKS 方法协商成功");
+                await SocksRequestAsync(wire, "blocked-socks.invalid", token);
+                Check((await BytesAsync(wire, 10, token))[1] == 1 && await EofAsync(wire, token),
+                    "本地 SOCKS 拒绝不可用出口并关闭连接");
+            }
+        }
+
+        await engine.StopProcessAsync();
+        var warnings = new List<RuntimeLog>();
+        while (engine.TryReadLog(out var log))
+            if (log.level == "warning" && !log.message.StartsWith("无法确认来源进程：", StringComparison.Ordinal))
+                warnings.Add(log);
+        var records = new List<ConnectionRecord>();
+        while (engine.TryReadConnection(out var record))
+            records.Add(record);
+        Check(warnings.Count == 2 &&
+            warnings.Count(log => log.message.Contains("证书待确认", StringComparison.Ordinal)) == 1 &&
+            warnings.Count(log => log.message.Contains("账号未认证", StringComparison.Ordinal)) == 1,
+            "每个出口状态在透明 TCP/UDP、本地 HTTP/SOCKS 间仅提示一次。" +
+            string.Join(" / ", warnings.Select(log => log.message)));
+        foreach (bool certificatePending in new[] { true, false })
+        {
+            var reason = new UniVpnOutletUnavailableException(certificatePending).Message;
+            var affected = records.Where(record => record.Problem == reason).ToArray();
+            Check(affected.Length == 4 && affected.All(record => record.CertificatePending == certificatePending) &&
+                affected.Select(record => record.Host).ToHashSet().SetEquals(
+                    [ipv6.Host, "blocked-udp.invalid", "blocked-http.invalid", "blocked-socks.invalid"]) &&
+                affected.Single(record => record.Network == "udp").Host == "blocked-udp.invalid",
+                "四个入口的记录均保留目标、协议和实际失败原因");
+        }
 
         if (Socket.OSSupportsIPv6)
         {
@@ -408,6 +544,24 @@ internal static class NativeRoutingPlanTest
             Check(await request == "OK", "exit probe handler returned the loopback HTTP body");
         }
 
+        // 客户端主动 RST 属于正常关闭：只保留连接记录，不写故障告警。
+        using (var resetClient = await ClientAsync(Port(relayIngress), token))
+        using (var resetDownstream = await relayIngress.AcceptTcpClientAsync(token))
+        {
+            var resetRelay = engine.RelayTcpAsync(resetDownstream.GetStream(), raw, token, selection);
+            using var resetPeer = await callbackOrigin.AcceptTcpClientAsync(token);
+            await SendAsync(resetClient.GetStream(), "hello", token);
+            Check(await TextAsync(resetPeer.GetStream(), 5, token) == "hello", "客户端关闭前数据已到达出口");
+            resetClient.Client.LingerState = new LingerOption(true, 0);
+            resetClient.Client.Close(0);
+            try { await resetRelay.WaitAsync(token); }
+            catch (IOException) { }
+        }
+        var closeLogs = new List<RuntimeLog>();
+        while (engine.TryReadLog(out var closeLog)) closeLogs.Add(closeLog);
+        Check(closeLogs.All(entry => !entry.message.Contains("来源应用已关闭连接", StringComparison.Ordinal)),
+            "客户端主动关闭连接不产生运行日志");
+
         using var waitingClient = await ClientAsync(Port(relayIngress), token);
         using var waitingDownstream = await relayIngress.AcceptTcpClientAsync(token);
         var pendingTcp = engine.RelayTcpAsync(waitingDownstream.GetStream(), raw, token, selection);
@@ -419,6 +573,11 @@ internal static class NativeRoutingPlanTest
         await ExpectCanceledAsync(pendingUdp);
         Check(await EofAsync(waitingPeer.GetStream(), token) && (await engine.ReadConnectionsAsync(token)).Length == 0,
             "stop closes upstream and joins outstanding transparent TCP and UDP");
+
+        var stopLogs = new List<RuntimeLog>();
+        while (engine.TryReadLog(out var stopLog)) stopLogs.Add(stopLog);
+        Check(stopLogs.All(entry => !entry.message.Contains("连接超时或已取消", StringComparison.Ordinal)),
+            "正常停止导致的任务取消不能产生故障告警");
 
         var logs = new List<ConnectionRecord>();
         while (engine.TryReadConnection(out var entry)) logs.Add(entry);
@@ -566,8 +725,18 @@ internal static class NativeRoutingPlanTest
             Check(await TextAsync(client.GetStream(), 5, token) == "reply", "application tunnel receives real upstream bytes");
             var active = (await engine.ReadConnectionsAsync(token)).Single();
             Check(active.target == "application.invalid:443" && active.process == "worker.exe" &&
-                active.outlet == "A" && active.matchedRule == "ProcessName(desktop.exe)",
+                active.application == "desktop.exe" && active.outlet == "A" &&
+                active.matchedRule == "ProcessName(desktop.exe)",
                 "child application uses parent rule and displays the final website target");
+            var records = new List<ConnectionRecord>();
+            while (engine.TryReadConnection(out var record)) records.Add(record);
+            Check(records.Any(item => item.Application == "desktop.exe" && item.Process == "worker.exe" &&
+                item.ProcessAncestors.Contains("desktop.exe")),
+                "子进程的连接记录可按统一应用和真实进程查询");
+            var applicationLogs = new List<RuntimeLog>();
+            while (engine.TryReadLog(out var log)) applicationLogs.Add(log);
+            Check(applicationLogs.Any(item => item.application == "desktop.exe" && item.process == "worker.exe"),
+                "日志保留同一应用归属和真实来源");
             client.Client.Shutdown(SocketShutdown.Send);
             Check(await EofAsync(peer.GetStream(), token), "explicit proxy upload half close reaches upstream");
             peer.Client.Shutdown(SocketShutdown.Send);

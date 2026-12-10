@@ -11,14 +11,25 @@ if (args.Length == 3 && args[0] == "--watch-system-proxy" && Guid.TryParse(args[
     return SystemProxyLease.RunWatchdog(args[1], leaseId);
 if (args is ["--apply-update", var updatePlan]) return DesktopUpdate.RunHelper(updatePlan);
 string applicationDirectory = Directory.GetParent(AppContext.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar))!.FullName;
+bool serving = args is ["--serve", _] or ["--serve", _, "--runtime-root", _];
+if (args is ["--serve", _, "--runtime-root", var runtimeRoot])
+{
+    applicationDirectory = UpdateFiles.RegularDirectory(runtimeRoot);
+    string selected = RuntimeLayout.CurrentDirectory(applicationDirectory) ?? applicationDirectory;
+    if (!string.Equals(Path.Combine(selected, "bridge"), AppContext.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar),
+        StringComparison.OrdinalIgnoreCase))
+        return 2;
+}
 if (args is ["--remove-startup"])
 {
     var registration = StartupRegistration.ForApplication(applicationDirectory);
     if (registration.Enabled) registration.SetEnabled(false);
     return 0;
 }
-if (args.Length > 1) return 2;
-string statePath = args.Length == 1 ? Path.GetFullPath(args[0])
+if (args is ["--attach", var attachedWorkspace])
+    return await RuntimePipe.AttachAsync(Path.GetFullPath(attachedWorkspace), applicationDirectory);
+if (args.Length > 1 && !serving) return 2;
+string statePath = serving ? Path.GetFullPath(args[1]) : args.Length == 1 ? Path.GetFullPath(args[0])
     : Path.Combine(AppContext.BaseDirectory, "workspace", "workspace.json");
 string workspaceId = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(statePath.ToUpperInvariant())));
 using var mutex = new Mutex(true, @"Local\RoutingStudio.Flutter.Windows." + workspaceId, out bool first);
@@ -27,18 +38,24 @@ if (!first)
 using var context = new BridgeContext();
 SynchronizationContext.SetSynchronizationContext(context);
 var workspace = new DesktopWorkspace(statePath, workspaceId);
+string installedCore = RuntimeLayout.CoreAssembly(applicationDirectory);
+workspace.UseCoreAssembly(installedCore);
+var localTraffic = new LocalTrafficPolicy();
 var updates = new DesktopUpdate(applicationDirectory,
-    typeof(DesktopWorkspace).Assembly.GetName().Version!.ToString(3), workspace.AutomaticUpdate);
+    (installedCore == null ? typeof(DesktopWorkspace).Assembly.GetName() :
+        System.Reflection.AssemblyName.GetAssemblyName(installedCore)).Version!.ToString(3), workspace.AutomaticUpdate);
 var startupRegistration = StartupRegistration.ForApplication(applicationDirectory);
-bool maintenanceReady = false, maintenanceAcknowledged = false, installOnExit = false;
-int applicationPid = 0;
+bool maintenanceReady = false, maintenanceAcknowledged = false;
 Task maintenanceTask = Task.CompletedTask;
 using var maintenanceLifetime = new CancellationTokenSource();
-var detectedClash = ClashVergeDiscovery.Find(workspaceId);
+DetectedClashProfile detectedClash = null;
 (Profile Profile, string DetectedUid, string SubscriptionName, IReadOnlyDictionary<string, string> PolicySelections) clashPreview = default;
-var detectedUniVpn = UniVpnDiscovery.Find();
+var detectedUniVpn = new UniVpnScan(false, [], false);
 bool uniVpnSaveFailed = false;
-SyncUniVpn();
+Action<string, bool> replyWriter = (json, _) => Console.WriteLine(json);
+Task discovery = Task.CompletedTask;
+RuntimePipe.Server runtimeServer = serving ? new RuntimePipe.Server(statePath, DispatchRuntime, applicationDirectory) : null;
+discovery = DiscoverProfiles();
 Task<int> receiving = Receive();
 foreach (var work in context.Queue.GetConsumingEnumerable())
     work();
@@ -46,6 +63,8 @@ return receiving.GetAwaiter().GetResult();
 
 async Task<int> Receive()
 {
+    using var heartbeat = serving ? new Timer(_ => context.Post(_ => workspace.Poll(), null),
+        null, 500, 500) : null;
     bool inputFailed = false;
     bool recovered = false;
     bool updateLaunchFailed = false;
@@ -53,8 +72,8 @@ async Task<int> Receive()
     try
     {
         workspace.BeginRecoveryCheck();
-        while (await Task.Run(Console.ReadLine) is { } line)
-            Reply(line);
+        if (serving) await runtimeServer.ExitRequested;
+        else while (await Task.Run(Console.ReadLine) is { } line) Reply(line);
     }
     catch (Exception)
     {
@@ -64,13 +83,15 @@ async Task<int> Receive()
     finally
     {
         maintenanceLifetime.Cancel();
+        try { await discovery; }
+        catch (Exception)
+        { inputFailed = true; }
         try { recovered = await workspace.CloseAsync(); }
         catch (Exception) { recovered = false; }
         try
         {
             await maintenanceTask;
             await updates.CloseAsync();
-            if (recovered && !inputFailed && installOnExit) updates.LaunchPrepared(applicationPid);
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidOperationException
             or ArgumentException or System.ComponentModel.Win32Exception)
@@ -80,10 +101,40 @@ async Task<int> Receive()
             try { await updates.DisposeAsync(); }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
             { updateCleanupFailed = true; }
-            finally { context.Queue.CompleteAdding(); }
+            finally
+            {
+                if (heartbeat != null) await heartbeat.DisposeAsync();
+                if (runtimeServer != null) await runtimeServer.DisposeAsync();
+                context.Queue.CompleteAdding();
+            }
         }
     }
     return !recovered ? 3 : updateLaunchFailed ? 4 : updateCleanupFailed ? 5 : inputFailed ? 1 : 0;
+}
+
+Task<RuntimePipe.Response> DispatchRuntime(string line)
+{
+    var completion = new TaskCompletionSource<RuntimePipe.Response>(TaskCreationOptions.RunContinuationsAsynchronously);
+    context.Post(_ => Reply(line, (json, close) =>
+        completion.TrySetResult(new RuntimePipe.Response(json, close))), null);
+    return completion.Task;
+}
+
+async Task DiscoverProfiles()
+{
+    var clash = Task.Run(() => ClashVergeDiscovery.Find(workspaceId));
+    var vpn = Task.Run(() => UniVpnDiscovery.Find());
+    await Task.WhenAll(clash, vpn);
+    detectedClash = await clash;
+    detectedUniVpn = await vpn;
+    await workspace.RecoveryCheck;
+    SyncUniVpn();
+}
+
+async Task CloseRuntime(int id, Action<string, bool> output)
+{
+    bool recovered = await workspace.StopRunning();
+    Send(id, recovered ? null : workspace.RecoveryIssue, output: output, close: recovered);
 }
 
 async Task CompleteMaintenance()
@@ -98,8 +149,10 @@ async Task CompleteMaintenance()
     finally { maintenanceReady = true; }
 }
 
-void Reply(string line)
+void Reply(string line, Action<string, bool> output = null)
 {
+    var previousWriter = replyWriter;
+    replyWriter = output ?? ((json, _) => Console.WriteLine(json));
     int id = 0;
     try
     {
@@ -112,12 +165,28 @@ void Reply(string line)
         switch (command)
         {
             case "state": break;
+            case "closeRuntime":
+                if (!serving) throw new InvalidDataException("当前工作区不是常驻连接。");
+                if (updates.InstallingHot) throw new InvalidDataException("新版界面正在确认，请稍后退出。");
+                _ = CloseRuntime(id, replyWriter);
+                return;
+            case "closeRuntimeForRecovery":
+                if (!serving || !workspace.Idle || workspace.RecoveryIssue == null)
+                    throw new InvalidDataException("当前不能转交后台恢复，请等待停止完成。");
+                // 仅在用户明确选择退出后结束宿主，让原租约监护等待 owner 退出并核验剩余资源。
+                Send(id, null, close: true);
+                return;
             case "completeUpdateStartup":
                 if (!maintenanceAcknowledged)
                 {
                     maintenanceAcknowledged = true;
                     maintenanceTask = CompleteMaintenance();
                 }
+                break;
+            case "recheckUpdateRecovery":
+                if (!maintenanceReady)
+                    throw new InvalidDataException("请等待更新恢复检查完成。");
+                _ = updates.RecheckRecoveryAsync();
                 break;
             case "checkUpdate":
                 RequireAvailable();
@@ -141,18 +210,17 @@ void Reply(string line)
                 break;
             case "installUpdate":
                 RequireAvailable();
-                if (request.TryGetProperty("automatic", out var automaticInstall) && automaticInstall.GetBoolean() &&
-                    (!workspace.Idle || workspace.UniVpnHasSessions || workspace.CheckingExit ||
-                        workspace.UniVpnGateways.Any(workspace.UniVpnCheckingServer)))
-                    throw new InvalidDataException("存在正在使用的连接或检测，自动更新等待下次空闲。");
-                if (workspace.Dirty || workspace.PolicySelectionDirty || clashPreview.Profile != null)
-                    throw new InvalidDataException("请先保存规则并处理配置预览，再重启更新。");
+                if (workspace.RuleChangesDirty || workspace.PolicySelectionDirty || clashPreview.Profile != null)
+                    throw new InvalidDataException("请先保存规则并处理配置预览，再热更新。");
                 if (workspace.RecoveryIssue != null)
                     throw new InvalidDataException(workspace.RecoveryIssue);
                 if (!updates.State.ready || updates.Busy)
                     throw new InvalidDataException("请先完成更新下载和校验。");
-                applicationPid = request.GetProperty("processId").GetInt32();
-                installOnExit = true;
+                updates.InstallHot(workspace, request.GetProperty("processId").GetInt32());
+                break;
+            case "confirmHotUpdate":
+                updates.ConfirmHotUpdate(request.GetProperty("nonce").GetString(),
+                    request.GetProperty("processId").GetInt32());
                 break;
             case "applications":
                 Send(id, null, applications: ApplicationDiscovery.Find());
@@ -177,7 +245,24 @@ void Reply(string line)
                 break;
             case "validate": RequireAvailable(); _ = workspace.Start(true); break;
             case "stop": _ = workspace.StopRunning(); break;
+            case "retryRecovery": _ = workspace.RetryRecoveryAsync(); break;
+            case "startTrace":
+            case "stopTrace":
+                workspace.SetConnectionTrace(Guid.Parse(request.GetProperty("flowId").GetString()), command == "startTrace");
+                break;
+            case "readTrace":
+                Send(id, null, trace: workspace.ReadConnectionTrace(Guid.Parse(request.GetProperty("flowId").GetString()),
+                    request.GetProperty("after").GetInt64()));
+                return;
             case "cancel": workspace.Cancel(); break;
+            case "diagnoseApplicationRoute":
+                RequireAvailable();
+                _ = workspace.DiagnoseApplicationRouteAsync(request.GetProperty("index").GetInt32());
+                break;
+            case "checkApplicationRoutes":
+                RequireAvailable();
+                _ = workspace.RefreshApplicationRoutesAsync(force: true);
+                break;
             case "detectClash":
                 clashPreview = default;
                 detectedClash = ClashVergeDiscovery.Find(workspaceId);
@@ -215,9 +300,16 @@ void Reply(string line)
                 break;
             case "connectUniVpn":
                 RequireAvailable();
-                workspace.ConnectUniVpn(request.GetProperty("index").GetInt32(), request.GetProperty("secret").GetString(),
+                workspace.ConnectUniVpnWithCredential(request.GetProperty("expectedGateway").GetString(),
+                    request.TryGetProperty("secret", out var secret) ? secret.GetString() : null,
                     request.GetProperty("domain").GetString(), request.GetProperty("tlsName").GetString(),
-                    request.TryGetProperty("onDemand", out var onDemand) && onDemand.GetBoolean());
+                    request.GetProperty("onDemand").GetBoolean(), request.GetProperty("remember").GetBoolean(),
+                    request.GetProperty("useSaved").GetBoolean());
+                break;
+            case "forgetUniVpnPassword":
+                RequireAvailable();
+                workspace.ForgetUniVpnPassword(request.GetProperty("expectedGateway").GetString(),
+                    request.GetProperty("domain").GetString(), request.GetProperty("tlsName").GetString());
                 break;
             case "inspectUniVpn":
                 RequireAvailable();
@@ -280,19 +372,38 @@ void Reply(string line)
                     current.ContentFingerprint != pending.Profile.ContentFingerprint)
                     throw new InvalidDataException("Clash 配置已变化或不可读。请重新预览后导入。");
                 CheckClashRules(current);
-                workspace.ApplyProfile(current, false, pending.SubscriptionName, pending.PolicySelections);
+                workspace.ApplyProfile(current, false, pending.SubscriptionName, pending.PolicySelections, pending.DetectedUid);
                 break;
             case "setPolicySelection":
                 RequireAvailable();
                 workspace.SetPolicySelection(request.GetProperty("group").GetString(),
                     request.GetProperty("policy").GetString());
                 break;
+            case "setPolicyAlias":
+                RequireAvailable();
+                workspace.SetPolicyAlias(request.GetProperty("policy").GetString(), request.GetProperty("alias").GetString());
+                break;
+            case "setDefaultOutlet":
+                RequireAvailable();
+                workspace.SetFallback(request.GetProperty("policy").GetString());
+                break;
+            case "setRuleEnabled":
+                RequireAvailable();
+                workspace.SetRuleEnabled(request.GetProperty("index").GetInt32(), request.GetProperty("enabled").GetBoolean());
+                break;
+            case "setImportedRuleEnabled":
+                RequireAvailable();
+                workspace.SetImportedRuleEnabled(request.GetProperty("revision").GetString(),
+                    request.GetProperty("index").GetInt32(), request.GetProperty("enabled").GetBoolean());
+                break;
             case "readClashRules":
                 const int pageSize = 50;
                 int offset = request.GetProperty("offset").GetInt32();
                 if (workspace.Profile is not { } imported || offset < 0 || offset >= imported.RuleCount)
                     throw new InvalidDataException("当前配置没有这一页规则。");
-                Send(id, null, imported.ReadRules(offset, pageSize));
+                var importedRows = workspace.ReadImportedRules(offset, pageSize,
+                    request.TryGetProperty("revision", out var revision) ? revision.GetString() : null);
+                Send(id, null, importedRows.Select(rule => rule.text), importedRuleStates: importedRows);
                 return;
             case "loadRules":
                 RequireAvailable();
@@ -309,7 +420,7 @@ void Reply(string line)
                     throw new InvalidDataException("当前无法保存或导出规则。");
                 if (command == "saveRules")
                 {
-                    if (!workspace.SaveRules(value ?? workspace.RulesPath ?? Path.Combine(Path.GetDirectoryName(statePath), "rules.json")))
+                    if (!workspace.SavePendingRules(value))
                         throw new InvalidDataException(workspace.Message);
                     if (workspace.Running)
                         _ = workspace.ApplyChanges();
@@ -340,19 +451,13 @@ void Reply(string line)
                 {
                     var input = request.GetProperty("rule");
                     string policy = input.GetProperty("policy").GetString();
-                    if (!workspace.Profile.Policies.Contains(policy))
-                        throw new InvalidDataException("请选择配置中的出口。");
-                    var rule = new RouteRule((RuleKind)input.GetProperty("kind").GetInt32(),
+                    workspace.SetRule(index, (RuleKind)input.GetProperty("kind").GetInt32(),
                         input.GetProperty("target").GetString(), input.GetProperty("port").GetString(), policy);
-                    if (index == -1)
-                        workspace.Rules.Add(rule);
-                    else
-                        workspace.Rules[index] = rule;
                 }
                 else if (command == "remove")
-                    workspace.Rules.RemoveAt(index);
+                    workspace.RemoveRule(index);
                 else
-                    workspace.Rules.Move(index, request.GetProperty("destination").GetInt32());
+                    workspace.MoveRule(index, request.GetProperty("destination").GetInt32());
                 workspace.MarkEdited();
                 workspace.Report("");
                 break;
@@ -368,18 +473,20 @@ void Reply(string line)
         Send(id, null);
     }
     catch (Exception error) when (error is InvalidDataException or ArgumentException or SocketException or JsonException
-        or KeyNotFoundException or InvalidOperationException or IOException or UnauthorizedAccessException)
+        or KeyNotFoundException or InvalidOperationException or IOException or UnauthorizedAccessException or FormatException)
     {
         string message = error is InvalidDataException or ArgumentException ? error.Message :
             error is SocketException ? "端口无法绑定，请检查是否已被占用。" : "操作失败，请检查请求和文件权限。";
         Send(id, message);
     }
+    finally { replyWriter = previousWriter; }
 }
 
 void SyncUniVpn()
 {
     uniVpnSaveFailed = false;
-    if (!workspace.UniVpnAutoImport || workspace.UniVpnHasSessions || detectedUniVpn.Gateways.Length == 0 || detectedUniVpn.Incomplete)
+    if (!workspace.UniVpnAutoImport || workspace.Running || workspace.Busy || workspace.UniVpnHasSessions ||
+        detectedUniVpn.Gateways.Length == 0 || detectedUniVpn.Incomplete)
         return;
     try
     {
@@ -393,38 +500,50 @@ void SyncUniVpn()
 
 void CheckClashRules(Profile profile)
 {
-    if (workspace.Rules.Any(rule => !profile.Policies.Contains(rule.Policy)))
+    if (workspace.ImportedRuleSelectionDirty)
+        throw new InvalidDataException("请先保存当前 Clash 规则的启停修改，再导入其他配置。");
+    if (workspace.Rules.Any(rule => rule.Enabled && !profile.Policies.Contains(rule.Policy)))
         throw new InvalidDataException("新配置缺少现有规则使用的出口。请先保存，并移除不兼容的规则。");
 }
 
 void RequireAvailable()
 {
-    if (!maintenanceReady || updates.RecoveryBlocked || installOnExit)
+    if (!maintenanceReady || updates.RecoveryBlocked || updates.InstallingHot)
         throw new InvalidDataException(updates.State.error ?? "正在检查更新恢复状态，请稍候。");
     if (workspace.Busy)
         throw new InvalidDataException("请等待当前操作结束，或取消正在进行的校验与更新。");
 }
 
-IEnumerable<string> Applications() => workspace.Rules.Where(rule => rule.Kind == RuleKind.Application)
+IEnumerable<string> Applications() => workspace.Rules.Where(rule => rule.Enabled && rule.Kind == RuleKind.Application)
     .Select(rule => rule.Target).Distinct(StringComparer.OrdinalIgnoreCase);
 
-void Send(int id, string error, IEnumerable<string> importedRules = null, DesktopApplication[] applications = null)
+void Send(int id, string error, IEnumerable<string> importedRules = null, DesktopApplication[] applications = null,
+    Action<string, bool> output = null, bool close = false, ImportedRuleState[] importedRuleStates = null,
+    ConnectionTracePage trace = null)
 {
+    localTraffic.Update(workspace.LocalMachineAddresses);
     var (monitoringConnections, connectionsStale) = workspace.ConnectionFreshness();
     var payload = new
     {
-        id, error, importedRules, applications, state = new
+        id, error, importedRules, importedRuleStates, applications, trace, state = new
         {
+            runtime = new { protocol = RuntimePipe.ProtocolVersion, hostProcessId = Environment.ProcessId, persistent = serving,
+                activeUiProcessId = updates.ActiveUiProcessId, replacedUiProcessId = updates.ReplacedUiProcessId,
+                coreVersion = workspace.ActiveCoreVersion ?? updates.State.currentVersion },
             update = updates.State,
-            updateExitRequested = installOnExit,
+            discovering = !discovery.IsCompleted,
             updateRecoveryBlocked = updates.RecoveryBlocked,
+            canRecheckUpdateRecovery = updates.CanRecheckRecovery,
             startup = StartupState(),
             profile = workspace.Profile?.Name,
-            clash = workspace.Profile == null ? null : new
+            clash = workspace.ImportedRulesRevision == null ? null : new
             {
                 subscriptionName = workspace.ClashSubscriptionName,
                 ruleCount = workspace.Profile.RuleCount,
                 rulePreview = workspace.Profile.ReadRules(0, 3),
+                ruleStatesPreview = workspace.ReadImportedRules(0, 3),
+                rulesRevision = workspace.ImportedRulesRevision,
+                disabledRuleCount = workspace.DisabledImportedRuleCount,
                 proxyProviderNames = workspace.Profile.ProxyProviderNames,
             },
             detectedClash = detectedClash == null ? null : new
@@ -451,11 +570,14 @@ void Send(int id, string error, IEnumerable<string> importedRules = null, Deskto
                     { host = item.Host, port = item.Port, username = item.Username,
                         certificateSha256 = item.CertificateSha256, serverIdentity = workspace.UniVpnServer(item),
                         checkingServer = workspace.UniVpnCheckingServer(item),
+                        credential = workspace.GetUniVpnCredentialState(item),
                         policy = Profile.UniVpnPolicy(item), connection = workspace.UniVpnState(item) }),
             },
             issue = workspace.ProfileIssue,
             rulesRestoreIssue = workspace.RulesRestoreIssue,
             recoveryIssue = workspace.RecoveryIssue,
+            recoveryDetails = workspace.RecoveryDetails,
+            canRetryRecovery = workspace.RecoveryIssue != null && workspace.Idle,
             core = workspace.CoreName,
             capture = new
             {
@@ -468,37 +590,47 @@ void Send(int id, string error, IEnumerable<string> importedRules = null, Deskto
                 droppedPackets = workspace.CaptureStats?.DroppedPackets ?? 0
             },
             policies = workspace.Profile?.Policies ?? Array.Empty<string>(),
+            defaultOutlet = workspace.Profile == null ? null : new
+            {
+                selected = workspace.SelectedFallback, inherited = workspace.InheritedFallback
+            },
             policyGroups = workspace.PolicyGroups,
+            policyAliases = workspace.PolicyAliases,
             hasRuleFile = workspace.RulesPath != null,
-            status = !maintenanceReady ? "正在检查更新恢复" : updates.RecoveryBlocked ? "更新恢复待处理" :
-                installOnExit ? "正在准备重启更新" : workspace.State,
+            status = !maintenanceReady ? "正在检查更新恢复" : updates.RecoveryBlocked ? "更新恢复待处理" : workspace.State,
             running = workspace.Running,
-            busy = workspace.Busy || !maintenanceReady || updates.RecoveryBlocked || installOnExit,
+            busy = workspace.Busy || !maintenanceReady || updates.RecoveryBlocked || updates.InstallingHot,
             canCancel = workspace.CanCancel,
-            canStart = workspace.CanStart && maintenanceReady && !updates.RecoveryBlocked && !installOnExit,
+            canStart = workspace.CanStart && maintenanceReady && !updates.RecoveryBlocked,
             validated = workspace.Validated,
-            dirty = workspace.Dirty || workspace.PolicySelectionDirty,
+            dirty = workspace.RuleChangesDirty || workspace.PolicySelectionDirty,
             policySelectionDirty = workspace.PolicySelectionDirty,
             pendingChanges = workspace.PendingChanges,
             coreProcessId = workspace.CoreProcessId,
             checkingExit = workspace.CheckingExit,
             exitCheck = workspace.ExitCheck,
             network = new { localAddresses = workspace.LocalAddresses, issue = workspace.LocalNetworkIssue },
-            activeConnections = workspace.ActiveConnections,
+            activeConnections = workspace.ActiveConnections.Where(item => !localTraffic.IsMachineTarget(item.host, item.originalAddress)),
             connectionsIssue = workspace.ConnectionsIssue,
             monitoringConnections,
             connectionsStale,
-            logs = workspace.Logs,
+            applicationRouteDiagnosis = workspace.RouteDiagnosis,
+            applicationRoutes = workspace.ApplicationRoutes,
+            checkingApplicationRoute = workspace.CheckingApplicationRoute,
+            logs = workspace.Logs.Where(item => !localTraffic.IsMachineTarget(item.host, item.originalAddress)),
             message = workspace.RecoveryIssue ?? workspace.Message,
             warning = workspace.RecoveryIssue != null || workspace.Warning,
-            rules = workspace.Rules.Select(rule => new { kind = (int)rule.Kind, target = rule.Target, port = rule.Port, policy = rule.Policy }),
+            rules = workspace.CustomRules.Select(rule => new { kind = (int)rule.Kind, target = rule.Target, port = rule.Port,
+                policy = rule.Policy, enabled = rule.Enabled }),
             addresses = Applications().Prepend(null).Select(key => new { key, port = workspace.GetPort(key), activePort = workspace.ActivePort(key) }),
-            records = workspace.Connections.Select(record => new { time = record.Time.ToString("HH:mm:ss"), target = record.Target,
+            records = workspace.Connections.Where(record => !localTraffic.IsMachineTarget(record.Host, record.OriginalAddress))
+                .Select(record => new { id = record.Id.ToString("N"), time = record.Time.ToString("HH:mm:ss"), target = record.Target,
                 outlet = record.Outlet, problem = record.Problem, matchedRule = record.MatchedRule,
-                host = record.Host, port = record.Port, process = record.Process })
+                host = record.Host, port = record.Port, process = record.Process, application = record.Application,
+                processAncestors = record.ProcessAncestors, certificatePending = record.CertificatePending })
         }
     };
-    Console.WriteLine(JsonSerializer.Serialize(payload));
+    (output ?? replyWriter)(JsonSerializer.Serialize(payload), close);
 }
 
 object StartupState()

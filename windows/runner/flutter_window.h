@@ -14,7 +14,8 @@
 class FlutterWindow : public Win32Window {
  public:
   // Creates a new FlutterWindow hosting a Flutter view running |project|.
-  explicit FlutterWindow(const flutter::DartProject& project);
+  explicit FlutterWindow(const flutter::DartProject& project,
+                         bool update_candidate = false);
   virtual ~FlutterWindow();
 
   void RestoreWorkspace();
@@ -37,6 +38,7 @@ class FlutterWindow : public Win32Window {
   std::unique_ptr<flutter::MethodChannel<>> window_chrome_channel_;
   WindowTray tray_;
   bool maximized_ = false;
+  bool update_candidate_ = false;
 };
 
 #endif  // RUNNER_FLUTTER_WINDOW_H_

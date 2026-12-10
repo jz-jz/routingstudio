@@ -15,6 +15,8 @@ internal sealed record ProxyRequest(string Host, int Port, string Process, int E
 {
     internal string DialHost => OriginalAddress?.ToString() ?? Host;
     internal string[] ProcessAncestors { get; init; } = [];
+    internal Guid FlowId { get; init; }
+    internal bool HasRawPackets { get; init; }
     internal bool AllowProxyDomainResolution { get; init; }
     internal bool HasTrustedDomain => AllowProxyDomainResolution && !IPAddress.TryParse(Host, out _);
     internal string UniVpnDialHost => OriginalAddress is
@@ -32,7 +34,7 @@ internal sealed record ProxyRequest(string Host, int Port, string Process, int E
 internal sealed record ProxyStreamEvent(Guid Id, ProxyRequest Request, long Uploaded, long Downloaded,
     bool Closed, string Problem);
 
-internal sealed class NativeProxyListener : IAsyncDisposable
+internal sealed partial class NativeProxyListener : IAsyncDisposable
 {
     // 自定义双工流可实现这个接口，让隧道在结束写入后继续读取。
     internal interface IWriteHalfClose
@@ -246,7 +248,7 @@ internal sealed class NativeProxyListener : IAsyncDisposable
             }
 
             traffic.Start(new ProxyRequest(destination.Host, destination.Port, process,
-                ((IPEndPoint)client.Client.LocalEndPoint).Port) { ProcessAncestors = ancestors }, processProblem);
+                ((IPEndPoint)client.Client.LocalEndPoint).Port) { ProcessAncestors = ancestors, FlowId = id }, processProblem);
             phase = "outbound_connect";
             using (var deadline = CancellationTokenSource.CreateLinkedTokenSource(token))
             {
@@ -463,13 +465,17 @@ internal sealed class NativeProxyListener : IAsyncDisposable
         if (hostHeader == null && version == "HTTP/1.1")
             throw new ProxyFailure("http_missing_host");
 
-        Destination fromHost = hostHeader == null ? null : ParseAuthority(hostHeader, false);
-        Destination destination;
         if (tunnel)
         {
-            destination = ParseAuthority(target, true);
+            var connectTarget = ParseAuthority(target, true);
+            if (hostHeader != null && ParseAuthority(hostHeader, false, connectTarget.Port) != connectTarget)
+                throw new ProxyFailure("http_host_mismatch");
+            return new HttpRequest(connectTarget, null, 0, false);
         }
-        else if (target.StartsWith("http://", StringComparison.OrdinalIgnoreCase))
+
+        Destination fromHost = hostHeader == null ? null : ParseAuthority(hostHeader, false);
+        Destination destination;
+        if (target.StartsWith("http://", StringComparison.OrdinalIgnoreCase))
         {
             int end = target.IndexOfAny(new[] { '/', '?' }, 7);
             destination = ParseAuthority(end < 0 ? target[7..] : target[7..end], false);
@@ -483,7 +489,6 @@ internal sealed class NativeProxyListener : IAsyncDisposable
 
         if (fromHost != null && destination != fromHost)
             throw new ProxyFailure("http_host_mismatch");
-        if (tunnel) return new HttpRequest(destination, null, 0, false);
 
         var forwarded = new StringBuilder().Append(method).Append(' ').Append(target).Append(' ')
             .Append(version).Append("\r\nHost: ");
@@ -517,7 +522,7 @@ internal sealed class NativeProxyListener : IAsyncDisposable
     static bool IsToken(string value) => value.Length != 0 &&
         value.All(c => char.IsAsciiLetterOrDigit(c) || c == 0x60 || "!#$%&'*+-.^_|~".Contains(c));
 
-    static Destination ParseAuthority(string authority, bool requirePort)
+    static Destination ParseAuthority(string authority, bool requirePort, int defaultPort = 80)
     {
         string host, portText = null;
         if (authority.StartsWith('['))
@@ -542,7 +547,7 @@ internal sealed class NativeProxyListener : IAsyncDisposable
                 throw new ProxyFailure("http_bad_authority");
             if (colon >= 0) portText = authority[(colon + 1)..];
         }
-        int port = 80;
+        int port = defaultPort;
         if (portText == null && requirePort)
             throw new ProxyFailure("http_bad_port");
         if (portText != null)
@@ -672,6 +677,11 @@ internal sealed class NativeProxyListener : IAsyncDisposable
         if (!first.IsCompletedSuccessfully || (!tunnel && first == download))
             await relay.CancelAsync().ConfigureAwait(false);
         try { await Task.WhenAll(upload, download).ConfigureAwait(false); }
+        catch (ProxyFailure) when (first.IsFaulted)
+        {
+            // 两侧都已结束，保留触发取消的转发故障。
+            await first.ConfigureAwait(false);
+        }
         catch (OperationCanceledException) when (!tunnel && download.IsCompletedSuccessfully && !token.IsCancellationRequested)
         {
             // 源站可能不等完整请求体就返回最终响应并关闭连接。
@@ -840,9 +850,14 @@ internal sealed class NativeProxyListener : IAsyncDisposable
 
     internal static string FailureCode(Exception error) => Describe("transport", error);
 
+    internal static bool IsUniVpnOutletUnavailableCode(string code) =>
+        code is "univpn_certificate_pending" or "univpn_account_not_authenticated";
+
     static string Describe(string phase, Exception error) => error switch
     {
         ProxyFailure failure => failure.Code,
+        UniVpnOutletUnavailableException unavailable => unavailable.CertificatePending
+            ? "univpn_certificate_pending" : "univpn_account_not_authenticated",
         OperationCanceledException => phase + "_cancelled",
         EndOfStreamException => phase + "_eof",
         AuthenticationException => phase + "_tls",

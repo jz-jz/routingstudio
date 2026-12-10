@@ -3,6 +3,7 @@ import 'dart:ui' show PointerDeviceKind;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:routing_studio/routing_design.dart';
 import 'package:routing_studio/studio.dart';
 import 'package:routing_studio/window_chrome.dart';
 
@@ -13,12 +14,18 @@ void main() {
   final windows = TargetPlatformVariant({TargetPlatform.windows});
   final calls = <String>[];
   final trayStates = <bool>[];
+  var stateReads = 0;
 
   setUp(() {
     calls.clear();
     trayStates.clear();
+    stateReads = 0;
     messenger.setMockMethodCallHandler(channel, (call) async {
-      calls.add(call.method);
+      if (call.method == 'isMaximized') {
+        stateReads++;
+      } else {
+        calls.add(call.method);
+      }
       if (call.method == 'setTrayState') {
         trayStates.add((call.arguments as Map)['running'] as bool);
       }
@@ -30,6 +37,7 @@ void main() {
   Future<void> showStudio(
     WidgetTester tester,
     Size size, {
+    int page = 0,
     ValueChanged<int>? onNavigate,
     bool? running,
   }) async {
@@ -42,7 +50,7 @@ void main() {
       MaterialApp(
         theme: studioTheme(),
         home: Studio(
-          page: 0,
+          page: page,
           onNavigate: onNavigate ?? (_) {},
           snapshot: running == null ? const {} : {'running': running},
           working: false,
@@ -62,44 +70,47 @@ void main() {
     await tester.pump();
   }
 
-  testWidgets('Windows caption remains usable at 320px', (tester) async {
-    await showStudio(tester, const Size(320, 568));
-    final brand = tester.getRect(find.text('RoutingStudio'));
-    final buttons = tester.getRect(find.byType(WindowCaptionButtons));
-    expect(brand.right, lessThanOrEqualTo(buttons.left));
-    expect(buttons.right, lessThanOrEqualTo(320));
-    expect(find.byType(NavigationBar), findsOneWidget);
+  testWidgets(
+    'Windows caption keeps minimize, maximize and tray close at 320px',
+    (tester) async {
+      await showStudio(tester, const Size(320, 568));
+      final brand = tester.getRect(find.text('RoutingStudio'));
+      final buttons = tester.getRect(find.byType(WindowCaptionButtons));
+      expect(brand.right, lessThanOrEqualTo(buttons.left));
+      expect(buttons.right, lessThanOrEqualTo(320));
+      expect(find.byType(NavigationBar), findsOneWidget);
+      expect(find.byTooltip('窗口菜单'), findsNothing);
+      expect(find.byTooltip('最小化窗口'), findsOneWidget);
+      expect(find.byTooltip('最大化窗口'), findsOneWidget);
+      expect(find.byTooltip('还原窗口'), findsNothing);
 
-    await tester.tap(find.byTooltip('最小化到托盘'));
-    await tester.tap(find.byTooltip('最大化窗口'));
-    await notifyMaximized(tester, true);
-    expect(find.byTooltip('最大化窗口'), findsNothing);
-    await tester.tap(find.byTooltip('还原窗口'));
-    await notifyMaximized(tester, false);
-    expect(find.byTooltip('最大化窗口'), findsOneWidget);
-    await tester.tap(find.byTooltip('关闭到托盘'));
-    await tester.pump();
+      await tester.tap(find.byTooltip('最小化窗口'));
+      await tester.tap(find.byTooltip('最大化窗口'));
+      await notifyMaximized(tester, true);
+      expect(find.byTooltip('最大化窗口'), findsNothing);
+      await tester.tap(find.byTooltip('还原窗口'));
+      await notifyMaximized(tester, false);
+      expect(find.byTooltip('最大化窗口'), findsOneWidget);
+      await tester.tap(find.byTooltip('收进托盘（不会退出）'));
+      await tester.pump();
 
-    expect(calls, [
-      'isMaximized',
-      'minimize',
-      'toggleMaximize',
-      'toggleMaximize',
-      'close',
-    ]);
-    expect(tester.takeException(), isNull);
-  }, variant: windows);
+      expect(stateReads, 1);
+      expect(calls, ['minimize', 'toggleMaximize', 'toggleMaximize', 'close']);
+      expect(tester.takeException(), isNull);
+    },
+    variant: windows,
+  );
 
-  testWidgets('tray state tracks the engine and the menu can really exit', (
+  testWidgets('tray state follows the engine and settings can really exit', (
     tester,
   ) async {
     await showStudio(tester, const Size(900, 640), running: false);
     await showStudio(tester, const Size(900, 640), running: true);
-    await showStudio(tester, const Size(900, 640), running: true);
+    await showStudio(tester, const Size(900, 640), page: 3, running: true);
     expect(trayStates, [false, true]);
-    await tester.tap(find.byTooltip('窗口菜单'));
-    await tester.pumpAndSettle();
-    expect(find.text('最小化到托盘'), findsOneWidget);
+    expect(stateReads, 1);
+    expect(find.byTooltip('窗口菜单'), findsNothing);
+    expect(find.text('本机工作区'), findsNothing);
     await tester.tap(find.text('退出程序'));
     await tester.pumpAndSettle();
     expect(calls.last, 'exit');
@@ -107,54 +118,56 @@ void main() {
     expect(tester.takeException(), isNull);
   }, variant: windows);
 
-  testWidgets('tray menu is keyboard accessible at compact width', (
-    tester,
-  ) async {
-    tester.platformDispatcher.textScaleFactorTestValue = 1.6;
+  testWidgets('窄窗口两倍字号仍可访问退出按钮', (tester) async {
+    tester.platformDispatcher.textScaleFactorTestValue = 2;
     addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
-    await showStudio(tester, const Size(320, 640));
-    await tester.sendKeyEvent(LogicalKeyboardKey.tab);
-    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await showStudio(tester, const Size(320, 640), page: 3);
+    final exitButton = find.byKey(const ValueKey('exit-program'));
+    await tester.ensureVisible(exitButton);
+    final itemBounds = tester.getRect(exitButton);
+    expect(itemBounds.left, greaterThanOrEqualTo(0));
+    expect(itemBounds.right, lessThanOrEqualTo(320));
+    expect(itemBounds.height, greaterThanOrEqualTo(40));
+    await tester.tap(exitButton);
     await tester.pumpAndSettle();
-    expect(find.text('退出程序'), findsOneWidget);
-    expect(find.text('最大化窗口'), findsOneWidget);
-    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
-    await tester.pumpAndSettle();
-    expect(find.text('退出程序'), findsNothing);
-    expect(calls, ['isMaximized']);
-    // 关闭菜单后焦点返回触发按钮，可再次用键盘打开。
-    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
-    await tester.pumpAndSettle();
-    expect(find.text('退出程序'), findsOneWidget);
-    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
-    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
-    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
-    await tester.pumpAndSettle();
-    expect(calls.last, 'exit');
+    expect(stateReads, 1);
+    expect(calls, ['exit']);
     expect(tester.takeException(), isNull);
   }, variant: windows);
 
-  testWidgets(
-    'window menu follows native restore state and can hide to tray',
-    (tester) async {
-      await showStudio(tester, const Size(900, 640));
-      await tester.tap(find.byTooltip('窗口菜单'));
-      await tester.pumpAndSettle();
-      await notifyMaximized(tester, true);
-      expect(find.widgetWithText(MenuItemButton, '还原窗口'), findsOneWidget);
-      await tester.tap(find.widgetWithText(MenuItemButton, '还原窗口'));
-      await tester.pumpAndSettle();
-      await tester.tap(find.byTooltip('窗口菜单'));
-      await tester.pumpAndSettle();
-      await tester.tap(find.widgetWithText(MenuItemButton, '最小化到托盘'));
-      await tester.pumpAndSettle();
+  test('桌面主题的辅助文字、输入边框和键盘焦点满足基础对比度', () {
+    final theme = routingTheme(desktop: true);
+    final colors = theme.colorScheme;
+    final field = theme.inputDecorationTheme.enabledBorder!;
+    final menuStyle = theme.menuButtonTheme.style!;
+    final menuFocus = menuStyle.side!.resolve({WidgetState.focused})!;
+    final iconFocus = theme.iconButtonTheme.style!.side!.resolve({
+      WidgetState.focused,
+    })!;
 
-      expect(calls, ['isMaximized', 'toggleMaximize', 'minimize']);
-      expect(find.text('退出程序'), findsNothing);
-      expect(tester.takeException(), isNull);
-    },
-    variant: windows,
-  );
+    double contrast(Color ink, Color background) {
+      final first = ink.computeLuminance();
+      final second = background.computeLuminance();
+      return first >= second
+          ? (first + .05) / (second + .05)
+          : (second + .05) / (first + .05);
+    }
+
+    expect(
+      contrast(colors.onSurfaceVariant, theme.scaffoldBackgroundColor),
+      greaterThanOrEqualTo(4.5),
+    );
+    expect(contrast(colors.error, colors.surface), greaterThanOrEqualTo(4.5));
+    expect(
+      contrast(field.borderSide.color, colors.surface),
+      greaterThanOrEqualTo(3),
+    );
+    for (final focus in [menuFocus, iconFocus]) {
+      expect(focus.width, 2);
+      expect(contrast(focus.color, colors.surface), greaterThanOrEqualTo(3));
+    }
+    expect(menuStyle.side!.resolve({}), isNull);
+  });
 
   testWidgets('Windows drag regions leave navigation interactive', (
     tester,
@@ -165,7 +178,7 @@ void main() {
     await tester.drag(nav, const Offset(35, 0), kind: PointerDeviceKind.mouse);
     await tester.tap(nav, kind: PointerDeviceKind.mouse);
     expect(navigations, [1]);
-    expect(calls, ['isMaximized']);
+    expect(calls, isEmpty);
 
     final blank = find.byType(WindowDragRegion).last;
     await tester.drag(
@@ -179,7 +192,8 @@ void main() {
     await tester.tap(brand, kind: PointerDeviceKind.mouse);
     await tester.pumpAndSettle();
 
-    expect(calls, ['isMaximized', 'startDrag', 'toggleMaximize']);
+    expect(calls, ['startDrag', 'toggleMaximize']);
+    expect(stateReads, 1);
     expect(tester.takeException(), isNull);
   }, variant: windows);
 }
