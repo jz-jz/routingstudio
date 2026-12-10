@@ -138,9 +138,8 @@ internal sealed class NativeTunDevice : IAsyncDisposable
     private void Configure(string dllPath, CancellationToken cancellation, SystemProxyLease guardian)
     {
         cancellation.ThrowIfCancellationRequested();
-        if (NativeEgress.IsInterfacePresent(Alias) || NetworkInterface.GetAllNetworkInterfaces().Any(nic =>
-            string.Equals(nic.Name, Alias, StringComparison.OrdinalIgnoreCase) &&
-            SystemProxyLease.IsTunAdapterPresent(Guid.Parse(nic.Id))))
+        if (NetworkInterface.GetAllNetworkInterfaces().Any(nic =>
+            string.Equals(nic.Name, Alias, StringComparison.OrdinalIgnoreCase)))
             throw new InvalidOperationException("已存在名为 RoutingStudio 的网卡；为避免改动现有网卡，已停止启动 TUN。");
 
         // 只从指定的已验证路径加载；依赖搜索限于 DLL 目录与 Windows 系统目录。
