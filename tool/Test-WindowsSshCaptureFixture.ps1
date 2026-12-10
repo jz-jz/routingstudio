@@ -229,10 +229,22 @@ using System.Threading.Tasks;
 
 public sealed class SshCaptureFixtureRelay : IDisposable
 {
+    public sealed class Direction
+    {
+        public string Stage { get; internal set; } = "Pending";
+        public long Bytes { get; internal set; }
+        public bool Eof { get; internal set; }
+        public string ExceptionType { get; internal set; }
+        public string SocketError { get; internal set; }
+        public int? NativeErrorCode { get; internal set; }
+    }
+
     private readonly TcpListener listener;
     private readonly CancellationTokenSource stop = new();
     public int Port => ((IPEndPoint)listener.LocalEndpoint).Port;
     public Task<bool> Completion { get; }
+    public Direction Upload { get; } = new();
+    public Direction Download { get; } = new();
 
     public SshCaptureFixtureRelay(IPAddress physical, string authority, int sshdPort)
     {
@@ -271,19 +283,50 @@ public sealed class SshCaptureFixtureRelay : IDisposable
         await sshd.ConnectAsync(IPAddress.Loopback, sshdPort, handshake.Token);
         using var destination = sshd.GetStream();
         await inbound.WriteAsync(Encoding.ASCII.GetBytes("HTTP/1.1 200 Connection Established\r\n\r\n"), handshake.Token);
-        var upload = PumpAsync(inbound, destination, sshd.Client, cancellation);
-        var download = PumpAsync(destination, inbound, peer.Client, cancellation);
+        using var pipeStop = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
+        var upload = PumpAsync(inbound, destination, sshd.Client, Upload, pipeStop.Token);
+        var download = PumpAsync(destination, inbound, peer.Client, Download, pipeStop.Token);
+        // 半关闭阶段失败也给另一方向排空机会；只有读写故障才中止对方。
         var first = await Task.WhenAny(upload, download);
-        await first;
+        if (first.IsFaulted && (first == upload ? Upload : Download).Stage != "Shutdown") pipeStop.Cancel();
         await Task.WhenAll(upload, download);
         return true;
     }
 
-    private static async Task PumpAsync(Stream source, Stream target, Socket socket, CancellationToken cancellation)
+    private static async Task PumpAsync(Stream source, Stream target, Socket socket, Direction state,
+        CancellationToken cancellation)
     {
-        await source.CopyToAsync(target, cancellation);
-        socket.Shutdown(SocketShutdown.Send);
+        var buffer = new byte[65536];
+        try
+        {
+            while (true)
+            {
+                state.Stage = "Read";
+                int size = await source.ReadAsync(buffer.AsMemory(), cancellation);
+                if (size == 0) break;
+                state.Stage = "Write";
+                await target.WriteAsync(buffer.AsMemory(0, size), cancellation);
+                state.Bytes += size;
+            }
+            state.Eof = true;
+            state.Stage = "Shutdown";
+            socket.Shutdown(SocketShutdown.Send);
+            state.Stage = "Complete";
+        }
+        catch (Exception error)
+        {
+            var detail = error.GetBaseException();
+            state.ExceptionType = detail.GetType().Name;
+            if (detail is SocketException socketError)
+            {
+                state.SocketError = socketError.SocketErrorCode.ToString();
+                state.NativeErrorCode = socketError.NativeErrorCode;
+            }
+            throw;
+        }
     }
+
+    public void Cancel() => stop.Cancel();
 
     public void Dispose()
     {
@@ -314,18 +357,45 @@ public sealed class SshCaptureFixtureRelay : IDisposable
                 ErrorCode = 'ProbeExecutionFailed'
             }
         }
-        if ($result.Success) {
-            try {
-                if (!$relay.Completion.WaitAsync([TimeSpan]::FromSeconds(10)).GetAwaiter().GetResult()) {
-                    throw 'Fixture relay did not complete.'
-                }
-            } catch {
+        $probeSuccess = [bool]$result.Success
+        if (!$probeSuccess) { $relay.Cancel() }
+        try {
+            $relayed = $relay.Completion.WaitAsync([TimeSpan]::FromSeconds(10)).GetAwaiter().GetResult()
+            if ($probeSuccess -and !$relayed) {
                 $result.Success = $false
                 $result.Phase = 'FixtureRelay'
-                $result.ErrorCode = 'RelayDidNotComplete'
+                $result.ErrorCode = 'RelayHandshakeRejected'
+            }
+        } catch {
+            if ($_.Exception.GetBaseException() -is [TimeoutException]) {
+                # 超时后先取消并等两个方向退出，再对外报告稳定的诊断。
+                $relay.Cancel()
+                try { $null = $relay.Completion.GetAwaiter().GetResult() } catch {
+                    # 取消后每个方向的终止结果已记录在 RelayUpload/RelayDownload。
+                }
+                if ($probeSuccess) {
+                    $result.Success = $false
+                    $result.Phase = 'FixtureRelay'
+                    $result.ErrorCode = 'RelayCompletionTimeout'
+                }
+            } elseif ($probeSuccess) {
+                $result.Success = $false
+                $result.Phase = 'FixtureRelay'
+                if ($relay.Upload.SocketError) {
+                    $result.ErrorCode = "RelayUpload$($relay.Upload.Stage)$($relay.Upload.SocketError)$($relay.Upload.NativeErrorCode)"
+                } elseif ($relay.Download.SocketError) {
+                    $result.ErrorCode = "RelayDownload$($relay.Download.Stage)$($relay.Download.SocketError)$($relay.Download.NativeErrorCode)"
+                } else {
+                    $result.ErrorCode = 'RelayPumpFailed'
+                }
             }
         }
-        [Console]::Out.WriteLine('SSH_FIXTURE_RESULT ' + ($result | ConvertTo-Json -Compress))
+        $result | Add-Member -NotePropertyMembers @{
+            ProbeSuccess = $probeSuccess
+            RelayUpload = $relay.Upload
+            RelayDownload = $relay.Download
+        }
+        [Console]::Out.WriteLine('SSH_FIXTURE_RESULT ' + ($result | ConvertTo-Json -Compress -Depth 4))
         [Console]::Out.Flush()
         if (!$result.Success) { $exitCode = 1 }
         $phase = 'Control'

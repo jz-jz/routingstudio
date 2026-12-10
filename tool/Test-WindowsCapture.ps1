@@ -583,7 +583,7 @@ internal sealed class NativeTestEntry
             bool routesRemain = NativeEgress.TestHasRoutes(index);
             if (!adapterRemains && !routesRemain) return;
             if (Stopwatch.GetElapsedTime(start) >= TimeSpan.FromSeconds(20))
-                throw new IOException($"Capture 崩溃回收超时：网卡残留={adapterRemains}，路由残留={routesRemain}。");
+                throw new IOException($"Capture 回收超时：网卡残留={adapterRemains}，路由残留={routesRemain}。");
             await Task.Delay(250);
         } while (true);
     }
@@ -728,6 +728,7 @@ internal sealed class NativeTestEntry
         string before = SystemProxyLease.CaptureTestFingerprint();
         var errors = new List<Exception>();
         int index = 0;
+        Guid adapterIdentity = Guid.Empty;
         bool physicalActive = false;
         try
         {
@@ -787,6 +788,7 @@ internal sealed class NativeTestEntry
                     });
                 index = capture.InterfaceIndex;
                 var adapter = CaptureAdapter() ?? throw new IOException("启动后未观察到产品网卡。");
+                adapterIdentity = Guid.Parse(adapter.Id);
                 var properties = adapter.GetIPProperties();
                 var v4 = properties.GetIPv4Properties();
                 var v6 = properties.GetIPv6Properties();
@@ -809,10 +811,6 @@ internal sealed class NativeTestEntry
                 await VerifyCurlAsync(engine, processRule, "ci-curl", token, absoluteOrigin: true);
                 await VerifyStunAsync(engine, stun, stunRule, token);
                 await ExerciseAsync("绑定物理 IPv4", Target4, physical.Address4, v4.Mtu, token, physicalIndex: physical.Index4);
-                Console.WriteLine("RUN 真实捕获 TCP 空闲 40 秒后继续双向传输，不启用保活");
-                await ProbeTcpAsync(Target4, physical.Address4, 127, token, TimeSpan.FromSeconds(40));
-                await ProbeTcpAsync(Target6, capture.Address6, 127, token, TimeSpan.FromSeconds(40));
-                Console.WriteLine("PASS 绑定物理 IPv4 与 TUN IPv6 长连接空闲超过 32 秒后仍能完整收发和半关闭");
                 var beforeSsh = capture.GetStats();
                 await ssh.RunAsync(token);
                 var afterSsh = capture.GetStats();
@@ -822,6 +820,10 @@ internal sealed class NativeTestEntry
                     throw new IOException("真实 SSH 虽已结束，但未证实本次 TUN/NAT 双向路径。");
                 AssertRuleRecord(engine, $"{Target4}:{SshPort}", "tcp", sshRule, "ci-ssh");
                 Console.WriteLine("PASS 真实 OpenSSH 经 TUN/NAT：90 秒无保活、随机挑战、双向各 1 MiB SHA256、EOF、进程选路和捕获回注");
+                Console.WriteLine("RUN 真实捕获 TCP 空闲 40 秒后继续双向传输，不启用保活");
+                await ProbeTcpAsync(Target4, physical.Address4, 127, token, TimeSpan.FromSeconds(40));
+                await ProbeTcpAsync(Target6, capture.Address6, 127, token, TimeSpan.FromSeconds(40));
+                Console.WriteLine("PASS 绑定物理 IPv4 与 TUN IPv6 长连接空闲超过 32 秒后仍能完整收发和半关闭");
                 await VerifyVirtualDnsAsync(engine, plan, token);
                 await VerifyCurlAsync(engine, parentRule, "ci-connect", token, throughLegacyProxy: true);
                 await VerifyCurlAsync(engine, parentRule, "ci-connect", token, throughLegacyProxy: true, socksProxy: true);
@@ -856,6 +858,7 @@ internal sealed class NativeTestEntry
             try
             {
                 // 网卡身份消失意味着它不再持有接口地址或 DNS；单独核对路由及规则。
+                if (index != 0) await AssertCaptureGoneAsync(adapterIdentity, index);
                 if (CaptureAdapter() != null || NativeEgress.TestHasRoutes(index) || ProductFirewallRules() != 0)
                     throw new IOException("停止后仍有本次 Capture 创建的网卡、路由或入站规则。");
                 if (physicalActive && (capture == null || capture.Completion.IsCompleted))
@@ -881,6 +884,7 @@ internal sealed class NativeTestEntry
     {
         private readonly Process process;
         private readonly Task<string> diagnostics;
+        private bool probeFailed;
         internal int ProxyPort { get; private set; }
 
         private CaptureSshFixture(Process process)
@@ -942,9 +946,16 @@ internal sealed class NativeTestEntry
                 }
                 using var document = JsonDocument.Parse(line[prefix.Length..]);
                 var result = document.RootElement;
+                if (result.GetProperty("ProbeSuccess").GetBoolean())
+                    Console.WriteLine($"[SSH_CLIENT_VERIFIED] IdleSeconds={result.GetProperty("ObservedIdleSeconds").GetDouble():F3} " +
+                        $"Challenge={result.GetProperty("ChallengeVerified").GetBoolean()} " +
+                        $"UploadBytes={result.GetProperty("UploadBytesVerified").GetInt32()} " +
+                        $"DownloadBytes={result.GetProperty("DownloadBytesVerified").GetInt32()} " +
+                        $"EOF={result.GetProperty("EofVerified").GetBoolean()} ExitCode={result.GetProperty("ExitCode").GetInt32()}");
                 phase = ReadResultLabel(result, "Phase", "Unknown");
                 code = ReadResultLabel(result, "ErrorCode", "InvalidResult");
-                if (!result.GetProperty("Success").GetBoolean() ||
+                probeFailed = !result.GetProperty("Success").GetBoolean();
+                if (probeFailed ||
                     result.GetProperty("ObservedIdleSeconds").GetDouble() < 90 ||
                     !result.GetProperty("ChallengeVerified").GetBoolean() ||
                     result.GetProperty("UploadBytesVerified").GetInt32() != 1048576 ||
@@ -977,8 +988,11 @@ internal sealed class NativeTestEntry
                     try { await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(8)); }
                     catch (TimeoutException) { process.Kill(entireProcessTree: true); await process.WaitForExitAsync(); }
                 }
-                if (process.ExitCode != 0) throw new IOException("SSH 验收服务未正常收尾，退出码 " + process.ExitCode + "。");
-                _ = await diagnostics;
+                string cleanupDiagnostic = await diagnostics;
+                // 协议中的 1 也表示已报告的探测失败；清理失败会另写 stderr。
+                if (process.ExitCode != 0 &&
+                    !(process.ExitCode == 1 && probeFailed && cleanupDiagnostic.Length == 0))
+                    throw new IOException("SSH 验收服务未正常收尾，退出码 " + process.ExitCode + "。");
             }
             finally { process.Dispose(); }
         }
