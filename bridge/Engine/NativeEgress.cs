@@ -894,6 +894,61 @@ internal static partial class NativeEgress
         return row;
     }
 
+    internal static ulong? FindPresentInterfaceLuid(Guid id, ulong knownLuid = 0)
+    {
+        ulong? mapped = MapInterfaceGuidToLuid(id);
+        if (mapped is ulong luid && HasInterfaceRow(luid)) return luid;
+        return knownLuid != 0 && knownLuid != mapped && HasInterfaceRow(knownLuid) ? knownLuid : null;
+    }
+
+    internal static ulong? MapInterfaceGuidToLuid(Guid id)
+    {
+        uint status = ConvertInterfaceGuidToLuid(in id, out ulong luid);
+        return ReadInterfaceMapping(status, luid);
+    }
+
+    internal static bool IsInterfacePresent(string alias)
+    {
+        uint status = ConvertInterfaceAliasToLuid(alias, out ulong luid);
+        return ReadInterfaceMapping(status, luid) is ulong mapped && HasInterfaceRow(mapped);
+    }
+
+    static ulong? ReadInterfaceMapping(uint status, ulong luid)
+    {
+        // 标识转换可能仍命中已删除网卡，只用结果定位真实的接口记录。
+        if (status is 2 or 87 or 1168) return null;
+        CheckInterfaceQuery(status);
+        return luid;
+    }
+
+    static bool HasInterfaceRow(ulong luid)
+    {
+        var row = new InterfaceRow { Luid = luid };
+        uint status = GetIfEntry2(ref row);
+        if (status != 2)
+        {
+            CheckInterfaceQuery(status);
+            if (row.OperStatus != (uint)OperationalStatus.NotPresent) return true;
+        }
+        // 只有二层接口缺失或明确不在位，且两族 IP 接口也均不存在，才确认网络接口已移除。
+        return HasIpInterfaceRow(luid, AddressFamily.InterNetwork) || HasIpInterfaceRow(luid, AddressFamily.InterNetworkV6);
+    }
+
+    static bool HasIpInterfaceRow(ulong luid, AddressFamily family)
+    {
+        var row = new IpInterfaceRow { Luid = luid, Family = (ushort)family };
+        uint status = GetIpInterfaceEntry(ref row);
+        if (status is 2 or 1168) return false;
+        CheckInterfaceQuery(status);
+        return true;
+    }
+
+    static void CheckInterfaceQuery(uint status)
+    {
+        if (status != 0)
+            throw new System.ComponentModel.Win32Exception((int)status, $"无法核对 Windows 网络接口（错误 {status}）。");
+    }
+
     static void EnsureWindows()
     {
         if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException("物理出口绑定仅支持 Windows。");
@@ -1006,4 +1061,8 @@ internal static partial class NativeEgress
     static extern uint GetIpInterfaceEntry(ref IpInterfaceRow row);
     [DllImport("iphlpapi.dll", ExactSpelling = true)]
     static extern uint ConvertInterfaceIndexToLuid(uint index, out ulong luid);
+    [DllImport("iphlpapi.dll", ExactSpelling = true)]
+    static extern uint ConvertInterfaceGuidToLuid(in Guid id, out ulong luid);
+    [DllImport("iphlpapi.dll", ExactSpelling = true, CharSet = CharSet.Unicode)]
+    static extern uint ConvertInterfaceAliasToLuid(string alias, out ulong luid);
 }

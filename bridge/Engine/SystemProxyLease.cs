@@ -206,7 +206,7 @@ internal sealed partial class SystemProxyLease : IDisposable
             if (journal.TunAdapter != null) throw new InvalidOperationException("本次启动已登记 TUN 网卡。");
             var intent = new TunAdapterFingerprint(requestedGuid, WintunInstanceId(requestedGuid), 0);
             using var devices = OpenDeviceSet();
-            if (TryOpenDevice(devices, intent, out _) || FindTunLuid(requestedGuid) != null)
+            if (TryOpenDevice(devices, intent, out _) || NativeEgress.MapInterfaceGuidToLuid(requestedGuid) != null)
                 throw new IOException("TUN 网卡 GUID 或设备实例已存在，不能登记为本次创建。");
             WriteJournal(journalPath, journal with { TunAdapter = intent });
             return true;
@@ -224,7 +224,7 @@ internal sealed partial class SystemProxyLease : IDisposable
                 throw new IOException("TUN 网卡与启动前登记的身份不一致。");
             var created = intent with { Luid = luid };
             using var devices = OpenDeviceSet();
-            if (!TryOpenDevice(devices, created, out var device) || FindTunLuid(interfaceGuid) != luid)
+            if (!TryOpenDevice(devices, created, out var device) || NativeEgress.MapInterfaceGuidToLuid(interfaceGuid) != luid)
                 throw new IOException("无法核对已创建的 TUN 网卡身份。");
             VerifyTunAdapter(devices, ref device, created, luid);
             WriteJournal(journalPath, journal with { TunAdapter = created });
@@ -494,14 +494,14 @@ internal sealed partial class SystemProxyLease : IDisposable
         if (!ownerExited && !tunClosed)
             throw new NetworkRecoveryException(NetworkRecoveryStage.TunAdapter, "handles_not_closed");
 
-        ulong? active = FindTunLuid(expected.InterfaceGuid);
+        ulong? active = NativeEgress.FindPresentInterfaceLuid(expected.InterfaceGuid, expected.Luid);
         using var devices = OpenDeviceSet();
         bool found = TryOpenDevice(devices, expected, out var device);
         if (!found && active == null && ownerExited && expected.Luid == 0)
         {
             // WintunCreateAdapter 可能已提交 SwDevice 创建请求，父进程在取得 LUID 前退出。
             Thread.Sleep(CrashResourceRecheckDelay);
-            active = FindTunLuid(expected.InterfaceGuid);
+            active = NativeEgress.FindPresentInterfaceLuid(expected.InterfaceGuid, expected.Luid);
             found = TryOpenDevice(devices, expected, out device);
         }
         if (!found)
@@ -534,28 +534,26 @@ internal sealed partial class SystemProxyLease : IDisposable
             new TunAdapterFingerprint(requestedGuid, WintunInstanceId(requestedGuid), luid),
             ownerExited: false, tunClosed: true));
 
+    internal static bool IsTunAdapterPresent(Guid id) =>
+        IsTunAdapterPresent(new TunAdapterFingerprint(id, WintunInstanceId(id), 0));
+
+    static bool IsTunAdapterPresent(TunAdapterFingerprint expected)
+    {
+        if (NativeEgress.FindPresentInterfaceLuid(expected.InterfaceGuid, expected.Luid) != null) return true;
+        using var check = OpenDeviceSet();
+        return TryOpenDevice(check, expected, out _);
+    }
+
     static void ConfirmTunAdapterRemoved(TunAdapterFingerprint expected)
     {
         long started = Stopwatch.GetTimestamp();
         while (true)
         {
-            using var check = OpenDeviceSet();
-            if (FindTunLuid(expected.InterfaceGuid) == null && !TryOpenDevice(check, expected, out _)) return;
+            if (!IsTunAdapterPresent(expected)) return;
             if (Stopwatch.GetElapsedTime(started) >= DeviceRemovalTimeout)
                 throw new NetworkRecoveryException(NetworkRecoveryStage.TunAdapter, "removal_unconfirmed");
             Thread.Sleep(100);
         }
-    }
-
-    static ulong? FindTunLuid(Guid id)
-    {
-        uint status = ConvertInterfaceGuidToLuid(in id, out ulong luid);
-        return status switch
-        {
-            0 => luid,
-            2 or 1168 or InvalidParameter => null,
-            _ => throw SystemError("查询本次 TUN 网卡 LUID", (int)status)
-        };
     }
 
     static bool DeviceInstanceMissing(int error) => error is NoSuchDeviceInstance or 1168 or 2;
@@ -1179,8 +1177,6 @@ internal sealed partial class SystemProxyLease : IDisposable
         internal uint HeaderSize, Function, Scope, HwProfile;
     }
 
-    [DllImport("iphlpapi.dll", ExactSpelling = true)]
-    static extern uint ConvertInterfaceGuidToLuid(in Guid id, out ulong luid);
     [DllImport("setupapi.dll", ExactSpelling = true, SetLastError = true)]
     static extern SafeDeviceSet SetupDiCreateDeviceInfoList(IntPtr classGuid, IntPtr parent);
     [DllImport("setupapi.dll", ExactSpelling = true, SetLastError = true)]

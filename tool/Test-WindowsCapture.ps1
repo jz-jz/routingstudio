@@ -258,22 +258,8 @@ internal static partial class NativeEgress
         finally { FreeMibTable(table); }
     }
 
-    [DllImport("iphlpapi.dll", ExactSpelling = true, CharSet = CharSet.Unicode)]
-    private static extern uint ConvertInterfaceAliasToLuid(string alias, out ulong luid);
-
-    [DllImport("iphlpapi.dll", ExactSpelling = true)]
-    private static extern uint ConvertInterfaceGuidToLuid(in Guid guid, out ulong luid);
-
     internal static bool TestCaptureAdapterPresent(Guid id = default) =>
-        (id != Guid.Empty && InterfacePresent(ConvertInterfaceGuidToLuid(in id, out _))) ||
-        InterfacePresent(ConvertInterfaceAliasToLuid("RoutingStudio", out _));
-
-    private static bool InterfacePresent(uint status) => status switch
-    {
-        0 => true,
-        2 or 87 or 1168 => false,
-        _ => throw new IOException($"无法核对 Capture 网卡是否残留（状态 {status}）。")
-    };
+        (id != Guid.Empty && SystemProxyLease.IsTunAdapterPresent(id)) || IsInterfacePresent("RoutingStudio");
 }
 
 internal sealed partial class NativeTunCapture
@@ -1498,7 +1484,8 @@ internal sealed class NativeTestEntry
     }
 
     private static NetworkInterface CaptureAdapter() => NetworkInterface.GetAllNetworkInterfaces()
-        .SingleOrDefault(nic => nic.Name.Equals("RoutingStudio", StringComparison.OrdinalIgnoreCase));
+        .SingleOrDefault(nic => nic.Name.Equals("RoutingStudio", StringComparison.OrdinalIgnoreCase) &&
+            SystemProxyLease.IsTunAdapterPresent(Guid.Parse(nic.Id)));
 
     private static void Diagnose(string stage, Action write)
     {
