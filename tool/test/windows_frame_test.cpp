@@ -160,6 +160,50 @@ LRESULT HitTest(HWND window, LONG x, LONG y) {
   return SendMessage(window, WM_NCHITTEST, 0, MAKELPARAM(x, y));
 }
 
+class CloseWindow : public Win32Window {
+ public:
+  bool inside_close = false;
+  bool destroyed_during_close = false;
+  int destroy_calls = 0;
+
+ protected:
+  LRESULT MessageHandler(HWND window, UINT message, WPARAM wparam,
+                         LPARAM lparam) noexcept override {
+    if (message != WM_CLOSE) {
+      return Win32Window::MessageHandler(window, message, wparam, lparam);
+    }
+    inside_close = true;
+    const auto result =
+        Win32Window::MessageHandler(window, message, wparam, lparam);
+    inside_close = false;
+    return result;
+  }
+
+  void OnDestroy() override {
+    destroyed_during_close |= inside_close;
+    ++destroy_calls;
+  }
+};
+
+bool TestCloseTeardown() {
+  CloseWindow window;
+  if (!Check(window.Create(L"Close lifecycle", {10, 10}, {320, 240}),
+             "create a real close lifecycle window")) {
+    return false;
+  }
+  window.destroy_calls = 0;
+  const HWND handle = window.GetHandle();
+  SendMessage(handle, WM_CLOSE, 0, 0);
+  if (!Check(!IsWindow(handle) && window.destroy_calls == 0 &&
+                 !window.destroyed_during_close,
+             "WM_CLOSE unwinds before releasing the hosted engine")) {
+    return false;
+  }
+  window.Destroy();
+  return Check(window.destroy_calls == 1 && !window.destroyed_during_close,
+               "release engine resources after returning from the close callback");
+}
+
 bool TestFrame() {
   Win32Window window;
   if (!Check(window.Create(L"RoutingStudio frame test", {10, 10}, {480, 320}),
@@ -313,7 +357,7 @@ int wmain(int argc, wchar_t* argv[]) {
   const bool pointer_only =
       argc == 3 && std::wstring_view(argv[2]) == L"--runtime-pointer-only";
   if (argc < 2 || argc > 3 || !TestRuntimePointer(argv[1]) ||
-      (!pointer_only && !TestFrame())) {
+      (!pointer_only && (!TestFrame() || !TestCloseTeardown()))) {
     return EXIT_FAILURE;
   }
   std::puts(pointer_only ? "Windows runtime pointer test passed."

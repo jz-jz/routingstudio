@@ -270,7 +270,7 @@ Win32Window::MessageHandler(HWND hwnd,
 
     case WM_DESTROY:
       window_handle_ = nullptr;
-      Destroy();
+      // 消息仍可能在 Flutter 的关闭回调内，退出消息循环后再销毁引擎。
       if (quit_on_close_) {
         PostQuitMessage(0);
       }

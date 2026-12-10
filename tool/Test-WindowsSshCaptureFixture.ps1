@@ -130,15 +130,17 @@ try {
 
     $phase = 'LocateGitBash'
     $git = (Get-Command git.exe -CommandType Application -TotalCount 1).Source
-    # Git 启动器和 mingw64 下的 Git 本体都报告同一安装目录内的 git-core 路径。
-    $gitExecPath = & $git --exec-path 2>$null
-    if ($LASTEXITCODE -ne 0 -or $gitExecPath -isnot [string] -or
-        $gitExecPath -notmatch '\A(?<root>.+)[/\\]mingw64[/\\]libexec[/\\]git-core[/\\]?\z') {
-        throw [IO.InvalidDataException]::new('Git for Windows exec path is unavailable.')
+    # 只沿已选 Git 的目录向上查找，用同一目录中的 Git 启动器和 Bash 确认安装根。
+    $bash = $null
+    for ($directory = [IO.FileInfo]::new($git).Directory; $null -ne $directory; $directory = $directory.Parent) {
+        $candidate = Join-Path $directory.FullName 'bin\bash.exe'
+        if ([IO.File]::Exists((Join-Path $directory.FullName 'cmd\git.exe')) -and [IO.File]::Exists($candidate)) {
+            $bash = $candidate
+            break
+        }
     }
-    $bash = Join-Path $Matches['root'] 'bin\bash.exe'
-    if (![IO.File]::Exists($bash)) {
-        throw [IO.FileNotFoundException]::new('Git for Windows Bash is unavailable.')
+    if (!$bash) {
+        throw [IO.DirectoryNotFoundException]::new('Git for Windows root was not found above the selected Git.')
     }
     $phase = 'ConfigureShell'
     $probe = Join-Path $stage 'continuity.sh'
