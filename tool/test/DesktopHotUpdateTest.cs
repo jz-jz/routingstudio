@@ -5,15 +5,35 @@ namespace RoutingStudio;
 
 internal sealed partial class DesktopUpdate
 {
+    private static readonly HotWindowProcedure HotWindowProc = HotDefWindowProc;
+
     internal static int RunHotUiChild(string mode)
     {
-        uint style = 0x00cf0000u | (mode == "hidden" ? 0u : 0x10000000u);
-        IntPtr window = HotCreateWindow(0x08000000, "STATIC", "RoutingStudio handoff acceptance", style,
-            -32000, -32000, 20, 20, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
-        if (window == IntPtr.Zero) return 2;
-        Console.WriteLine("READY");
+        const string flutterClass = "FLUTTER_RUNNER_WIN32_WINDOW";
+        IntPtr instance = HotGetModuleHandle(null);
+        var windowClass = new HotWindowClass
+        {
+            Name = flutterClass, Instance = instance,
+            Procedure = Marshal.GetFunctionPointerForDelegate(HotWindowProc)
+        };
+        if (HotRegisterClass(ref windowClass) == 0) return 2;
+
+        bool hidden = mode is "hidden" or "hidden-with-overlay";
+        uint style = 0x00cf0000u | (hidden ? 0u : 0x10000000u);
+        IntPtr window = HotCreateWindow(0x08000000, flutterClass, "RoutingStudio handoff acceptance", style,
+            -32000, -32000, 20, 20, IntPtr.Zero, IntPtr.Zero, instance, IntPtr.Zero);
+        if (window == IntPtr.Zero) return 3;
+        IntPtr overlay = IntPtr.Zero;
         try
         {
+            if (mode is "hidden-with-overlay" or "visible-with-overlay")
+            {
+                // 置顶的无主浮层排在 Flutter 窗口前，复现 MainWindowHandle 误选输入法浮层。
+                overlay = HotCreateWindow(0x08000008, "STATIC", "RoutingStudio acceptance overlay", 0x10cf0000,
+                    -32000, -32000, 20, 20, IntPtr.Zero, IntPtr.Zero, instance, IntPtr.Zero);
+                if (overlay == IntPtr.Zero) return 4;
+            }
+            Console.WriteLine($"READY {overlay.ToInt64()}");
             if (mode == "hung") { Console.ReadLine(); return 0; }
             _ = Task.Run(() => { Console.ReadLine(); HotPostMessage(window, 0x8001, UIntPtr.Zero, IntPtr.Zero); });
             while (HotGetMessage(out var message, IntPtr.Zero, 0, 0) > 0)
@@ -24,12 +44,16 @@ internal sealed partial class DesktopUpdate
             }
             return 0;
         }
-        finally { HotDestroyWindow(window); }
+        finally
+        {
+            if (overlay != IntPtr.Zero) HotDestroyWindow(overlay);
+            HotDestroyWindow(window);
+        }
     }
 
     internal static async Task AssertHotUiLifecycleAsync()
     {
-        foreach (string mode in new[] { "hidden", "hung", "visible", "exited" })
+        foreach (string mode in new[] { "hidden", "hung", "visible", "exited", "hidden-with-overlay", "visible-with-overlay" })
         {
             string root = Directory.CreateTempSubdirectory("hot-ui-").FullName;
             var update = new DesktopUpdate(root, "3.8.0", automatic: false);
@@ -44,8 +68,15 @@ internal sealed partial class DesktopUpdate
             using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
             try
             {
-                if (await candidate.StandardOutput.ReadLineAsync(deadline.Token) != "READY")
+                string ready = await candidate.StandardOutput.ReadLineAsync(deadline.Token);
+                if (ready == null || !ready.StartsWith("READY ", StringComparison.Ordinal) ||
+                    !long.TryParse(ready.AsSpan(6), out long overlay))
                     throw new IOException("候选窗口测试进程未就绪。");
+                if (mode is "hidden-with-overlay" or "visible-with-overlay")
+                {
+                    if (overlay == 0 || candidate.MainWindowHandle.ToInt64() != overlay)
+                        throw new InvalidOperationException("回归环境应让 MainWindowHandle 先找到无主浮层。");
+                }
                 string nonce = Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32));
                 string destination = Directory.CreateDirectory(
                     Path.Combine(root, ".runtime", "versions", "3.8.1-" + nonce[..16])).FullName;
@@ -61,12 +92,12 @@ internal sealed partial class DesktopUpdate
                     await candidate.WaitForExitAsync(deadline.Token);
                     await ExpectUiRejection(confirmation);
                 }
-                else if (mode is "hidden" or "hung")
+                else if (mode is "hidden" or "hung" or "hidden-with-overlay")
                 {
                     try
                     {
                         update.ConfirmHotUpdate(nonce, candidate.Id);
-                        throw new InvalidOperationException("未显示或无响应的窗口不能接管。");
+                        throw new InvalidOperationException($"未显示或无响应的 Flutter 窗口不能接管（{mode}）。");
                     }
                     catch (InvalidDataException) { }
                     await ExpectUiRejection(confirmation);
@@ -86,7 +117,8 @@ internal sealed partial class DesktopUpdate
                     if (update.ActiveUiProcessId != 0 || update.ReplacedUiProcessId != 0)
                         throw new InvalidOperationException("候选进程退出后不能继续要求旧窗口退出。");
                 }
-                if (mode != "visible" && (commits != 0 || File.Exists(RuntimeLayout.Pointer(root)) ||
+                if (mode is not ("visible" or "visible-with-overlay") &&
+                    (commits != 0 || File.Exists(RuntimeLayout.Pointer(root)) ||
                     update.ReplacedUiProcessId != 0))
                     throw new InvalidOperationException("接管失败必须保留旧核心、指针和窗口。");
             }
@@ -101,7 +133,7 @@ internal sealed partial class DesktopUpdate
             }
         }
         await AssertRetiredRuntimeCleanupAsync();
-        Console.WriteLine("PASS 真实 Win32 子进程：隐藏窗口、无响应、确认前退出、可见响应接管与确认重放");
+        Console.WriteLine("PASS 真实 Win32 子进程：隐藏窗口、无响应、确认前退出、可见接管、确认重放，以及置顶浮层下的隐藏拒绝和可见接管");
     }
 
     private static async Task AssertRetiredRuntimeCleanupAsync()
@@ -133,6 +165,18 @@ internal sealed partial class DesktopUpdate
     }
 
     [StructLayout(LayoutKind.Sequential)]
+    private struct HotWindowClass
+    {
+        internal uint Style;
+        internal IntPtr Procedure;
+        internal int ClassExtra, WindowExtra;
+        internal IntPtr Instance, Icon, Cursor, Background, MenuName;
+        [MarshalAs(UnmanagedType.LPWStr)] internal string Name;
+    }
+
+    private delegate IntPtr HotWindowProcedure(IntPtr window, uint message, UIntPtr wParam, IntPtr lParam);
+
+    [StructLayout(LayoutKind.Sequential)]
     private struct HotMessage
     {
         internal IntPtr Window;
@@ -144,6 +188,12 @@ internal sealed partial class DesktopUpdate
         internal uint Private;
     }
 
+    [DllImport("kernel32.dll", EntryPoint = "GetModuleHandleW", CharSet = CharSet.Unicode)]
+    private static extern IntPtr HotGetModuleHandle(string name);
+    [DllImport("user32.dll", EntryPoint = "RegisterClassW")]
+    private static extern ushort HotRegisterClass(ref HotWindowClass windowClass);
+    [DllImport("user32.dll", EntryPoint = "DefWindowProcW")]
+    private static extern IntPtr HotDefWindowProc(IntPtr window, uint message, UIntPtr wParam, IntPtr lParam);
     [DllImport("user32.dll", EntryPoint = "CreateWindowExW", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern IntPtr HotCreateWindow(uint extendedStyle, string windowClass, string title, uint style,
         int x, int y, int width, int height, IntPtr parent, IntPtr menu, IntPtr instance, IntPtr parameter);

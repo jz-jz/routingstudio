@@ -1,5 +1,6 @@
 #include "../../windows/runner/win32_window.h"
 
+#include <commctrl.h>
 #include <cstdio>
 #include <cstdlib>
 #include <string_view>
@@ -8,6 +9,14 @@
 #include "../../windows/runner/runtime_launcher.cpp"
 
 namespace {
+
+LRESULT CALLBACK ObserveChild(HWND window, UINT message, WPARAM wparam,
+                             LPARAM lparam, UINT_PTR, DWORD_PTR counter) {
+  if (message == WM_NULL) {
+    ++*reinterpret_cast<int*>(counter);
+  }
+  return DefSubclassProc(window, message, wparam, lparam);
+}
 
 bool Check(bool condition, const char* description) {
   if (!condition) {
@@ -260,12 +269,42 @@ bool TestFrame() {
     return false;
   }
   const RECT maximized = ClientInScreen(hwnd);
-  return Check(!IsWindowVisible(hwnd), "the maximized test window stays hidden") &&
-         Check(EqualRect(&maximized, &work),
-               "the maximized client does not cover the taskbar") &&
-         Check(HitTest(hwnd, work.left, work.top) == HTCLIENT &&
-                   HitTest(child, work.left, work.top) == HTCLIENT,
-               "maximized edges belong to the client");
+  if (!Check(!IsWindowVisible(hwnd), "the maximized test window stays hidden") ||
+      !Check(EqualRect(&maximized, &work),
+             "the maximized client does not cover the taskbar") ||
+      !Check(HitTest(hwnd, work.left, work.top) == HTCLIENT &&
+                 HitTest(child, work.left, work.top) == HTCLIENT,
+             "maximized edges belong to the client")) {
+    return false;
+  }
+  // 子窗口解除归属后，回调仍须能正确收尾。
+  if (!Check(SetParent(child, nullptr) == hwnd && GetParent(child) != hwnd,
+             "detach the real child while its host remains alive")) {
+    return false;
+  }
+  SendMessage(child, WM_NULL, 0, 0);
+  if (!Check(DestroyWindow(child) != FALSE,
+             "destroy detached content without accessing an absent parent")) {
+    return false;
+  }
+  // 移除本次挂载不能覆盖 Flutter 或输入法后来加入的子类回调。
+  int observed = 0;
+  const HWND replacement = CreateWindowEx(
+      0, L"STATIC", L"", WS_CHILD, 0, 0, 1, 1, hwnd, nullptr,
+      GetModuleHandle(nullptr), nullptr);
+  if (!Check(replacement && window.SetChildContent(replacement) &&
+                 SetWindowSubclass(replacement, ObserveChild, 1,
+                                    reinterpret_cast<DWORD_PTR>(&observed)) &&
+                 SetParent(replacement, nullptr) == hwnd,
+             "attach content with another live subclass callback")) {
+    return false;
+  }
+  window.Destroy();
+  SendMessage(replacement, WM_NULL, 0, 0);
+  return Check(observed == 1,
+               "detaching the host preserves another subclass callback") &&
+         Check(DestroyWindow(replacement) != FALSE,
+               "destroy content after its host has closed");
 }
 
 }  // namespace

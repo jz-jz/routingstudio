@@ -1,6 +1,7 @@
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Text;
 
 namespace RoutingStudio;
 
@@ -227,10 +228,7 @@ internal sealed partial class DesktopUpdate
         lock (pending.Confirmation)
         {
             if (pending.Confirmation.Task.IsCompleted) throw new InvalidDataException("此次更新确认已超时或取消。");
-            pending.Process.Refresh();
-            IntPtr window = pending.Process.MainWindowHandle;
-            if (window == IntPtr.Zero || SendMessageTimeout(window, 0, UIntPtr.Zero, IntPtr.Zero,
-                2, 500, out _) == IntPtr.Zero)
+            if (!HasResponsiveFlutterWindow(processId))
             {
                 var error = new InvalidDataException("新版窗口尚未显示或未响应，当前窗口继续运行。");
                 pending.Confirmation.TrySetException(error);
@@ -265,6 +263,39 @@ internal sealed partial class DesktopUpdate
         }
     }
 
+    private static bool HasResponsiveFlutterWindow(int processId)
+    {
+        const string flutterClass = "FLUTTER_RUNNER_WIN32_WINDOW";
+        var name = new StringBuilder(flutterClass.Length + 2);
+        IntPtr window = IntPtr.Zero;
+        // 输入法浮层也可能是候选进程的可见顶层窗口，必须按窗口类确认 Flutter。
+        EnumWindows((candidate, _) =>
+        {
+            GetWindowThreadProcessId(candidate, out uint owner);
+            if (owner != processId || !IsWindowVisible(candidate) ||
+                GetClassName(candidate, name, name.Capacity) != flutterClass.Length ||
+                !string.Equals(name.ToString(), flutterClass, StringComparison.Ordinal))
+                return true;
+            window = candidate;
+            return false;
+        }, IntPtr.Zero);
+        return window != IntPtr.Zero && SendMessageTimeout(window, 0, UIntPtr.Zero, IntPtr.Zero,
+            2, 500, out _) != IntPtr.Zero;
+    }
+
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private delegate bool WindowEnumerator(IntPtr window, IntPtr parameter);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool EnumWindows(WindowEnumerator callback, IntPtr parameter);
+    [DllImport("user32.dll")]
+    private static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool IsWindowVisible(IntPtr window);
+    [DllImport("user32.dll", EntryPoint = "GetClassNameW", CharSet = CharSet.Unicode)]
+    private static extern int GetClassName(IntPtr window, StringBuilder name, int capacity);
     [DllImport("user32.dll", EntryPoint = "SendMessageTimeoutW")]
     private static extern IntPtr SendMessageTimeout(IntPtr window, uint message, UIntPtr wParam, IntPtr lParam,
         uint flags, uint milliseconds, out UIntPtr result);

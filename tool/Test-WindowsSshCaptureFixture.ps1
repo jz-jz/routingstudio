@@ -1,0 +1,365 @@
+#Requires -Version 7.2
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)][ipaddress] $PhysicalAddress,
+    [ipaddress] $SyntheticHost = '198.51.100.83',
+    [ValidateRange(1, 65535)][int] $SyntheticPort = 47283
+)
+
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+
+function Start-FixtureProcess {
+    param([string] $Executable, [string[]] $Arguments)
+    $start = [Diagnostics.ProcessStartInfo]::new($Executable)
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $start.RedirectStandardError = $start.RedirectStandardOutput = $true
+    # OpenSSH 子进程的临时文件也只允许落在本轮目录。
+    $start.Environment['TEMP'] = $stage
+    $start.Environment['TMP'] = $stage
+    foreach ($argument in $Arguments) { $start.ArgumentList.Add($argument) }
+    return [Diagnostics.Process]::Start($start)
+}
+
+function Stop-FixtureProcess {
+    param([Diagnostics.Process] $Process)
+    if ($null -eq $Process) { return }
+    try {
+        if (!$Process.HasExited) { $Process.Kill($true) }
+        if (!$Process.WaitForExit(5000)) { throw 'Process stop timed out.' }
+    } finally {
+        $Process.Dispose()
+    }
+}
+
+function Invoke-FixtureSetup {
+    param([string] $Executable, [string[]] $Arguments)
+    $child = Start-FixtureProcess $Executable $Arguments
+    try {
+        # 初始化输出直接丢弃。父进程仅收到清洗后的阶段错误。
+        $stdout = $child.StandardOutput.BaseStream.CopyToAsync([IO.Stream]::Null)
+        $stderr = $child.StandardError.BaseStream.CopyToAsync([IO.Stream]::Null)
+        if (!$child.WaitForExit(10000) -or $child.ExitCode -ne 0) {
+            throw 'Setup command failed.'
+        }
+        $null = [Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]@($stdout, $stderr), 5000)
+    } finally {
+        Stop-FixtureProcess $child
+    }
+}
+
+$stage = $null
+$sshd = $null
+$sshdOutput = $null
+$relay = $null
+$failure = $null
+$failureType = $null
+$ready = $false
+$exitCode = 0
+$phase = 'RunnerGuard'
+try {
+    if (!$IsWindows -or $env:CI -cne 'true' -or $env:GITHUB_ACTIONS -cne 'true' -or
+        $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows' -or
+        [Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture -ne 'X64') {
+        throw [PlatformNotSupportedException]::new('SSH fixture requires a GitHub-hosted Windows x64 runner.')
+    }
+    if ($PhysicalAddress.AddressFamily -ne [Net.Sockets.AddressFamily]::InterNetwork -or
+        $SyntheticHost.AddressFamily -ne [Net.Sockets.AddressFamily]::InterNetwork -or
+        $PhysicalAddress.Equals([ipaddress]::Any) -or [ipaddress]::IsLoopback($PhysicalAddress) -or
+        $SyntheticHost.Equals([ipaddress]::Any) -or [ipaddress]::IsLoopback($SyntheticHost) -or
+        $PhysicalAddress.Equals($SyntheticHost)) {
+        throw [ArgumentException]::new('SSH fixture requires distinct physical and synthetic IPv4 addresses.')
+    }
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    try {
+        $principal = [Security.Principal.WindowsPrincipal]::new($identity)
+        if ($identity.IsSystem -or !$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+            throw [UnauthorizedAccessException]::new('SSH fixture requires the elevated, non-SYSTEM runner account.')
+        }
+        $runnerSid = $identity.User
+        $runnerUser = $identity.Name.Split('\')[-1].ToLowerInvariant()
+        if ($runnerUser -notmatch '\A[a-z0-9_.-]+\z') {
+            throw 'SSH fixture could not identify the local runner account.'
+        }
+    } finally {
+        $identity.Dispose()
+    }
+
+    $phase = 'Stage'
+    # 解包和生成密钥前先限制目录 ACL，继承给全部临时文件。
+    $acl = [Security.AccessControl.DirectorySecurity]::new()
+    $acl.SetAccessRuleProtection($true, $false)
+    $acl.SetOwner($runnerSid)
+    foreach ($sid in @($runnerSid, [Security.Principal.SecurityIdentifier]::new('S-1-5-18'),
+            [Security.Principal.SecurityIdentifier]::new('S-1-5-32-544'))) {
+        $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+            $sid, 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow'))
+    }
+    $stagePath = Join-Path (Split-Path -Parent $PSScriptRoot) ('build/.tmp/ssh-capture-' + [guid]::NewGuid().ToString('N'))
+    $stage = (New-Item -ItemType Directory -Path $stagePath).FullName
+    Set-Acl -LiteralPath $stage -AclObject $acl
+
+    $phase = 'Download'
+    $archive = Join-Path $stage 'OpenSSH-Win64.zip'
+    $url = 'https://github.com/PowerShell/Win32-OpenSSH/releases/download/10.4.0.0p1-Preview/OpenSSH-Win64.zip'
+    Invoke-WebRequest -Uri $url -OutFile $archive -TimeoutSec 60
+    $phase = 'VerifyArchive'
+    if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ine
+        'b67ff8becd203502190ec42ac7787c24c2cd3325ed7700485fe7a1c83d2a7957') {
+        throw 'OpenSSH fixture archive hash mismatch.'
+    }
+    Expand-Archive -LiteralPath $archive -DestinationPath $stage
+    $bin = Join-Path $stage 'OpenSSH-Win64'
+    $keygen = Join-Path $bin 'ssh-keygen.exe'
+    $server = Join-Path $bin 'sshd.exe'
+    $hostKey = Join-Path $stage 'host_ed25519'
+    $clientKey = Join-Path $stage 'client_ed25519'
+    $authorized = Join-Path $stage 'authorized_keys'
+    $knownHosts = Join-Path $stage 'known_hosts'
+    $authority = "${SyntheticHost}:$SyntheticPort"
+
+    $phase = 'CreateKeys'
+    Invoke-FixtureSetup $keygen @('-q', '-t', 'ed25519', '-N', '', '-C', 'fixture-host', '-f', $hostKey)
+    Invoke-FixtureSetup $keygen @('-q', '-t', 'ed25519', '-N', '', '-C', 'fixture-client', '-f', $clientKey)
+    $clientPublic = [IO.File]::ReadAllText($clientKey + '.pub').Trim()
+    $hostPublic = [IO.File]::ReadAllText($hostKey + '.pub').Trim()
+    Set-Content -LiteralPath $authorized -Value "restrict $clientPublic" -Encoding ascii
+    $hostName = if ($SyntheticPort -eq 22) { "$SyntheticHost" } else { "[$SyntheticHost]:$SyntheticPort" }
+    Set-Content -LiteralPath $knownHosts -Value "$hostName $hostPublic" -Encoding ascii
+
+    $phase = 'ConfigureShell'
+    $git = (Get-Command git.exe -CommandType Application).Source
+    $bash = Join-Path (Split-Path -Parent (Split-Path -Parent $git)) 'bin\bash.exe'
+    if (![IO.File]::Exists($bash)) { throw 'Git for Windows Bash is unavailable.' }
+    $probe = Join-Path $stage 'continuity.sh'
+    $wrapper = Join-Path $stage 'continuity.cmd'
+    # 与客户端使用相同的探测协议，固定执行该脚本。
+    $probeBody = @'
+export PATH=/usr/bin:/bin
+if ! command -v sha256sum >/dev/null 2>&1 ||
+   ! command -v dd >/dev/null 2>&1 ||
+   ! test -r /dev/zero; then
+    printf "RS_SSH_MISSING_TOOLS\n"
+    exit 69
+fi
+printf "RS_SSH_READY\n"
+IFS= read -r challenge || exit 74
+printf "RS_SSH_REPLY %s\n" "$challenge"
+sha256sum -b || exit 74
+exec dd if=/dev/zero bs=65536 count=16 2>/dev/null
+'@
+    [IO.File]::WriteAllText($probe, $probeBody.Replace("`r`n", "`n") + "`n")
+    [IO.File]::WriteAllLines($wrapper, @(
+        '@echo off'
+        'set "BASH_ENV="'
+        ('"' + $bash + '" --noprofile --norc "' + $probe.Replace('\', '/') + '"')
+        'exit /b %ERRORLEVEL%'
+    ))
+
+    $phase = 'ConfigureSshd'
+    # 取可用高端口。启动后还要核对监听进程就是本次 sshd。
+    $reservation = [Net.Sockets.TcpListener]::new([ipaddress]::Loopback, 0)
+    try {
+        $reservation.Start()
+        $sshdPort = $reservation.LocalEndpoint.Port
+    } finally {
+        $reservation.Stop()
+    }
+    $config = Join-Path $stage 'sshd_config'
+    $pidFile = Join-Path $stage 'sshd.pid'
+    @"
+AddressFamily inet
+ListenAddress 127.0.0.1
+Port $sshdPort
+HostKey "$($hostKey.Replace('\', '/'))"
+AuthorizedKeysFile "$($authorized.Replace('\', '/'))"
+PidFile "$($pidFile.Replace('\', '/'))"
+StrictModes yes
+AllowUsers $runnerUser
+AuthenticationMethods publickey
+PubkeyAuthentication yes
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+DisableForwarding yes
+PermitTTY no
+PermitUserRC no
+TCPKeepAlive no
+ClientAliveInterval 0
+ForceCommand call "$wrapper"
+"@ | Set-Content -LiteralPath $config -Encoding utf8NoBOM
+    Invoke-FixtureSetup $server @('-t', '-e', '-f', $config)
+
+    $phase = 'StartSshd'
+    $sshd = Start-FixtureProcess $server @('-D', '-e', '-f', $config)
+    $sshdOutput = [Threading.Tasks.Task]::WhenAll(
+        $sshd.StandardOutput.BaseStream.CopyToAsync([IO.Stream]::Null),
+        $sshd.StandardError.BaseStream.CopyToAsync([IO.Stream]::Null))
+    $readyDeadline = [Diagnostics.Stopwatch]::StartNew()
+    while ($true) {
+        if ($sshd.HasExited -or $readyDeadline.Elapsed.TotalSeconds -ge 15) {
+            throw 'Fixture sshd did not begin listening.'
+        }
+        $listener = Get-NetTCPConnection -LocalAddress '127.0.0.1' -LocalPort $sshdPort -State Listen `
+            -OwningProcess $sshd.Id -ErrorAction SilentlyContinue
+        if ($listener) { break }
+        Start-Sleep -Milliseconds 100
+    }
+
+    $phase = 'StartRelay'
+    Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+
+public sealed class SshCaptureFixtureRelay : IDisposable
+{
+    private readonly TcpListener listener;
+    private readonly CancellationTokenSource stop = new();
+    public int Port => ((IPEndPoint)listener.LocalEndpoint).Port;
+    public Task<bool> Completion { get; }
+
+    public SshCaptureFixtureRelay(IPAddress physical, string authority, int sshdPort)
+    {
+        listener = new TcpListener(physical, 0);
+        listener.Start(1);
+        Completion = RelayAsync(authority, sshdPort, stop.Token);
+    }
+
+    private async Task<bool> RelayAsync(string authority, int sshdPort, CancellationToken cancellation)
+    {
+        using var peer = await listener.AcceptTcpClientAsync(cancellation);
+        using var inbound = peer.GetStream();
+        using var sshd = new TcpClient(AddressFamily.InterNetwork);
+        using var handshake = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
+        handshake.CancelAfter(TimeSpan.FromSeconds(10));
+        var header = new byte[4096];
+        int length = 0;
+        while (length < header.Length)
+        {
+            if (await inbound.ReadAsync(header.AsMemory(length, 1), handshake.Token) == 0)
+                return false;
+            length++;
+            if (length < 4 || header[length - 4] != 13 || header[length - 3] != 10 ||
+                header[length - 2] != 13 || header[length - 1] != 10) continue;
+            break;
+        }
+        string request = Encoding.ASCII.GetString(header, 0, length);
+        if (!request.EndsWith("\r\n\r\n", StringComparison.Ordinal) ||
+            !request.StartsWith($"CONNECT {authority} HTTP/1.1\r\n", StringComparison.Ordinal))
+        {
+            await inbound.WriteAsync(Encoding.ASCII.GetBytes(
+                "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"), handshake.Token);
+            return false;
+        }
+
+        await sshd.ConnectAsync(IPAddress.Loopback, sshdPort, handshake.Token);
+        using var destination = sshd.GetStream();
+        await inbound.WriteAsync(Encoding.ASCII.GetBytes("HTTP/1.1 200 Connection Established\r\n\r\n"), handshake.Token);
+        var upload = PumpAsync(inbound, destination, sshd.Client, cancellation);
+        var download = PumpAsync(destination, inbound, peer.Client, cancellation);
+        var first = await Task.WhenAny(upload, download);
+        await first;
+        await Task.WhenAll(upload, download);
+        return true;
+    }
+
+    private static async Task PumpAsync(Stream source, Stream target, Socket socket, CancellationToken cancellation)
+    {
+        await source.CopyToAsync(target, cancellation);
+        socket.Shutdown(SocketShutdown.Send);
+    }
+
+    public void Dispose()
+    {
+        stop.Cancel();
+        listener.Stop();
+        try { Completion.GetAwaiter().GetResult(); }
+        catch (OperationCanceledException) { }
+        finally { stop.Dispose(); }
+    }
+}
+'@
+    $relay = [SshCaptureFixtureRelay]::new($PhysicalAddress, $authority, $sshdPort)
+    [Console]::Out.WriteLine("SSH_FIXTURE_READY $($relay.Port)")
+    [Console]::Out.Flush()
+    $ready = $true
+
+    $phase = 'Control'
+    $command = [Console]::In.ReadLine()
+    if ($command -ceq 'RUN') {
+        try {
+            $result = & (Join-Path $PSScriptRoot 'Test-WindowsSshContinuity.ps1') `
+                -SshHost "$SyntheticHost" -Port $SyntheticPort -User $runnerUser -IdentityFile $clientKey `
+                -KnownHostsFile $knownHosts -EntryPort 0 -IdleSeconds 90
+        } catch {
+            $result = [pscustomobject]@{
+                Success = $false
+                Phase = 'FixtureProbe'
+                ErrorCode = 'ProbeExecutionFailed'
+            }
+        }
+        if ($result.Success) {
+            try {
+                if (!$relay.Completion.WaitAsync([TimeSpan]::FromSeconds(10)).GetAwaiter().GetResult()) {
+                    throw 'Fixture relay did not complete.'
+                }
+            } catch {
+                $result.Success = $false
+                $result.Phase = 'FixtureRelay'
+                $result.ErrorCode = 'RelayDidNotComplete'
+            }
+        }
+        [Console]::Out.WriteLine('SSH_FIXTURE_RESULT ' + ($result | ConvertTo-Json -Compress))
+        [Console]::Out.Flush()
+        if (!$result.Success) { $exitCode = 1 }
+        $phase = 'Control'
+        $command = [Console]::In.ReadLine()
+    }
+    if ($null -ne $command -and $command -cne 'STOP') {
+        throw 'Unexpected fixture control message.'
+    }
+} catch {
+    $failure = $phase
+    $failureType = $_.Exception.GetBaseException().GetType().Name
+} finally {
+    try {
+        if ($relay) { $relay.Dispose() }
+    } catch {
+        if (!$failure -and $exitCode -eq 0) {
+            $failure = 'RelayCleanup'
+            $failureType = $_.Exception.GetBaseException().GetType().Name
+        }
+    } finally {
+        try {
+            Stop-FixtureProcess $sshd
+            if ($sshdOutput) { $null = $sshdOutput.Wait(5000) }
+        } catch {
+            if (!$failure) {
+                $failure = 'SshdCleanup'
+                $failureType = $_.Exception.GetBaseException().GetType().Name
+            }
+        } finally {
+            try {
+                if ($stage) { & (Join-Path $PSScriptRoot 'Recycle-BuildStage.ps1') -Path $stage }
+            } catch {
+                if (!$failure) {
+                    $failure = 'StageCleanup'
+                    $failureType = $_.Exception.GetBaseException().GetType().Name
+                }
+            }
+        }
+    }
+}
+if ($failure) {
+    $failureLine = "SSH_FIXTURE_FAILURE $failure $failureType"
+    # READY 之前父进程读 stdout，之后留给既定的 RESULT 协议。
+    if ($ready) { [Console]::Error.WriteLine($failureLine) }
+    else { [Console]::Out.WriteLine($failureLine); [Console]::Out.Flush() }
+    exit 1
+}
+exit $exitCode

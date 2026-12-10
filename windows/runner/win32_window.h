@@ -90,7 +90,9 @@ class Win32Window {
   static Win32Window* GetThisFromHandle(HWND const window) noexcept;
 
   static LRESULT CALLBACK ChildWndProc(HWND window, UINT message,
-                                       WPARAM wparam, LPARAM lparam) noexcept;
+                                       WPARAM wparam, LPARAM lparam,
+                                       UINT_PTR subclass_id,
+                                       DWORD_PTR host_pointer) noexcept;
   void DetachChildContent();
 
   // Update the window frame's theme to match the system theme.
@@ -103,7 +105,6 @@ class Win32Window {
 
   // window handle for hosted content.
   HWND child_content_ = nullptr;
-  WNDPROC child_wnd_proc_ = nullptr;
 };
 
 #endif  // RUNNER_WIN32_WINDOW_H_

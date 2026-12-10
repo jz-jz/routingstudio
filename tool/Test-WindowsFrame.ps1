@@ -20,7 +20,7 @@ try {
     if (!$process.WaitForExit(30000)) { throw 'Windows 窗口与版本指针验收超时。' }
     Write-Output ($output.GetAwaiter().GetResult())
     if ($process.ExitCode) {
-        throw "Windows 窗口与版本指针验收失败：$($errorOutput.GetAwaiter().GetResult())"
+        throw "Windows 窗口与版本指针验收失败（退出码 0x$($process.ExitCode.ToString('X8'))）：$($errorOutput.GetAwaiter().GetResult())"
     }
 } finally {
     if ($process) {

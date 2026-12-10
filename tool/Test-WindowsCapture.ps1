@@ -283,6 +283,11 @@ internal sealed partial class NativeTunCapture
         flows.TryGetValue(new NativeNatFlow(ProtocolType.Tcp, source.Address, checked((ushort)source.Port),
             destination.Address, checked((ushort)destination.Port)), out var state) && state.Path == PathKind.Nat;
 
+    internal bool TestObservedSshNat(IPAddress destination, int port) =>
+        flows.Any(pair => pair.Key.Protocol == ProtocolType.Tcp &&
+            pair.Key.DestinationAddress.Equals(destination) && pair.Key.DestinationPort == port &&
+            pair.Value.Path == PathKind.Nat);
+
     internal bool TestObservedUdp(IPEndPoint source, IPEndPoint destination, int? physicalIndex)
     {
         var key = new NativeNatFlow(ProtocolType.Udp, source.Address, checked((ushort)source.Port),
@@ -298,7 +303,7 @@ internal sealed class NativeTestEntry
 {
     private static readonly IPAddress Target4 = IPAddress.Parse("198.51.100.83");
     private static readonly IPAddress Target6 = IPAddress.Parse("2001:db8::83");
-    private const int TcpPort = 47281, UdpPort = 47282, StunPort = 19302;
+    private const int TcpPort = 47281, UdpPort = 47282, SshPort = 47283, StunPort = 19302;
     private const string ConnectHost = "capture-site.test";
     private const int ConnectPort = 8443;
     private const uint StunCookie = 0x2112A442;
@@ -340,7 +345,7 @@ internal sealed class NativeTestEntry
             return 0;
         }
         if (args is not [string dll, "--windivert-probe", string divertDll, string divertDllSha256,
-            string divertDriverSha256, "--allow-network-changes"])
+            string divertDriverSha256, "--allow-network-changes", string sshFixture, string powershell])
             throw new ArgumentException("缺少 Capture DLL、WinDivert 锁定参数或显式授权参数。");
 
         Console.WriteLine("RUN WinDivert 官方驱动可用性：保持默认防护，Open(false) 后关闭");
@@ -352,7 +357,7 @@ internal sealed class NativeTestEntry
         var failures = new List<Exception>();
         try { await VerifyCaptureRestartAsync(dll, divertDll, divertDllSha256, divertDriverSha256); }
         catch (Exception error) { failures.Add(error); }
-        try { await new NativeTestEntry().RunAsync(dll, divertDll, divertDllSha256, divertDriverSha256); }
+        try { await new NativeTestEntry().RunAsync(dll, divertDll, divertDllSha256, divertDriverSha256, sshFixture, powershell); }
         catch (Exception error) { failures.Add(error); }
         try { await VerifyCaptureCrashAsync(dll, divertDll, divertDllSha256, divertDriverSha256); }
         catch (Exception error) { failures.Add(error); }
@@ -694,9 +699,10 @@ internal sealed class NativeTestEntry
         { throw new TimeoutException("系统代理未恢复原指纹或加密恢复记录未清空。", error); }
     }
 
-    private async Task RunAsync(string dll, string divertDll, string divertDllSha256, string divertDriverSha256)
+    private async Task RunAsync(string dll, string divertDll, string divertDllSha256, string divertDriverSha256,
+        string sshFixture, string powershell)
     {
-        using var time = new CancellationTokenSource(TimeSpan.FromMinutes(3));
+        using var time = new CancellationTokenSource(TimeSpan.FromMinutes(6));
         using var echoDatagrams = udpEcho;
         CancellationToken token = time.Token;
         if (CaptureAdapter() != null || ProductFirewallRules() != 0)
@@ -708,6 +714,7 @@ internal sealed class NativeTestEntry
         var physical = NativeEgress.ReadPhysicalInterface();
         if (physical.Address4 == null)
             throw new InvalidOperationException("runner 没有可显式绑定的物理 IPv4 地址。");
+        await using var ssh = await CaptureSshFixture.StartAsync(sshFixture, powershell, physical.Address4, token);
         // 物理出口启用后不允许拨号到回环地址；仍由本机回显端接收生产出站连接。
         using var echoConnections = tcpEcho = new TcpListener(physical.Address4, 0);
         IPAddress[] stunAddresses;
@@ -726,7 +733,7 @@ internal sealed class NativeTestEntry
         {
             tcpEcho.Start();
             int echoPort = ((IPEndPoint)tcpEcho.LocalEndpoint).Port;
-            var ports = ProxyEngine.AvailablePorts(2, new HashSet<int> { echoPort, TcpPort, UdpPort });
+            var ports = ProxyEngine.AvailablePorts(2, new HashSet<int> { echoPort, TcpPort, UdpPort, SshPort, ssh.ProxyPort });
             using var engine = new ProxyEngine(new ProxyEndpoints(ports[0], ports[1], new Dictionary<string, int>()));
             try
             {
@@ -735,12 +742,15 @@ internal sealed class NativeTestEntry
                 string parentRule = $"AND,((PROCESS-NAME,{Path.GetFileName(Environment.ProcessPath)})," +
                     $"(DOMAIN,{ConnectHost}),(DST-PORT,{ConnectPort}))";
                 string stunRule = $"AND,((NETWORK,udp),(IP-CIDR,{stun.Address}/32,no-resolve),(DST-PORT,{StunPort}))";
+                string sshRule = $"AND,((PROCESS-NAME,ssh.exe),(IP-CIDR,{Target4}/32,no-resolve),(DST-PORT,{SshPort}))";
                 var plan = new JsonObject
                 {
                     ["proxies"] = new JsonArray(EchoProxy("ci-echo", physical.Address4, echoPort),
                         EchoProxy("ci-curl", physical.Address4, echoPort),
-                        EchoProxy("ci-connect", physical.Address4, echoPort)),
+                        EchoProxy("ci-connect", physical.Address4, echoPort),
+                        EchoProxy("ci-ssh", physical.Address4, ssh.ProxyPort)),
                     ["rules"] = new JsonArray(parentRule + ",ci-connect", processRule + ",ci-curl", stunRule + ",DIRECT",
+                        sshRule + ",ci-ssh",
                         $"IP-CIDR,{Target4}/32,ci-echo", $"IP-CIDR6,{Target6}/128,ci-echo", "MATCH,REJECT")
                 };
                 await engine.SubmitAsync(plan.ToJsonString(), validate: false, token);
@@ -786,6 +796,15 @@ internal sealed class NativeTestEntry
                 await ProbeTcpAsync(Target4, physical.Address4, 127, token, TimeSpan.FromSeconds(40));
                 await ProbeTcpAsync(Target6, capture.Address6, 127, token, TimeSpan.FromSeconds(40));
                 Console.WriteLine("PASS 绑定物理 IPv4 与 TUN IPv6 长连接空闲超过 32 秒后仍能完整收发和半关闭");
+                var beforeSsh = capture.GetStats();
+                await ssh.RunAsync(token);
+                var afterSsh = capture.GetStats();
+                if (!capture.TestObservedSshNat(Target4, SshPort) ||
+                    afterSsh.NatOutboundPackets <= beforeSsh.NatOutboundPackets ||
+                    afterSsh.NatReplyPackets <= beforeSsh.NatReplyPackets)
+                    throw new IOException("真实 SSH 虽已结束，但未证实本次 TUN/NAT 双向路径。");
+                AssertRuleRecord(engine, $"{Target4}:{SshPort}", "tcp", sshRule, "ci-ssh");
+                Console.WriteLine("PASS 真实 OpenSSH 经 TUN/NAT：90 秒无保活、随机挑战、双向各 1 MiB SHA256、EOF、进程选路和捕获回注");
                 await VerifyVirtualDnsAsync(engine, plan, token);
                 await VerifyCurlAsync(engine, parentRule, "ci-connect", token, throughLegacyProxy: true);
                 await VerifyCurlAsync(engine, parentRule, "ci-connect", token, throughLegacyProxy: true, socksProxy: true);
@@ -840,6 +859,92 @@ internal sealed class NativeTestEntry
 
     private static JsonObject EchoProxy(string name, IPAddress address, int port) =>
         new() { ["name"] = name, ["type"] = "http", ["server"] = address.ToString(), ["port"] = port };
+
+    private sealed class CaptureSshFixture : IAsyncDisposable
+    {
+        private readonly Process process;
+        private readonly Task<string> diagnostics;
+        internal int ProxyPort { get; private set; }
+
+        private CaptureSshFixture(Process process)
+        {
+            this.process = process;
+            diagnostics = process.StandardError.ReadToEndAsync();
+        }
+
+        internal static async Task<CaptureSshFixture> StartAsync(string script, string powershell, IPAddress physical,
+            CancellationToken token)
+        {
+            var start = new ProcessStartInfo(powershell)
+            {
+                UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true,
+                RedirectStandardOutput = true, RedirectStandardError = true
+            };
+            foreach (string argument in new[] { "-NoProfile", "-NonInteractive", "-File", script,
+                "-PhysicalAddress", physical.ToString(), "-SyntheticHost", Target4.ToString(),
+                "-SyntheticPort", SshPort.ToString() }) start.ArgumentList.Add(argument);
+            var fixture = new CaptureSshFixture(Process.Start(start) ?? throw new IOException("SSH 验收服务未启动。"));
+            try
+            {
+                using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+                deadline.CancelAfter(TimeSpan.FromSeconds(90));
+                string line = await fixture.process.StandardOutput.ReadLineAsync(deadline.Token);
+                if (line?.Split(' ') is not ["SSH_FIXTURE_READY", var port] ||
+                    !int.TryParse(port, out int value) || value is < 1 or > 65535)
+                {
+                    string phase = line != null && System.Text.RegularExpressions.Regex.IsMatch(line,
+                        @"\ASSH_FIXTURE_FAILURE [A-Za-z0-9_-]+ [A-Za-z0-9_.]+\z") ? " " + line : "";
+                    throw new IOException("SSH 验收服务未返回有效准备结果。" + phase);
+                }
+                fixture.ProxyPort = value;
+                return fixture;
+            }
+            catch (Exception failure)
+            {
+                try { await fixture.DisposeAsync(); }
+                catch (Exception cleanup) { throw new AggregateException("SSH 验收准备及收尾均未完成。", failure, cleanup); }
+                throw;
+            }
+        }
+
+        internal async Task RunAsync(CancellationToken token)
+        {
+            await process.StandardInput.WriteLineAsync("RUN");
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+            deadline.CancelAfter(TimeSpan.FromSeconds(150));
+            string line = await process.StandardOutput.ReadLineAsync(deadline.Token);
+            const string prefix = "SSH_FIXTURE_RESULT ";
+            if (line == null || !line.StartsWith(prefix, StringComparison.Ordinal))
+                throw new IOException("SSH 验收服务未返回连续性结果。");
+            using var document = JsonDocument.Parse(line[prefix.Length..]);
+            var result = document.RootElement;
+            if (!result.GetProperty("Success").GetBoolean() ||
+                result.GetProperty("ObservedIdleSeconds").GetDouble() < 90 ||
+                !result.GetProperty("ChallengeVerified").GetBoolean() ||
+                result.GetProperty("UploadBytesVerified").GetInt32() != 1048576 ||
+                result.GetProperty("DownloadBytesVerified").GetInt32() != 1048576 ||
+                !result.GetProperty("EofVerified").GetBoolean() || result.GetProperty("ExitCode").GetInt32() != 0)
+                throw new IOException("真实 OpenSSH 经 TUN 的空闲、数据校验或退出结果未通过：" +
+                    result.GetProperty("Phase").GetString() + "/" + result.GetProperty("ErrorCode").GetString());
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            try
+            {
+                if (!process.HasExited)
+                {
+                    await process.StandardInput.WriteLineAsync("STOP");
+                    process.StandardInput.Close();
+                    try { await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(8)); }
+                    catch (TimeoutException) { process.Kill(entireProcessTree: true); await process.WaitForExitAsync(); }
+                }
+                if (process.ExitCode != 0) throw new IOException("SSH 验收服务未正常收尾，退出码 " + process.ExitCode + "。");
+                _ = await diagnostics;
+            }
+            finally { process.Dispose(); }
+        }
+    }
 
     private static bool IsPublicIpv4(IPAddress address)
     {
@@ -1537,5 +1642,6 @@ internal sealed class NativeTestEntry
 '@
 
 $entryArguments = @($driver.FullName, '--windivert-probe', $divert.FullName, $divertLock.dll.sha256,
-    $divertLock.driver.sha256, '--allow-network-changes')
+    $divertLock.driver.sha256, '--allow-network-changes',
+    (Join-Path $PSScriptRoot 'Test-WindowsSshCaptureFixture.ps1'), (Get-Process -Id $PID).Path)
 & (Join-Path $PSScriptRoot 'Invoke-NativeTestProject.ps1') -Suite WindowsCapture -EntrySource $entrySource -EntryArguments $entryArguments

@@ -1,5 +1,6 @@
 #include "win32_window.h"
 
+#include <commctrl.h>
 #include <dwmapi.h>
 #include <flutter_windows.h>
 #include <windowsx.h>
@@ -333,9 +334,9 @@ bool Win32Window::SetChildContent(HWND content) {
   if (GetParent(content) != window_handle_) {
     return false;
   }
-  child_wnd_proc_ = reinterpret_cast<WNDPROC>(SetWindowLongPtr(
-      content, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(ChildWndProc)));
-  if (!child_wnd_proc_) {
+  if (!SetWindowSubclass(content, ChildWndProc,
+                          reinterpret_cast<UINT_PTR>(this),
+                          reinterpret_cast<DWORD_PTR>(this))) {
     return false;
   }
   child_content_ = content;
@@ -350,25 +351,28 @@ bool Win32Window::SetChildContent(HWND content) {
 
 void Win32Window::DetachChildContent() {
   if (child_content_) {
-    SetWindowLongPtr(child_content_, GWLP_WNDPROC,
-                     reinterpret_cast<LONG_PTR>(child_wnd_proc_));
+    RemoveWindowSubclass(child_content_, ChildWndProc,
+                          reinterpret_cast<UINT_PTR>(this));
     child_content_ = nullptr;
-    child_wnd_proc_ = nullptr;
   }
 }
 
 LRESULT CALLBACK Win32Window::ChildWndProc(HWND window, UINT message,
-                                         WPARAM wparam, LPARAM lparam) noexcept {
-  const HWND parent = GetParent(window);
-  auto* host = GetThisFromHandle(parent);
-  const WNDPROC original = host->child_wnd_proc_;
+                                         WPARAM wparam, LPARAM lparam,
+                                         UINT_PTR,
+                                         DWORD_PTR host_pointer) noexcept {
+  auto* host = reinterpret_cast<Win32Window*>(host_pointer);
+  const HWND parent = host->window_handle_;
+  // 内容窗口可先解除父子关系，宿主归属由子类回调保存到销毁时。
+  const bool attached = parent && GetParent(window) == parent;
 
-  if (message == WM_NCHITTEST && ResizeHitTest(parent, lparam) != HTCLIENT) {
+  if (attached && message == WM_NCHITTEST &&
+      ResizeHitTest(parent, lparam) != HTCLIENT) {
     // 同一线程的父窗口会收到边缘命中，客户区内仍由 Flutter 处理指针。
     return HTTRANSPARENT;
   }
   // 键盘焦点在子窗口，系统菜单命令仍由顶层窗口处理。
-  if ((message == WM_SYSKEYDOWN || message == WM_SYSCHAR) &&
+  if (attached && (message == WM_SYSKEYDOWN || message == WM_SYSCHAR) &&
       wparam == VK_SPACE && (HIWORD(lparam) & KF_ALTDOWN)) {
     if (message == WM_SYSKEYDOWN && !(HIWORD(lparam) & KF_REPEAT)) {
       PostMessage(parent, WM_SYSCOMMAND, SC_KEYMENU, VK_SPACE);
@@ -378,7 +382,7 @@ LRESULT CALLBACK Win32Window::ChildWndProc(HWND window, UINT message,
   if (message == WM_NCDESTROY) {
     host->DetachChildContent();
   }
-  return CallWindowProc(original, window, message, wparam, lparam);
+  return DefSubclassProc(window, message, wparam, lparam);
 }
 
 void Win32Window::StartDragging() {

@@ -22,10 +22,15 @@ flutter test --no-pub
 | 导出免安装版 | `tool/Export-WindowsPortable.ps1`，传入同次构建的 Flutter Release、桥接 publish 和 `project.assets.json` |
 | 系统流量、回包注入与停止恢复 | `tool/Test-WindowsCapture.ps1`，在托管 Windows runner 验收 |
 | 真实升级与失败回滚 | `tool/Test-WindowsUpdateLifecycle.ps1`，在托管 Windows runner 验收 |
+| 真实 SSH 连续性 | `tool/Test-WindowsSshContinuity.ps1`，输入已授权服务器、账号、密钥路径及可选 manual HTTP 入口 |
 
 本机网络回环使用明确选定的 `manual` 模式。TUN、驱动、系统代理和安装卸载由一次性 GitHub 托管 runner 验证。升级测试使用脚本指定的固定基线安装包和校验值，清理旧发行前先检查该依赖。
 
 原生回归包含 WinDivert 启动关闭失败、接收超时后的模块保留和恢复重试，以及真实子进程的最终退出码检查。`tool/Test-WindowsRuntime.ps1 -Bridge <完整包中的桥接程序> -Application <主程序>` 使用独立 manual 工作区验证界面分离、重接原宿主、启停、最终收尾及维护重开后的宿主路径；`tool/Test-WindowsFrame.ps1` 验证窗口与版本指针并统一回收暂存。这些测试不代替真实 TUN 验收。
+
+SSH 连续性测试复用当前用户已信任的主机密钥，关闭 `ServerAliveInterval` 和 `TCPKeepAlive`，在同一真实 SSH 会话中验证至少 90 秒空闲、随机挑战、双向各 1 MiB 的 SHA-256 及正常 EOF。远端需提供 POSIX `sh`、`sha256sum`、`dd` 和 `/dev/zero`，测试不在远端写文件。结果只输出阶段、耗时及固定错误分类，密钥和认证日志不进入交付物。直连和 manual 入口需分别验证，且结果不代替 TUN 路径验收。
+
+托管 Windows runner 的 `tool/Test-WindowsSshCaptureFixture.ps1` 用临时 OpenSSH 服务，经真实 TUN、NAT 和产品的 HTTP CONNECT 出口验证 SSH 连续性。该场景只覆盖合成目标和临时出口的额外真实协议回归。用户原先指定的出口和断连现场需另行验证。
 
 驱动暂存在 `build`，打包前核对官方来源、散列、签名及原始许可。使用 [Wintun 锁文件](../licenses/Wintun-0.14.1.lock.json)和 [WinDivert 锁文件](../licenses/WinDivert-2.2.2.lock.json)固定输入。遇到 Windows 长路径限制时，用临时盘符映射当前项目。
 
