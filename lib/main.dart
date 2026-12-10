@@ -25,6 +25,7 @@ class RoutingStudio extends StatefulWidget {
 }
 
 class _RoutingStudioState extends State<RoutingStudio> {
+  static const _lifecycleChannel = MethodChannel('routingstudio/lifecycle');
   StudioBridge? bridge;
   Timer? timer;
   AppLifecycleListener? lifecycle;
@@ -52,6 +53,12 @@ class _RoutingStudioState extends State<RoutingStudio> {
     super.initState();
     if (Platform.isWindows) {
       lifecycle = AppLifecycleListener(onExitRequested: _confirmExit);
+      _lifecycleChannel.setMethodCallHandler((call) async {
+        if (call.method != 'requestExit') {
+          throw MissingPluginException(call.method);
+        }
+        return await _confirmExit() == AppExitResponse.exit;
+      });
     }
     if (Platform.isWindows || widget.transport != null) {
       timer = Timer.periodic(const Duration(milliseconds: 450), (_) => _tick());
@@ -482,6 +489,7 @@ class _RoutingStudioState extends State<RoutingStudio> {
 
   @override
   void dispose() {
+    if (Platform.isWindows) _lifecycleChannel.setMethodCallHandler(null);
     lifecycle?.dispose();
     timer?.cancel();
     final connection = bridge;

@@ -20,6 +20,35 @@ void main() {
   );
   tearDown(() => messenger.setMockMethodCallHandler(chrome, null));
 
+  testWidgets('原生退出请求保留未保存确认，取消后继续运行', (tester) async {
+    if (!Platform.isWindows) return;
+    const lifecycle = MethodChannel('routingstudio/lifecycle');
+    final snapshot =
+        jsonDecode(File('test/fixtures/preview-empty.json').readAsStringSync())
+            as Json;
+    snapshot['dirty'] = true;
+    snapshot['update'] = {'currentVersion': '3.8.2', 'automatic': false};
+    await tester.pumpWidget(
+      RoutingStudio(transport: (_, _) async => {'state': snapshot}),
+    );
+    await tester.pumpAndSettle();
+    Object? response;
+    final request = messenger.handlePlatformMessage(
+      lifecycle.name,
+      lifecycle.codec.encodeMethodCall(const MethodCall('requestExit')),
+      (data) => response = lifecycle.codec.decodeEnvelope(data!),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('保存分流规则？'), findsOneWidget);
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+    await request;
+    expect(response, isFalse);
+    expect(find.text('保存分流规则？'), findsNothing);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   testWidgets('首次状态超时后仍读取快照并完成启动确认', (tester) async {
     final snapshot =
         jsonDecode(File('test/fixtures/preview-empty.json').readAsStringSync())
