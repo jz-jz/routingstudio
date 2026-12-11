@@ -711,7 +711,7 @@ internal sealed class NativeTestEntry
         var physical = NativeEgress.ReadPhysicalInterface();
         if (physical.Address4 == null)
             throw new InvalidOperationException("runner 没有可显式绑定的物理 IPv4 地址。");
-        await using var ssh = await CaptureSshFixture.StartAsync(sshFixture, powershell, physical.Address4, token);
+        CaptureSshFixture ssh = null;
         // 物理出口启用后不允许拨号到回环地址；仍由本机回显端接收生产出站连接。
         using var echoConnections = tcpEcho = new TcpListener(physical.Address4, 0);
         IPAddress[] stunAddresses;
@@ -729,6 +729,7 @@ internal sealed class NativeTestEntry
         bool physicalActive = false;
         try
         {
+            ssh = await CaptureSshFixture.StartAsync(sshFixture, powershell, physical.Address4, token);
             tcpEcho.Start();
             int echoPort = ((IPEndPoint)tcpEcho.LocalEndpoint).Port;
             var ports = ProxyEngine.AvailablePorts(2, new HashSet<int> { echoPort, TcpPort, UdpPort, SshPort, ssh.ProxyPort });
@@ -814,14 +815,14 @@ internal sealed class NativeTestEntry
                     // 已认证的 SSH 进入空闲后重载规则，原连接必须继续使用已建立的出口。
                     var changed = (JsonObject)plan.DeepClone();
                     changed["rules"].AsArray().Insert(0, sshRule + ",REJECT");
-                    await engine.SubmitAsync(changed.ToJsonString(), validate: false, ct);
+                    await engine.ReloadAsync(changed.ToJsonString(), engine.Endpoints, ct, token);
                     var next = await engine.SelectPacketAsync(new(Target4.ToString(), SshPort, "ssh.exe", 0, Target4),
                         udp: false, ct);
                     if (next.Outlet != "REJECT")
                         throw new IOException("SSH 空闲期间提交的新规则没有对新连接生效。");
                     Console.WriteLine("PASS SSH 空闲期间新规则已生效，原会话继续验收");
                 }, token);
-                await engine.SubmitAsync(plan.ToJsonString(), validate: false, token);
+                await engine.ReloadAsync(plan.ToJsonString(), engine.Endpoints, token, token);
                 var afterSsh = capture.GetStats();
                 if (!capture.TestObservedSshNat(Target4, SshPort) ||
                     afterSsh.NatOutboundPackets <= beforeSsh.NatOutboundPackets ||
@@ -879,6 +880,11 @@ internal sealed class NativeTestEntry
             {
                 errors.Add(cleanup);
                 ReportAdapter("正常停止回收检查", index);
+            }
+            if (ssh != null)
+            {
+                try { await ssh.DisposeAsync(); }
+                catch (Exception cleanup) { errors.Add(cleanup); }
             }
         }
         if (errors.Count != 0)
@@ -951,6 +957,7 @@ internal sealed class NativeTestEntry
                 if (idleReported)
                 {
                     phase = "IdleRuleReload";
+                    code = "IdleRuleReloadFailed";
                     await onIdle(deadline.Token);
                     line = await process.StandardOutput.ReadLineAsync(deadline.Token);
                 }
