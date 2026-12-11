@@ -26,6 +26,9 @@ internal static partial class NativeEgress
             return;
         }
 
+        CheckPhysicalRouteSelection();
+        if (args is ["--route-selection"]) return;
+
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
         var cancellation = deadline.Token;
         var question = new DnsQuestion("dns.example", A, Internet);
@@ -110,6 +113,53 @@ internal static partial class NativeEgress
         }
     }
 
+    static void CheckPhysicalRouteSelection()
+    {
+        var primary = new PhysicalEgressInterface(AddressFamily.InterNetwork, 11, 101, 10, true);
+        var secondary = new PhysicalEgressInterface(AddressFamily.InterNetwork, 12, 102, 10, true);
+        var ipv6 = primary with { Family = AddressFamily.InterNetworkV6 };
+        var address = IPAddress.Parse("192.0.2.53");
+        var dns = new PhysicalDnsServer(address, primary);
+        var dns6 = new PhysicalDnsServer(IPAddress.Parse("fe80::53%11"), ipv6);
+        var binding = new Binding(new(primary.Index, ipv6.Index, null, null, [dns, dns6])
+        {
+            EgressInterfaces = [primary, secondary, ipv6]
+        }, primary.Luid, ipv6.Luid);
+        bool secondaryRemoved = false;
+
+        uint Lookup(IntPtr luid, uint index, IntPtr source, in SockaddrInet destination, uint options,
+            out RouteRow route, out SockaddrInet bestSource)
+        {
+            bool isSecondary = index == secondary.Index;
+            route = new() { Index = index, Luid = isSecondary ? secondary.Luid : primary.Luid,
+                PrefixLength = isSecondary ? (byte)25 : (byte)24 };
+            bestSource = SockaddrInet.From(destination.Family == (ushort)AddressFamily.InterNetwork
+                ? IPAddress.Parse("192.0.2.2") : IPAddress.Parse("fe80::2"));
+            return isSecondary && secondaryRemoved ? 2u : 0u;
+        }
+
+        Check(SelectPeerRoute(address, binding, null, Lookup).Link == secondary,
+            "普通拨号仍选择匹配目标的更长物理路由");
+        Check(SelectPeerRoute(dns.Address, binding, dns.Link, Lookup).Link == primary &&
+            SelectPeerRoute(dns6.Address, binding, dns6.Link, Lookup).Link == ipv6,
+            "已配置的 DNS 保留物理网卡和地址族");
+
+        secondaryRemoved = true;
+        Check(SelectPeerRoute(address, binding, null, Lookup).Link == primary,
+            "备用网卡返回 ERROR_FILE_NOT_FOUND 后仍使用可用主网卡");
+        foreach (var unavailable in new[] { secondary, ipv6, primary with { Luid = 103 } })
+        {
+            try { SelectPeerRoute(address, binding, unavailable, Lookup); }
+            catch (SocketException error) when (error.SocketErrorCode is
+                SocketError.NetworkUnreachable or SocketError.AddressFamilyNotSupported)
+            {
+                continue;
+            }
+            throw new InvalidOperationException("DNS 的网卡移除、地址族不匹配或 LUID 变化时不得改走其他网卡。");
+        }
+        Console.WriteLine("PASS: 物理网卡移除与 DNS 接口绑定");
+    }
+
     static async Task CheckTcpOnlyDnsAsync(byte[] query, DnsQuestion question, CancellationToken cancellation)
     {
         var pair = BindDnsPair(IPAddress.Loopback);
@@ -150,7 +200,8 @@ internal static partial class NativeEgress
         var endpoint = (IPEndPoint)listener.LocalEndpoint;
         var question = new DnsQuestion("dns.example", A, Internet);
         var responder = ServeTruncatedAsync(udp, listener, cancellation, index);
-        var answer = await ExchangeDnsAsync(BuildQuery(question), question, endpoint, binding, preferTcp: false, cancellation);
+        var answer = await ExchangeDnsAsync(BuildQuery(question), question, endpoint, binding, preferTcp: false,
+            cancellation, binding.EgressInterfaces.Single());
         await responder;
         Check(ReadAddressAnswers(answer, question, out _).Length == 1, "bound loopback resolver");
 

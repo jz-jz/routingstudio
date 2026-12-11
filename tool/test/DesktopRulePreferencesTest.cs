@@ -86,10 +86,20 @@ internal static class DesktopRulePreferencesTest
         Reject(() => restored.SetImportedRuleEnabled(revision, 0, false));
         Reject(() => restored.ReadImportedRules(0, 1, revision));
 
-        restored.ApplyProfile(refreshed, false, "同名源文件", subscriptionUid: "subscription-b");
-        Require(restored.DisabledImportedRuleCount == 0 && restored.PolicyAliases.Count == 0,
-            "即使源文件和内容完全相同，不同 UID 也不得共用覆盖。");
+        restored.SetPolicySelection("Selected", "DIRECT");
+        Require(restored.SavePendingRules(), "应保存原订阅的策略组选择。");
+        restored.ApplyProfile(restored.ReadProfile(source), false);
+        restored = new DesktopWorkspace(state, "rule-preferences");
+        Require(restored.DisabledImportedRuleCount == 1 && restored.PolicyAliases["Office"] == "办公出口" &&
+            restored.PolicyGroups.Single().selected == "DIRECT", "手动重导同一订阅文件并重启后应保留三类覆盖。");
+
+        restored.ApplyProfile(refreshed, false, "同名源文件", new Dictionary<string, string> { ["Selected"] = "Office" },
+            subscriptionUid: "subscription-b");
+        restored = new DesktopWorkspace(state, "rule-preferences");
+        Require(restored.DisabledImportedRuleCount == 0 && restored.PolicyAliases.Count == 0 &&
+            restored.PolicyGroups.Single().selected == "Office", "即使源文件和内容相同，不同 UID 的覆盖也应隔离。");
         restored.ApplyProfile(refreshed, false, "返回原订阅", subscriptionUid: "subscription-a");
+        Require(restored.PolicyGroups.Single().selected == "DIRECT", "应恢复原订阅自己的策略组选择。");
         restored.SetPolicyAlias("Office", "");
         Require(!restored.PolicyAliases.ContainsKey("Office") && restored.PolicyAliases["Selected"] == "办公策略",
             "清空别名应只恢复指定出口的原名。");
@@ -334,9 +344,10 @@ internal static class DesktopRulePreferencesTest
         Require(workspace.SavePendingRules(), "应保存选中的策略组成员及依赖原出口的分流规则。");
 
         // 旧版本只有原始字节指纹，首次成功启动应为原配置迁移分流指纹。
-        var settings = new WorkspaceSettings(state);
-        settings.ProfileRoutingFingerprint = null;
-        settings.Save();
+        var oldSettings = WorkspaceSettings.Read<SettingsData>(state);
+        oldSettings.ProfileRoutingFingerprint = null;
+        oldSettings.PolicySelections = new() { [confirmed.ContentFingerprint] = new() { Saved = new() { ["Selected"] = "DIRECT" } } };
+        WorkspaceSettings.Write(state, oldSettings);
         var legacy = new DesktopWorkspace(state, "profile-confirmation");
         await legacy.Start(false);
         Require(legacy.Running && new WorkspaceSettings(state).ProfileRoutingFingerprint == confirmed.RoutingFingerprint,

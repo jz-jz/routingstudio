@@ -102,6 +102,26 @@ internal static class NativeProcessTree
         return info.ParentProcessId == (nuint)parent.Id && created > parentCreated;
     }
 
+    internal static bool TryReadLiveImage(int processId, out string path)
+    {
+        path = null;
+        // 查询可执行文件路径不需要读取提权进程的模块或内存。
+        using var process = OpenProcess(QueryAndSynchronize, false, checked((uint)processId));
+        if (process.IsInvalid)
+        {
+            int error = Marshal.GetLastPInvokeError();
+            if (error is InvalidParameter or NotFound) return true;
+            throw new Win32Exception(error);
+        }
+        var image = new StringBuilder(1024);
+        if (TryReadImage(process, image))
+        {
+            path = image.ToString();
+            return true;
+        }
+        return HasExited(process);
+    }
+
     private static bool TryReadImage(SafeProcessHandle process, StringBuilder image)
     {
         int size = image.Capacity;

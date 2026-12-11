@@ -60,8 +60,8 @@ internal sealed partial class DesktopWorkspace
     internal Profile Profile { get; private set; }
     internal string ProfileIssue => profileNeedsConfirmation
         ? "Clash 分流配置待确认。请在「配置」重新预览，并确认导入。" : ProfileIssueWithOverrides;
-    private string PolicyFingerprint => profileNeedsConfirmation
-        ? Profile?.ContentFingerprint : settings.ProfileFingerprint ?? Profile?.ContentFingerprint;
+    private string PolicyFingerprint => ClashSource is { } source
+        ? $"{source}:{Profile.RoutingFingerprint ?? Profile.ContentFingerprint}" : null;
     internal string ClashSubscriptionName => Profile == null ? null : settings.ClashSubscriptionName;
     internal string CoreName => "RoutingStudio 自研核心";
     internal string CaptureMode => settings.CaptureMode;
@@ -242,6 +242,8 @@ internal sealed partial class DesktopWorkspace
                 (settings.ProfileRoutingFingerprint is { } routing
                     ? routing != Profile.RoutingFingerprint
                     : settings.ProfileFingerprint is { } content && content != Profile.ContentFingerprint);
+            if (Profile != null && !profileNeedsConfirmation)
+                settings.ImportPolicyChoices(PolicyFingerprint, null, settings.ProfileFingerprint ?? Profile.ContentFingerprint);
             if (ProfileIssue != null)
                 Report(ProfileIssue, true);
         }
@@ -410,22 +412,27 @@ internal sealed partial class DesktopWorkspace
     {
         // Clash 导入结果只包含原配置出口；当前工作区的 UniVPN 账号仍需作为可选出口参与规则校验。
         profile.SetUniVpn(UniVpnGateways);
-        string fingerprint = !profileNeedsConfirmation && Profile?.HasSameRouting(profile) == true
-            ? PolicyFingerprint : profile.ContentFingerprint;
+        // 同一个已确认的文件从手动入口重导时，保留其原订阅归属和规则覆盖。
+        if (subscriptionUid == null && !profileNeedsConfirmation && Profile?.HasSameRouting(profile) == true &&
+            string.Equals(Profile.FilePath, profile.FilePath, StringComparison.OrdinalIgnoreCase))
+        {
+            subscriptionUid = settings.ClashSubscriptionUid;
+            subscriptionName = settings.ClashSubscriptionName;
+        }
         InvalidateApplicationRoutes();
         runtimePending = Running;
         Profile = profile;
         pendingPolicyChoices.Clear();
         pendingDisabledImportedRules = null;
         importedRulesRevision = Guid.NewGuid().ToString("N");
-        settings.ImportPolicyChoices(fingerprint, importedChoices);
         profileNeedsConfirmation = false;
         Validated = false;
         settings.ProfilePath = profile.FilePath;
-        settings.ProfileFingerprint = fingerprint;
+        settings.ProfileFingerprint = profile.ContentFingerprint;
         settings.ProfileRoutingFingerprint = profile.RoutingFingerprint;
         settings.ClashSubscriptionName = subscriptionName;
         settings.ClashSubscriptionUid = subscriptionUid;
+        settings.ImportPolicyChoices(PolicyFingerprint, importedChoices);
         if (reset)
             ReplaceRules(Array.Empty<RouteRule>(), null);
         var issue = ProfileIssue;

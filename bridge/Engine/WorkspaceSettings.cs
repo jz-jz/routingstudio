@@ -86,11 +86,15 @@ namespace RoutingStudio
             return choices;
         }
 
-        internal void ImportPolicyChoices(string fingerprint, IReadOnlyDictionary<string, string> imported)
+        internal void ImportPolicyChoices(string fingerprint, IReadOnlyDictionary<string, string> imported,
+            string confirmedLegacyFingerprint = null)
         {
-            if (fingerprint == null || imported == null) return;
-            var existing = data.PolicySelections.GetValueOrDefault(fingerprint) ?? new();
-            data.PolicySelections[fingerprint] = new()
+            if (fingerprint == null) return;
+            // 只把旧的内容级设置迁入恢复时已确认的订阅或文件。
+            var existing = data.PolicySelections.GetValueOrDefault(fingerprint)
+                ?? (confirmedLegacyFingerprint == null ? null : data.PolicySelections.GetValueOrDefault(confirmedLegacyFingerprint))
+                ?? new SavedPolicyChoices();
+            data.PolicySelections[fingerprint] = imported == null ? existing : new()
             {
                 Imported = new(imported, StringComparer.Ordinal),
                 Saved = existing.Saved

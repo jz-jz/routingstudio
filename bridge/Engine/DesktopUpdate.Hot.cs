@@ -195,8 +195,9 @@ internal sealed partial class DesktopUpdate
                 {
                     try
                     {
-                        if (process.HasExited || process.SessionId != currentProcess.SessionId) continue;
-                        if (process.MainModule?.FileName?.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) == true)
+                        if (process.SessionId != currentProcess.SessionId) continue;
+                        if (!NativeProcessTree.TryReadLiveImage(process.Id, out string image) ||
+                            image?.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) == true)
                             return true;
                     }
                     catch (InvalidOperationException) when (process.HasExited) { }

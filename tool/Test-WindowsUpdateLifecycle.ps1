@@ -18,15 +18,24 @@ internal static class NativeTestEntry
 '@
 try {
     $null = [IO.Directory]::CreateDirectory($stage)
-    $baseline = Join-Path $stage 'RoutingStudio-3.6.0-Windows-x64.msi'
-    Invoke-WebRequest -Uri 'https://github.com/jz-jz/routingstudio/releases/download/v3.6.0/RoutingStudio-3.6.0-Windows-x64.msi' `
-        -OutFile $baseline -TimeoutSec 90
-    if ((Get-FileHash -LiteralPath $baseline -Algorithm SHA256).Hash -ine
-        '96e4f95267667542be6d6be518d4a1904a1d4480951ce110582de1412a294fe7') {
-        throw '固定旧版安装包散列不符。'
+    $baselineHashes = [ordered]@{
+        '3.6.0' = '96e4f95267667542be6d6be518d4a1904a1d4480951ce110582de1412a294fe7'
+        '3.8.1' = '34d390cee94b3df18271bc367c3508c2280d45c8a4135d0d6cd9f02a0e9d37c2'
     }
+    $baselines = foreach ($baselineEntry in $baselineHashes.GetEnumerator()) {
+        $version = $baselineEntry.Key
+        $name = "RoutingStudio-$version-Windows-x64.msi"
+        $baseline = Join-Path $stage $name
+        Invoke-WebRequest -Uri "https://github.com/jz-jz/routingstudio/releases/download/v$version/$name" `
+            -OutFile $baseline -TimeoutSec 90
+        if ((Get-FileHash -LiteralPath $baseline -Algorithm SHA256).Hash -ine $baselineEntry.Value) {
+            throw "固定旧版 $version 的安装包散列不符。"
+        }
+        $baseline
+    }
+    $arguments = @($package, $stage) + $baselines
     & (Join-Path $PSScriptRoot 'Invoke-NativeTestProject.ps1') -Suite NativeCore `
-        -TestSources DesktopUpdateLifecycleTest.cs -EntrySource $entry -EntryArguments @($package, $baseline, $stage)
+        -TestSources DesktopUpdateLifecycleTest.cs -EntrySource $entry -EntryArguments $arguments
 } finally {
     & (Join-Path $PSScriptRoot 'Recycle-BuildStage.ps1') -Path $stage
 }

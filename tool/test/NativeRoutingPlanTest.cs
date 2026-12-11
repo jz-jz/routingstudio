@@ -944,7 +944,7 @@ internal static class NativeRoutingPlanTest
             catch (InvalidDataException error) when (error.Message.Contains("不属于", StringComparison.Ordinal)) { }
             workspace.SetPolicySelection(pick, "B");
             Check(workspace.PolicySelectionDirty && workspace.PendingChanges && !workspace.Dirty &&
-                new WorkspaceSettings(settingsPath).PolicyChoices(profile.ContentFingerprint)[pick] == "A",
+                new DesktopWorkspace(settingsPath, "policy-fixture").PolicyGroups.Single().selected == "A",
                 "running selection is staged and not written before apply");
             using (await ConnectViaHttpAsync(port, a, "127.0.0.1", authenticated: false, token,
                 destinationPort: Port(direct))) { }
@@ -962,7 +962,7 @@ internal static class NativeRoutingPlanTest
                 "only the policy choice is dirty while stopped");
             await workspace.Start(true).WaitAsync(token);
             Check(workspace.Validated && workspace.PolicySelectionDirty && !workspace.Running &&
-                new WorkspaceSettings(settingsPath).PolicyChoices(profile.ContentFingerprint)[pick] == "B",
+                new DesktopWorkspace(settingsPath, "policy-fixture").PolicyGroups.Single().selected == "B",
                 "validation does not save a staged policy choice");
             await workspace.Start(false).WaitAsync(token);
             Check(workspace.Running && !workspace.PolicySelectionDirty && workspace.RulesPath == null,

@@ -52,6 +52,7 @@ DetectedClashProfile detectedClash = null;
 (Profile Profile, string DetectedUid, string SubscriptionName, IReadOnlyDictionary<string, string> PolicySelections) clashPreview = default;
 var detectedUniVpn = new UniVpnScan(false, [], false);
 bool uniVpnSaveFailed = false;
+bool uniVpnAutoImportPending = workspace.UniVpnAutoImport;
 Action<string, bool> replyWriter = (json, _) => Console.WriteLine(json);
 Task discovery = Task.CompletedTask;
 RuntimePipe.Server runtimeServer = serving ? new RuntimePipe.Server(statePath, DispatchRuntime, applicationDirectory) : null;
@@ -122,13 +123,16 @@ Task<RuntimePipe.Response> DispatchRuntime(string line, string ownerImage)
 
 async Task DiscoverProfiles()
 {
+    var previousUniVpn = detectedUniVpn;
     var clash = Task.Run(() => ClashVergeDiscovery.Find(workspaceId));
     var vpn = Task.Run(() => UniVpnDiscovery.Find());
     await Task.WhenAll(clash, vpn);
     detectedClash = await clash;
-    detectedUniVpn = await vpn;
+    if (ReferenceEquals(detectedUniVpn, previousUniVpn))
+        detectedUniVpn = await vpn;
     await workspace.RecoveryCheck;
-    SyncUniVpn();
+    if (uniVpnAutoImportPending && !maintenanceLifetime.IsCancellationRequested)
+        SyncUniVpn(deferIfBusy: true);
 }
 
 async Task CloseRuntime(int id, Action<string, bool> output)
@@ -164,7 +168,10 @@ void Reply(string line, Action<string, bool> output = null, string ownerImage = 
         workspace.Poll();
         switch (command)
         {
-            case "state": break;
+            case "state":
+                if (uniVpnAutoImportPending && discovery.IsCompletedSuccessfully && !maintenanceLifetime.IsCancellationRequested)
+                    SyncUniVpn(deferIfBusy: true);
+                break;
             case "closeRuntime":
                 if (!serving) throw new InvalidDataException("当前工作区不是常驻连接。");
                 updates.RequireRuntimeClose(ownerImage);
@@ -271,10 +278,11 @@ void Reply(string line, Action<string, bool> output = null, string ownerImage = 
             case "detectUniVpn":
                 RequireAvailable();
                 detectedUniVpn = UniVpnDiscovery.Find();
-                SyncUniVpn();
+                SyncUniVpn(deferIfBusy: uniVpnAutoImportPending);
                 break;
             case "importUniVpn":
                 RequireAvailable();
+                uniVpnAutoImportPending = false;
                 var previousUniVpn = detectedUniVpn;
                 detectedUniVpn = UniVpnDiscovery.Find();
                 if (detectedUniVpn.Incomplete)
@@ -292,12 +300,14 @@ void Reply(string line, Action<string, bool> output = null, string ownerImage = 
                     detectedUniVpn = UniVpnDiscovery.Find();
                 workspace.SaveUniVpn(enabled && detectedUniVpn.Gateways.Length > 0 && !detectedUniVpn.Incomplete
                     ? detectedUniVpn.Gateways : workspace.UniVpnGateways, enabled);
+                uniVpnAutoImportPending = false;
                 uniVpnSaveFailed = false;
                 break;
             case "setUniVpnUsername":
                 RequireAvailable();
                 workspace.SetUniVpnUsername(request.GetProperty("index").GetInt32(),
                     request.GetProperty("username").GetString());
+                uniVpnAutoImportPending = false;
                 break;
             case "connectUniVpn":
                 RequireAvailable();
@@ -483,12 +493,17 @@ void Reply(string line, Action<string, bool> output = null, string ownerImage = 
     finally { replyWriter = previousWriter; }
 }
 
-void SyncUniVpn()
+void SyncUniVpn(bool deferIfBusy)
 {
     uniVpnSaveFailed = false;
-    if (!workspace.UniVpnAutoImport || workspace.Running || workspace.Busy || workspace.UniVpnHasSessions ||
-        detectedUniVpn.Gateways.Length == 0 || detectedUniVpn.Incomplete)
+    uniVpnAutoImportPending = false;
+    if (!workspace.UniVpnAutoImport || detectedUniVpn.Gateways.Length == 0 || detectedUniVpn.Incomplete)
         return;
+    if (!workspace.Idle || workspace.UniVpnHasSessions)
+    {
+        uniVpnAutoImportPending = deferIfBusy;
+        return;
+    }
     try
     {
         workspace.SaveUniVpn(detectedUniVpn.Gateways, true);
