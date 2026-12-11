@@ -124,7 +124,8 @@ internal static class DesktopUpdateLifecycleTest
                         using (process)
                         {
                             if (process.Id == old.Id) continue;
-                            process.Kill(true);
+                            // 模拟界面崩溃，由更新助手负责回收本轮桥接和网络宿主。
+                            process.Kill();
                             await process.WaitForExitAsync();
                             crashed = true;
                         }
@@ -134,15 +135,14 @@ internal static class DesktopUpdateLifecycleTest
             }
             if (!helper.HasExited) throw new TimeoutException("真实更新事务未在验收期限内结束。");
             if (crash && (!crashed || helper.ExitCode != 1) || !crash && helper.ExitCode != 0)
-                throw new IOException("更新助手提交/回滚结果不符。");
+                throw new IOException($"更新助手提交/回滚结果不符，退出码={helper.ExitCode}，阶段={ReadUpdateStatus(updateStage)}。");
             Version expected = crash ? baselineVersion : releaseVersion;
             Version actual = DesktopUpdate.ReadProductVersion(target);
             bool settingsMatch = File.ReadAllText(Path.Combine(workspace, "workspace.json"), Encoding.UTF8) == settings;
             bool userMatch = File.ReadAllText(Path.Combine(target, "user-preserve.txt"), Encoding.UTF8) == "保留用户内容";
             if (actual != expected || !settingsMatch || !userMatch)
             {
-                string phase = File.Exists(Path.Combine(updateStage, "plan.json")) ? UpdateFiles.ReadPlan(updateStage).Phase : "cleaned";
-                throw new IOException($"{label}：版本={actual}/{expected}，设置一致={settingsMatch}，用户文件一致={userMatch}，阶段={phase}。");
+                throw new IOException($"{label}：版本={actual}/{expected}，设置一致={settingsMatch}，用户文件一致={userMatch}，阶段={ReadUpdateStatus(updateStage)}。");
             }
             await WaitTargetWindow(target);
             Console.WriteLine("PASS " + label + "：实际 GUI 启动确认、版本、工作区与未知文件保留");
@@ -196,6 +196,12 @@ internal static class DesktopUpdateLifecycleTest
                 Uninstall(baseline);
             }
         }
+    }
+
+    private static string ReadUpdateStatus(string stage)
+    {
+        var result = File.Exists(Path.Combine(stage, "plan.json")) ? UpdateFiles.ReadPlan(stage) : null;
+        return $"{result?.Phase ?? "cleaned"}/{result?.Failure ?? "none"}";
     }
 
     private static Process Start(string executable, params string[] args)

@@ -6,6 +6,9 @@ import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.ServiceConnection;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.IBinder;
@@ -102,8 +105,15 @@ public final class AndroidHostedVpnTest extends Instrumentation {
             probe("blocked-udp", SELECTED, "udp", 17288, false);
             probe("unselected-udp", EXCLUDED, "udp", 17288, true);
             verifyIpv6Reload(context);
+            ConnectivityManager connectivity = context.getSystemService(ConnectivityManager.class);
+            Network vpn = connectivity.getActiveNetwork();
+            NetworkCapabilities vpnCaps = vpn == null ? null : connectivity.getNetworkCapabilities(vpn);
+            if (vpnCaps == null || !vpnCaps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                throw new AssertionError("停止前未看到受管应用的默认 VPN 网络");
+            }
             context.startService(service("STOP"));
             expectState("stopped");
+            awaitVpnTeardown(connectivity, vpn);
             probe("disconnected", SELECTED, "tcp", 17285, true);
             result.putString("routingstudio_hosted_vpn", "passed");
             finish(Activity.RESULT_OK, result);
@@ -247,6 +257,25 @@ public final class AndroidHostedVpnTest extends Instrumentation {
             }
         }
         throw new AssertionError("No " + expected + " status");
+    }
+
+    private void awaitVpnTeardown(ConnectivityManager connectivity, Network vpn) {
+        // 服务关闭 TUN 句柄后，Android 还需要撤销 VPN 网络并恢复默认路由。
+        long stoppedAt = SystemClock.elapsedRealtime();
+        while (true) {
+            boolean vpnPresent = connectivity.getNetworkCapabilities(vpn) != null;
+            Network active = connectivity.getActiveNetwork();
+            NetworkCapabilities caps = active == null ? null : connectivity.getNetworkCapabilities(active);
+            long elapsed = SystemClock.elapsedRealtime() - stoppedAt;
+            if (!vpnPresent && caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) {
+                sendStatus(0, message("vpn_teardown_ms", Long.toString(elapsed)));
+                return;
+            }
+            if (elapsed >= 5_000) {
+                throw new AssertionError("等待 VPN 撤网超时，旧网络存在=" + vpnPresent + "，默认网络=" + active);
+            }
+            SystemClock.sleep(50);
+        }
     }
 
     private Intent service(String action) {

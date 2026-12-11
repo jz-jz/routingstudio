@@ -368,7 +368,7 @@ internal sealed partial class DesktopUpdate : IAsyncDisposable
     {
         DesktopUpdatePlan plan = null;
         string candidate = null;
-        Process launched = null;
+        UpdateCandidateProcess launched = null;
         uint transaction = 0;
         bool renamed = false, parentsExited = false, recoveringInterrupted = false;
         try
@@ -430,10 +430,7 @@ internal sealed partial class DesktopUpdate : IAsyncDisposable
             UpdateFiles.WritePlan(plan);
             WorkspaceSettings.Write(Path.Combine(plan.Target, ".routingstudio-update.json"),
                 new UpdateStartupMarker(plan.Stage, plan.Nonce));
-            launched = Process.Start(new ProcessStartInfo(Path.Combine(plan.Target, "RoutingStudio.exe"))
-            {
-                UseShellExecute = false, WorkingDirectory = plan.Target
-            }) ?? throw new IOException("更新后无法启动工作台。");
+            launched = UpdateCandidateProcess.Start(plan.Target);
             var timer = Stopwatch.StartNew();
             string acknowledgment = Path.Combine(plan.Stage, "ready.json");
             while (timer.Elapsed < TimeSpan.FromSeconds(90))
@@ -462,44 +459,50 @@ internal sealed partial class DesktopUpdate : IAsyncDisposable
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or Win32Exception
             or InvalidOperationException or TimeoutException or JsonException or FormatException or ArgumentException or KeyNotFoundException)
         {
-            Console.Error.WriteLine($"UPDATE failed: phase={plan?.Phase}; kind={error.GetType().Name}; hresult=0x{error.HResult:X8}");
-            if (recoveringInterrupted && plan != null)
+            string failure = UpdateFailure(plan?.Phase, error);
+            Console.Error.WriteLine($"UPDATE failed: {failure}");
+            if (plan == null) return 1;
+            plan.Failure = failure;
+            if (recoveringInterrupted)
             {
                 plan.Phase = "recovery-required";
                 UpdateFiles.WritePlan(plan);
                 return 1;
             }
+            string rollbackStep = "stop-candidate";
             try
             {
-                if (launched != null && !launched.HasExited) { launched.Kill(true); launched.WaitForExit(15000); }
-                if (launched != null) StopProvisionalBridge(launched, plan.Target);
+                launched?.Stop();
+                rollbackStep = "rollback-msi";
                 if (transaction != 0) { WindowsUpdatePackage.EndTransaction(false); WindowsUpdatePackage.Close(transaction); transaction = 0; }
-                if (renamed && plan != null)
+                if (renamed)
                 {
                     // 暂存目录可能在其他磁盘；目录交换必须留在目标程序的同级目录。
                     string failed = Path.Combine(Directory.GetParent(plan.Target)!.FullName,
                         ".routingstudio-update-" + plan.Nonce[..16] + ".new");
+                    rollbackStep = "move-candidate";
                     Directory.Move(plan.Target, failed);
+                    rollbackStep = "restore-backup";
                     try { Directory.Move(plan.Backup, plan.Target); }
                     catch { Directory.Move(failed, plan.Target); throw; }
                     plan.Backup = null;
                 }
-                if (plan != null)
-                {
-                    plan.Phase = "rolled-back";
-                    UpdateFiles.WritePlan(plan);
-                    string marker = Path.Combine(plan.Target, ".routingstudio-update.json");
-                    if (File.Exists(marker)) UpdateFiles.Recycle(marker);
-                    if (parentsExited)
-                        using (Process.Start(new ProcessStartInfo(Path.Combine(plan.Target, "RoutingStudio.exe"))
-                            { UseShellExecute = false, WorkingDirectory = plan.Target })) { }
-                }
+                rollbackStep = "finish-rollback";
+                plan.Phase = "rolled-back";
+                UpdateFiles.WritePlan(plan);
+                string marker = Path.Combine(plan.Target, ".routingstudio-update.json");
+                if (File.Exists(marker)) UpdateFiles.Recycle(marker);
+                if (parentsExited)
+                    using (Process.Start(new ProcessStartInfo(Path.Combine(plan.Target, "RoutingStudio.exe"))
+                        { UseShellExecute = false, WorkingDirectory = plan.Target })) { }
             }
             catch (Exception recovery) when (recovery is IOException or UnauthorizedAccessException
-                or Win32Exception or InvalidOperationException)
+                or Win32Exception or InvalidOperationException or TimeoutException)
             {
-                Console.Error.WriteLine($"UPDATE rollback failed: kind={recovery.GetType().Name}; hresult=0x{recovery.HResult:X8}");
-                if (plan != null) { plan.Phase = "recovery-required"; UpdateFiles.WritePlan(plan); }
+                plan.Failure = UpdateFailure(rollbackStep, recovery);
+                Console.Error.WriteLine($"UPDATE rollback failed: {plan.Failure}");
+                plan.Phase = "recovery-required";
+                UpdateFiles.WritePlan(plan);
             }
             return 1;
         }
@@ -511,18 +514,10 @@ internal sealed partial class DesktopUpdate : IAsyncDisposable
         }
     }
 
-
-    private static void StopProvisionalBridge(Process application, string target)
+    private static string UpdateFailure(string step, Exception error)
     {
-        foreach (var process in Process.GetProcessesByName("RoutingBridge"))
-            using (process)
-            {
-                if (!NativeProcessTree.IsChildOf(process, application)) continue;
-                if (!string.Equals(process.MainModule?.FileName, Path.Combine(target, "bridge", "RoutingBridge.exe"),
-                    StringComparison.OrdinalIgnoreCase)) continue;
-                if (!process.HasExited) process.Kill(true);
-                if (!process.WaitForExit(15000)) throw new IOException("新版桥接子进程尚未退出，保留升级备份。");
-            }
+        int code = error is Win32Exception win32 ? win32.NativeErrorCode : error.HResult;
+        return $"{step}/{error.GetType().Name}/0x{code:X8}";
     }
 
     private static bool RecoverInterrupted(DesktopUpdatePlan plan)
@@ -583,6 +578,7 @@ internal sealed partial class DesktopUpdate : IAsyncDisposable
         if (ReadProductVersion(plan.Target).ToString(3) != plan.PriorVersion)
             throw new InvalidDataException("恢复后版本不符。");
         plan.Phase = "rolled-back";
+        plan.Failure = null;
         UpdateFiles.WritePlan(plan);
         string marker = Path.Combine(plan.Target, ".routingstudio-update.json");
         if (File.Exists(marker))
@@ -788,6 +784,7 @@ internal sealed class DesktopUpdatePlan
     public UpdatePayloadFile[] Files { get; set; }
     public string Nonce { get; set; }
     public string Phase { get; set; }
+    public string Failure { get; set; }
     public bool Installed { get; set; }
     public int ApplicationPid { get; set; }
     public long ApplicationStarted { get; set; }
