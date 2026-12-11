@@ -656,12 +656,18 @@ internal sealed partial class NativeProxyListener : IAsyncDisposable
         Stream upstream, HttpRequest http, WireReader reader, Action<int, bool> count, CancellationToken token)
     {
         bool tunnel = http == null || http.IsTunnel;
+        int upstreamEof = 0;
         using var relay = CancellationTokenSource.CreateLinkedTokenSource(token);
         var upload = RunLegAsync("upload", async () =>
         {
             if (tunnel)
             {
-                await PumpAsync(readClient, upstream, count, true, relay.Token).ConfigureAwait(false);
+                try { await PumpAsync(readClient, upstream, count, true, relay.Token).ConfigureAwait(false); }
+                catch (ProxyFailure error) when (error.Code == "client_read_reset" && Volatile.Read(ref upstreamEof) != 0)
+                {
+                    // 上游 EOF 已被观察到，记录随后到达的来源侧 RST。
+                    throw new ProxyFailure("upstream_eof_then_client_reset");
+                }
                 await ShutdownWriteAsync(upstream, relay.Token).ConfigureAwait(false);
             }
             else
@@ -670,6 +676,7 @@ internal sealed partial class NativeProxyListener : IAsyncDisposable
         var download = RunLegAsync("download", async () =>
         {
             await PumpAsync(upstream.ReadAsync, client, count, false, relay.Token).ConfigureAwait(false);
+            Volatile.Write(ref upstreamEof, 1);
             await ShutdownWriteAsync(client, relay.Token).ConfigureAwait(false);
         });
 
@@ -868,7 +875,8 @@ internal sealed partial class NativeProxyListener : IAsyncDisposable
         {
             SocketError.HostNotFound or SocketError.NoData or SocketError.TryAgain => phase + "_dns",
             SocketError.ConnectionRefused => phase + "_refused",
-            SocketError.ConnectionReset or SocketError.ConnectionAborted => phase + "_reset",
+            SocketError.ConnectionReset => phase + "_reset",
+            SocketError.ConnectionAborted => phase + "_aborted",
             SocketError.AccessDenied => phase + "_denied",
             SocketError.HostUnreachable or SocketError.NetworkUnreachable => phase + "_unreachable",
             SocketError.TimedOut => phase + "_timeout",

@@ -371,7 +371,10 @@ public sealed class SshCaptureFixtureRelay : IDisposable
         try {
             $result = & (Join-Path $PSScriptRoot 'Test-WindowsSshContinuity.ps1') `
                 -SshHost "$SyntheticHost" -Port $SyntheticPort -User $runnerUser -IdentityFile $clientKey `
-                -KnownHostsFile $knownHosts -EntryPort 0 -IdleSeconds 90
+                -KnownHostsFile $knownHosts -EntryPort 0 -IdleSeconds 90 -OnIdle {
+                    [Console]::Out.WriteLine('SSH_FIXTURE_IDLE')
+                    [Console]::Out.Flush()
+                }
         } catch {
             $result = [pscustomobject]@{
                 Success = $false

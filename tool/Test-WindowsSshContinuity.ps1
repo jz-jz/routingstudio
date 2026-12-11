@@ -22,7 +22,8 @@ param(
     [ValidateRange(1, 65535)][int] $Port = 22,
     [ValidateRange(0, 65535)][int] $EntryPort = 0,
     [ValidateRange(90, 3600)][int] $IdleSeconds = 90,
-    [ValidateRange(1, 300)][int] $PhaseTimeoutSeconds = 30
+    [ValidateRange(1, 300)][int] $PhaseTimeoutSeconds = 30,
+    [scriptblock] $OnIdle
 )
 
 $ErrorActionPreference = 'Stop'
@@ -107,6 +108,7 @@ function Read-SshDiagnostics {
             'Could not resolve hostname' { $observed.DiagnosticCode = 'HostResolutionFailed' }
             'Connection refused' { $observed.DiagnosticCode = 'ConnectionRefused' }
             'Connection reset' { $observed.DiagnosticCode = 'ConnectionReset' }
+            'Connection aborted|Software caused connection abort' { $observed.DiagnosticCode = 'ConnectionAborted' }
             'Connection timed out|Operation timed out' { $observed.DiagnosticCode = 'ConnectionTimeout' }
             'No route to host|Network is unreachable' { $observed.DiagnosticCode = 'NetworkUnreachable' }
             'no matching .+ found|Bad packet length|Corrupted MAC|message authentication code incorrect' {
@@ -216,6 +218,7 @@ try {
     $result.Phase = 'Idle'
     $idleStart = $clock.Elapsed.TotalSeconds
     $read = $stdout.ReadLineAsync()
+    if ($OnIdle) { $null = & $OnIdle }
     $idleInterrupted = Wait-SshOperation $read -Seconds $IdleSeconds -AllowTimeout
     $result.ObservedIdleSeconds = [Math]::Round($clock.Elapsed.TotalSeconds - $idleStart, 3)
     if ($idleInterrupted) {

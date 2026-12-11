@@ -605,7 +605,8 @@ internal sealed class ProxyEngine : IDisposable
 
     internal static bool IsNormalClientCloseProblem(string problem) =>
         problem?.StartsWith("来源应用已关闭连接", StringComparison.Ordinal) == true ||
-        problem?.StartsWith("来源应用已断开", StringComparison.Ordinal) == true;
+        problem?.StartsWith("来源应用已断开", StringComparison.Ordinal) == true ||
+        problem?.StartsWith("来源侧 TCP 连接已重置", StringComparison.Ordinal) == true;
 
     internal static bool IsNormalPreHandshakeCloseCode(string code) =>
         code is "handshake_eof" or "handshake_reset" or "handshake_cancelled";
@@ -624,6 +625,7 @@ internal sealed class ProxyEngine : IDisposable
         {
             SocketError.HostNotFound or SocketError.NoData => "目标域名解析失败",
             SocketError.ConnectionRefused => "目标拒绝连接",
+            SocketError.ConnectionAborted => "Windows 已中止 TCP 连接 [transport_aborted]",
             SocketError.NetworkUnreachable or SocketError.HostUnreachable => "网络不可达",
             SocketError.TimedOut => "出口连接超时",
             SocketError.AddressFamilyNotSupported => "所选出口不支持目标地址族 [socket_address_family_unsupported]",
@@ -632,15 +634,17 @@ internal sealed class ProxyEngine : IDisposable
         AuthenticationException => "TLS 身份校验失败",
         UnauthorizedAccessException => "规则拒绝连接",
         InvalidDataException invalid => invalid.Message,
-        // 客户端主动关闭或停止接收回包是正常收尾，不能当成代理故障。
-        _ when IsNormalClientCloseCode(NativeProxyListener.FailureCode(error)) =>
-            NativeProxyListener.FailureCode(error) == "client_write_reset"
-                ? "来源应用已关闭连接 [client_write_reset]"
-                : "来源应用已关闭连接",
         _ => NativeProxyListener.FailureCode(error) switch
         {
-            "upstream_read_reset" or "upstream_write_reset" =>
-                "上游重置连接 [" + NativeProxyListener.FailureCode(error) + "]",
+            "client_read_eof" => "来源应用已关闭连接",
+            ("client_read_reset" or "client_write_reset") and var code =>
+                "来源侧 TCP 连接已重置 [" + code + "]",
+            "upstream_eof_then_client_reset" =>
+                "上游先结束发送，随后来源侧 TCP 连接重置 [upstream_eof_then_client_reset]",
+            ("upstream_read_reset" or "upstream_write_reset") and var code =>
+                "上游重置连接 [" + code + "]",
+            string code when code.EndsWith("_aborted", StringComparison.Ordinal) =>
+                "Windows 已中止 TCP 连接 [" + code + "]",
             string code => "出口连接中断（" + code + "）"
         }
     };

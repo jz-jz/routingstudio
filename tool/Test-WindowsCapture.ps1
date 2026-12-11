@@ -809,7 +809,19 @@ internal sealed class NativeTestEntry
                 await VerifyStunAsync(engine, stun, stunRule, token);
                 await ExerciseAsync("绑定物理 IPv4", Target4, physical.Address4, v4.Mtu, token, physicalIndex: physical.Index4);
                 var beforeSsh = capture.GetStats();
-                await ssh.RunAsync(token);
+                await ssh.RunAsync(async ct =>
+                {
+                    // 已认证的 SSH 进入空闲后重载规则，原连接必须继续使用已建立的出口。
+                    var changed = (JsonObject)plan.DeepClone();
+                    changed["rules"].AsArray().Insert(0, sshRule + ",REJECT");
+                    await engine.SubmitAsync(changed.ToJsonString(), validate: false, ct);
+                    var next = await engine.SelectPacketAsync(new(Target4.ToString(), SshPort, "ssh.exe", 0, Target4),
+                        udp: false, ct);
+                    if (next.Outlet != "REJECT")
+                        throw new IOException("SSH 空闲期间提交的新规则没有对新连接生效。");
+                    Console.WriteLine("PASS SSH 空闲期间新规则已生效，原会话继续验收");
+                }, token);
+                await engine.SubmitAsync(plan.ToJsonString(), validate: false, token);
                 var afterSsh = capture.GetStats();
                 if (!capture.TestObservedSshNat(Target4, SshPort) ||
                     afterSsh.NatOutboundPackets <= beforeSsh.NatOutboundPackets ||
@@ -925,7 +937,7 @@ internal sealed class NativeTestEntry
             }
         }
 
-        internal async Task RunAsync(CancellationToken token)
+        internal async Task RunAsync(Func<CancellationToken, Task> onIdle, CancellationToken token)
         {
             string phase = "Control", code = "RunFailed";
             Console.WriteLine($"[SSH_CAPTURE_RUN_BEGIN] {DateTimeOffset.UtcNow:O}");
@@ -935,6 +947,13 @@ internal sealed class NativeTestEntry
                 using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
                 deadline.CancelAfter(TimeSpan.FromSeconds(150));
                 string line = await process.StandardOutput.ReadLineAsync(deadline.Token);
+                bool idleReported = line == "SSH_FIXTURE_IDLE";
+                if (idleReported)
+                {
+                    phase = "IdleRuleReload";
+                    await onIdle(deadline.Token);
+                    line = await process.StandardOutput.ReadLineAsync(deadline.Token);
+                }
                 const string prefix = "SSH_FIXTURE_RESULT ";
                 if (line == null || !line.StartsWith(prefix, StringComparison.Ordinal))
                 {
@@ -955,7 +974,7 @@ internal sealed class NativeTestEntry
                 phase = ReadResultLabel(result, "Phase", "Unknown");
                 code = ReadResultLabel(result, "ErrorCode", "InvalidResult");
                 probeFailed = !result.GetProperty("Success").GetBoolean();
-                if (probeFailed || !clientVerified ||
+                if (!idleReported || probeFailed || !clientVerified ||
                     relayClosure is not ("Complete" or "ServerResetAfterSshComplete") ||
                     result.GetProperty("ObservedIdleSeconds").GetDouble() < 90 ||
                     !result.GetProperty("ChallengeVerified").GetBoolean() ||

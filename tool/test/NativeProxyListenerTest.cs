@@ -40,8 +40,14 @@ internal static class NativeProxyListenerTest
             "only stop-triggered cancellation is treated as normal shutdown");
         Check(ProxyEngine.IsNormalClientCloseProblem("来源应用已关闭连接 [client_write_reset]") &&
             ProxyEngine.IsNormalClientCloseProblem("来源应用已断开，无法回传数据 [client_write_reset]") &&
+            ProxyEngine.IsNormalClientCloseProblem("来源侧 TCP 连接已重置 [client_read_reset]") &&
+            !ProxyEngine.IsNormalClientCloseProblem("Windows 已中止 TCP 连接 [client_read_aborted]") &&
             !ProxyEngine.IsNormalClientCloseProblem("上游重置连接 [upstream_read_reset]"),
             "current and legacy client close wording stay out of warnings");
+        Check(NativeProxyListener.FailureCode(new IOException("本机中止",
+            new SocketException((int)SocketError.ConnectionAborted))) == "transport_aborted" &&
+            NativeProxyListener.FailureCode(new SocketException((int)SocketError.ConnectionReset)) == "transport_reset",
+            "a local Winsock abort is distinct from a peer reset");
         using var engine = new ProxyEngine(new ProxyEndpoints(18080, 0, new Dictionary<string, int>()));
         Task stopping = engine.StopProcessAsync();
         Check(engine.IsStopping, "停止请求必须在异步入口首次执行前立即可见");
@@ -329,7 +335,12 @@ internal static class NativeProxyListenerTest
 
     static async Task ResetDirectionAsync(CancellationToken token)
     {
-        foreach (bool resetClient in new[] { false, true })
+        foreach (var (resetClient, upstreamEndsFirst, expected) in new[]
+        {
+            (false, false, "upstream_read_reset"),
+            (true, false, "client_read_reset"),
+            (true, true, "upstream_eof_then_client_reset")
+        })
         {
             using var origin = NewServer();
             using var proxy = new Fixture((_, ct) => DialAsync(Port(origin), ct));
@@ -344,15 +355,19 @@ internal static class NativeProxyListenerTest
             Check(await ReadTextAsync(wire, banner.Length, token) == banner, "SSH banner forwarded before reset");
             await SendAsync(wire, banner, token);
             Check(await ReadTextAsync(upstream, banner.Length, token) == banner, "SSH client banner forwarded before reset");
-            // 完成双向传输后用真实 RST 结束指定一端，不能把两种故障都写成上传中断。
+            if (upstreamEndsFirst)
+            {
+                peer.Client.Shutdown(SocketShutdown.Send);
+                Check(await wire.ReadAsync(new byte[1].AsMemory(), token) == 0, "upstream EOF forwarded before client reset");
+            }
+            // 完成双向传输后用真实 RST 结束指定一端。
             var reset = resetClient ? client : peer;
             reset.Client.LingerState = new LingerOption(true, 0);
             reset.Client.Close(0);
             await proxy.DrainAsync(token);
-            string expected = resetClient ? "client_read_reset" : "upstream_read_reset";
             Check(proxy.Closed.Single().Problem == expected, "RST classified as " + expected);
         }
-        Console.WriteLine("PASS: real SSH banner relay and distinct client/upstream TCP reset diagnostics");
+        Console.WriteLine("PASS: SSH banner relay, TCP reset direction, and upstream EOF before client reset");
     }
 
     static async Task PreserveFirstRelayFailureAsync(CancellationToken token)
