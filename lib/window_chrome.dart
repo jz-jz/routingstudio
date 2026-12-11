@@ -43,7 +43,6 @@ class WindowCaptionButtons extends StatefulWidget {
 
 class _WindowCaptionButtonsState extends State<WindowCaptionButtons> {
   late final bool _enabled = _hasWindowChrome;
-  final _menuFocus = FocusNode(debugLabel: '窗口菜单');
   bool? _maximized;
 
   @override
@@ -86,136 +85,31 @@ class _WindowCaptionButtonsState extends State<WindowCaptionButtons> {
   @override
   void dispose() {
     if (_enabled) _channel.setMethodCallHandler(null);
-    _menuFocus.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
     if (!_enabled) return const SizedBox.shrink();
-    final maximized = _maximized == true;
     final colors = Theme.of(context).colorScheme;
-    final maximizeIcon = maximized
+    final maximizeIcon = _maximized == true
         ? Icons.filter_none_rounded
         : Icons.crop_square_rounded;
-    final maximizeLabel = maximized ? '还原窗口' : '最大化窗口';
+    final maximizeLabel = _maximized == true ? '还原窗口' : '最大化窗口';
     return Row(
       mainAxisSize: MainAxisSize.min,
       children: [
-        MenuAnchor(
-          childFocusNode: _menuFocus,
-          alignmentOffset: const Offset(0, 4),
-          style: MenuStyle(
-            alignment: AlignmentDirectional.bottomEnd,
-            minimumSize: const WidgetStatePropertyAll(Size(180, 0)),
-            padding: const WidgetStatePropertyAll(EdgeInsets.all(5)),
-            backgroundColor: WidgetStatePropertyAll(colors.surface),
-            surfaceTintColor: const WidgetStatePropertyAll(Colors.transparent),
-            elevation: const WidgetStatePropertyAll(5),
-            shape: WidgetStatePropertyAll(
-              RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(11),
-                side: BorderSide(color: colors.outlineVariant),
-              ),
-            ),
-          ),
-          builder: (context, controller, _) => Semantics(
-            expanded: controller.isOpen,
-            child: SizedBox(
-              width: 36,
-              height: 40,
-              child: IconButton(
-                focusNode: _menuFocus,
-                tooltip: '窗口菜单',
-                iconSize: 19,
-                padding: EdgeInsets.zero,
-                style: IconButton.styleFrom(
-                  backgroundColor: controller.isOpen
-                      ? colors.primaryContainer
-                      : null,
-                  foregroundColor: controller.isOpen ? colors.primary : null,
-                ),
-                onPressed: () =>
-                    controller.isOpen ? controller.close() : controller.open(),
-                icon: const Icon(Icons.more_horiz_rounded),
-              ),
-            ),
-          ),
-          menuChildren: [
-            Tooltip(
-              message: '双击托盘图标可恢复窗口。',
-              child: _menuItem(
-                Icons.system_update_alt_rounded,
-                '最小化到托盘',
-                'minimize',
-                colors.onSurface,
-                autofocus: true,
-              ),
-            ),
-            _menuItem(
-              maximizeIcon,
-              maximizeLabel,
-              'toggleMaximize',
-              colors.onSurface,
-            ),
-            Divider(
-              height: 9,
-              indent: 5,
-              endIndent: 5,
-              color: colors.outlineVariant,
-            ),
-            _menuItem(Icons.logout_rounded, '退出程序', 'exit', colors.error),
-          ],
-        ),
-        _button(Icons.horizontal_rule_rounded, '最小化到托盘', 'minimize'),
+        _button(Icons.horizontal_rule_rounded, '最小化窗口', 'minimize'),
         _button(maximizeIcon, maximizeLabel, 'toggleMaximize'),
         _button(
           Icons.close_rounded,
-          '关闭到托盘',
+          '收进托盘（不会退出）',
           'close',
           style: IconButton.styleFrom(overlayColor: colors.error),
         ),
       ],
     );
   }
-
-  Widget _menuItem(
-    IconData icon,
-    String label,
-    String method,
-    Color color, {
-    bool autofocus = false,
-  }) => MenuItemButton(
-    autofocus: autofocus,
-    leadingIcon: Icon(icon, size: 17),
-    style: ButtonStyle(
-      minimumSize: const WidgetStatePropertyAll(Size(0, 36)),
-      padding: const WidgetStatePropertyAll(
-        EdgeInsets.symmetric(horizontal: 10),
-      ),
-      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-      visualDensity: VisualDensity.standard,
-      foregroundColor: WidgetStatePropertyAll(color),
-      iconColor: WidgetStatePropertyAll(color),
-      overlayColor: WidgetStateProperty.resolveWith((states) {
-        if (states.contains(WidgetState.focused)) {
-          return color.withValues(alpha: .14);
-        }
-        if (states.contains(WidgetState.hovered) ||
-            states.contains(WidgetState.pressed)) {
-          return color.withValues(alpha: .08);
-        }
-        return null;
-      }),
-      shape: const WidgetStatePropertyAll(
-        RoundedRectangleBorder(
-          borderRadius: BorderRadius.all(Radius.circular(7)),
-        ),
-      ),
-    ),
-    onPressed: () => _windowAction(method),
-    child: Text(label),
-  );
 
   Widget _button(
     IconData icon,
@@ -234,4 +128,24 @@ class _WindowCaptionButtonsState extends State<WindowCaptionButtons> {
       onPressed: () => _windowAction(method),
     ),
   );
+}
+
+class WindowExitButton extends StatelessWidget {
+  const WindowExitButton({super.key, required this.enabled});
+
+  final bool enabled;
+
+  @override
+  Widget build(BuildContext context) {
+    if (!_hasWindowChrome) return const SizedBox.shrink();
+    return TextButton.icon(
+      key: const ValueKey('exit-program'),
+      style: TextButton.styleFrom(
+        foregroundColor: Theme.of(context).colorScheme.error,
+      ),
+      onPressed: enabled ? () => _windowAction('exit') : null,
+      icon: const Icon(Icons.logout_rounded, size: 18),
+      label: const Text('退出程序'),
+    );
+  }
 }

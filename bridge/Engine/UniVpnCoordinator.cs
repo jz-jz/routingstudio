@@ -14,7 +14,8 @@ using System.Threading.Tasks;
 namespace RoutingStudio
 {
     internal sealed record UniVpnConnectionState(
-        string status, bool authenticated, bool needsOtp, string error, string virtualAddress, bool onDemand = false);
+        string status, bool authenticated, bool needsOtp, string error, string virtualAddress, bool onDemand = false,
+        string certificateIssue = null);
 
     internal sealed class UniVpnCoordinator : IAsyncDisposable
     {
@@ -30,6 +31,7 @@ namespace RoutingStudio
         private readonly Dictionary<UniVpnSession, Attempt> _sessions = new();
         private readonly Queue<RuntimeLog> _logs = new();
         private readonly TimeSpan _idleTimeout;
+        private readonly TimeSpan _authenticationTimeout;
         private readonly OpenSession _openSession;
         private Task _stopping;
         private bool _disposed;
@@ -37,9 +39,11 @@ namespace RoutingStudio
         internal delegate Task<UniVpnSession> OpenSession(UniVpnConnectionOptions options, string password,
             Func<CancellationToken, Task<string>> requestOtp, CancellationToken cancellation);
 
-        internal UniVpnCoordinator(TimeSpan? idleTimeout = null, OpenSession openSession = null)
+        internal UniVpnCoordinator(TimeSpan? idleTimeout = null, OpenSession openSession = null,
+            TimeSpan? authenticationTimeout = null)
         {
             _idleTimeout = idleTimeout ?? TimeSpan.FromMinutes(5);
+            _authenticationTimeout = authenticationTimeout ?? TimeSpan.FromSeconds(30);
             _openSession = openSession ?? UniVpnSession.ConnectAsync;
         }
 
@@ -48,11 +52,16 @@ namespace RoutingStudio
             internal static AccountKey From(UniVpnGateway gateway)
             {
                 ArgumentNullException.ThrowIfNull(gateway);
-                string name = gateway.Host.Trim().TrimEnd('.');
-                if (IPAddress.TryParse(name, out IPAddress address))
-                    name = address.ToString();
-                return new AccountKey(name.ToLowerInvariant(), gateway.Port, gateway.Username ?? "");
+                return new AccountKey(NormalizeGatewayHost(gateway.Host), gateway.Port, gateway.Username ?? "");
             }
+        }
+
+        internal static string NormalizeGatewayHost(string host)
+        {
+            string name = host.Trim().TrimEnd('.');
+            if (IPAddress.TryParse(name, out IPAddress address))
+                name = address.ToString();
+            return name.ToLowerInvariant();
         }
 
         private sealed class Attempt(UniVpnConnectionOptions options, SecureString secret, bool onDemand)
@@ -107,8 +116,18 @@ namespace RoutingStudio
             }
         }
 
+        internal void ClearCertificateFailure(UniVpnGateway gateway)
+        {
+            lock (_gate)
+            {
+                var key = AccountKey.From(gateway);
+                if (_accounts.TryGetValue(key, out Attempt attempt) && attempt.State.certificateIssue != null)
+                    _accounts.Remove(key);
+            }
+        }
+
         internal void Connect(UniVpnGateway gateway, string secret, string domain, string tlsServerName,
-            bool onDemand = false)
+            bool onDemand = false, Action<string> savePassword = null)
         {
             AccountKey key = AccountKey.From(gateway);
             if (key.Host.Length == 0 || key.Port is < 1 or > 65535)
@@ -131,6 +150,8 @@ namespace RoutingStudio
                     (existing.Worker != null || existing.State == Armed))
                     throw new InvalidOperationException("此 UniVPN 账号已有连接，或正在连接/断开。");
 
+                // 手动认证和按需待命共用确认入口，写入失败时本次连接尚未开始。
+                savePassword?.Invoke(secret);
                 var attempt = new Attempt(options, ProtectSecret(secret), onDemand);
                 _accounts[key] = attempt;
                 if (onDemand)
@@ -328,6 +349,7 @@ namespace RoutingStudio
             CancellationToken cancellation = attempt.Cancellation.Token;
             UniVpnSession session = null;
             string failure = null;
+            UniVpnCertificateIssue certificateIssue = UniVpnCertificateIssue.None;
             try
             {
                 session = await OpenAsync(attempt, cancellation).ConfigureAwait(false);
@@ -362,14 +384,15 @@ namespace RoutingStudio
             catch (Exception error)
             {
                 failure = Describe(error, session != null);
+                if (error is UniVpnCertificateException certificate) certificateIssue = certificate.Issue;
             }
             finally
             {
-                await FinishAttemptAsync(key, attempt, session, failure).ConfigureAwait(false);
+                await FinishAttemptAsync(key, attempt, session, failure, certificateIssue).ConfigureAwait(false);
             }
         }
 
-        private Task<UniVpnSession> OpenAsync(Attempt attempt, CancellationToken cancellation)
+        private async Task<UniVpnSession> OpenAsync(Attempt attempt, CancellationToken cancellation)
         {
             string password;
             lock (_gate)
@@ -381,8 +404,28 @@ namespace RoutingStudio
                 if (!attempt.State.onDemand)
                     attempt.ForgetSecret();
             }
-            // 现有协议入口接收字符串；只在发起认证时转换，不把明文保存在协调器中。
-            return _openSession(attempt.Options, password, token => RequestOtpAsync(attempt, token), cancellation);
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
+            deadline.CancelAfter(_authenticationTimeout);
+            try
+            {
+                // 网络阶段使用共享期限；单条流量只取消自己的 Ready 等待。
+                Task<UniVpnSession> opening = _openSession(attempt.Options, password, WaitForOtpAsync, deadline.Token);
+                password = null;
+                return await opening.ConfigureAwait(false);
+            }
+            catch (OperationCanceledException error) when (!cancellation.IsCancellationRequested && deadline.IsCancellationRequested)
+            {
+                throw new TimeoutException("连接 UniVPN 网关超时。", error);
+            }
+
+            async Task<string> WaitForOtpAsync(CancellationToken token)
+            {
+                // 人工输入验证码期间暂停网络计时，提交后重新给网关一个完整期限。
+                deadline.CancelAfter(Timeout.InfiniteTimeSpan);
+                string otp = await RequestOtpAsync(attempt, token).WaitAsync(token).ConfigureAwait(false);
+                deadline.CancelAfter(_authenticationTimeout);
+                return otp;
+            }
         }
 
         private static SecureString ProtectSecret(string secret)
@@ -435,7 +478,8 @@ namespace RoutingStudio
             return attempt.Worker;
         }
 
-        private async Task FinishAttemptAsync(AccountKey key, Attempt attempt, UniVpnSession session, string failure)
+        private async Task FinishAttemptAsync(AccountKey key, Attempt attempt, UniVpnSession session, string failure,
+            UniVpnCertificateIssue certificateIssue)
         {
             Task callbacks;
             lock (_gate)
@@ -499,7 +543,10 @@ namespace RoutingStudio
                 else
                 {
                     attempt.ForgetSecret();
-                    attempt.State = Failed(failure);
+                    attempt.State = Failed(failure) with
+                    {
+                        certificateIssue = certificateIssue == UniVpnCertificateIssue.None ? null : certificateIssue.ToString()
+                    };
                     AppendLog("warn", failure);
                 }
             }
@@ -533,6 +580,8 @@ namespace RoutingStudio
         // 只识别协议层固定异常标记；不会返回任何异常原文或网关回复。
         private static string Describe(Exception error, bool authenticated) => error switch
         {
+            // 此异常的消息只由内部固定分类生成，不包含网关回复或原始 TLS 异常文本。
+            UniVpnCertificateException certificate => certificate.Message,
             AuthenticationException { Message: "UniVPN 网关已撤销会话。" } =>
                 "UniVPN 网关已撤销会话，请手动重新连接。",
             AuthenticationException { Message: "UniVPN 网关要求重新认证，旧会话已关闭。" } =>

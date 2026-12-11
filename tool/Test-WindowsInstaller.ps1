@@ -165,10 +165,11 @@ if ((Test-Path -LiteralPath $target) -or (Test-Path -LiteralPath $shortcut) -or
 }
 $verified = & (Join-Path $PSScriptRoot 'Verify-WindowsRelease.ps1') -Directory $Directory -InstallerName $InstallerName -PassThru
 $msi = (Resolve-Path -LiteralPath (Join-Path $Directory $InstallerName)).Path
-foreach ($test in 'routingstudio_windows_tray_test', 'routingstudio_windows_frame_test') {
+foreach ($test in @('routingstudio_windows_tray_test')) {
     & (Join-Path $NativeTestDirectory "$test.exe")
     if ($LASTEXITCODE) { throw "Windows native test failed: $test" }
 }
+& (Join-Path $PSScriptRoot 'Test-WindowsFrame.ps1') -NativeTestDirectory $NativeTestDirectory
 
 $sandbox = Join-Path $repo "build/.tmp/installer-smoke-$([Guid]::NewGuid().ToString('N'))"
 $installedDivertDriver = [IO.Path]::GetFullPath((Join-Path $target 'bridge/native/WinDivert64.sys'))

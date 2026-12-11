@@ -9,9 +9,12 @@ import 'bridge.dart';
 import 'mobile_studio.dart';
 import 'studio.dart';
 
-void main() => runApp(
-  Platform.isAndroid ? const MobileRoutingStudio() : const RoutingStudio(),
-);
+void main(List<String> arguments) {
+  StudioBridge.configure(arguments);
+  runApp(
+    Platform.isAndroid ? const MobileRoutingStudio() : const RoutingStudio(),
+  );
+}
 
 class RoutingStudio extends StatefulWidget {
   const RoutingStudio({super.key, this.transport});
@@ -22,15 +25,25 @@ class RoutingStudio extends StatefulWidget {
 }
 
 class _RoutingStudioState extends State<RoutingStudio> {
+  static const _lifecycleChannel = MethodChannel('routingstudio/lifecycle');
   StudioBridge? bridge;
   Timer? timer;
   AppLifecycleListener? lifecycle;
   final navigator = GlobalKey<NavigatorState>();
   Json state = const {};
   String? issue;
+  bool connecting = false;
+  bool reconnectAvailable = false;
+  bool awaitingSnapshot = true;
+  bool startupAcknowledged = false;
+  bool startupComplete = false;
+  bool candidateShown = false;
+  bool candidateReconnectAttempted = false;
   bool requesting = false;
   bool polling = false;
   bool closing = false;
+  bool installing = false;
+  int idlePollTicks = 0;
   String? automaticUpdateAttempt;
   DateTime nextAutomaticCheck = DateTime.now().add(const Duration(hours: 24));
   int page = 0;
@@ -40,11 +53,22 @@ class _RoutingStudioState extends State<RoutingStudio> {
     super.initState();
     if (Platform.isWindows) {
       lifecycle = AppLifecycleListener(onExitRequested: _confirmExit);
+      _lifecycleChannel.setMethodCallHandler((call) async {
+        if (call.method != 'requestExit') {
+          throw MissingPluginException(call.method);
+        }
+        return await _confirmExit() == AppExitResponse.exit;
+      });
     }
-    if (Platform.isWindows || widget.transport != null) unawaited(_connect());
+    if (Platform.isWindows || widget.transport != null) {
+      timer = Timer.periodic(const Duration(milliseconds: 450), (_) => _tick());
+      unawaited(_connect());
+    }
   }
 
   Future<void> _connect() async {
+    if (connecting || closing) return;
+    setState(() => connecting = true);
     try {
       if (widget.transport == null) {
         final connection = await StudioBridge.open();
@@ -52,66 +76,117 @@ class _RoutingStudioState extends State<RoutingStudio> {
           connection.dispose();
           return;
         }
+        final previous = bridge;
         bridge = connection;
+        previous?.dispose();
+        unawaited(
+          connection.disconnected.then((_) {
+            if (identical(bridge, connection)) {
+              _connectionFailed('工作区连接已中断，可以重新连接。');
+            }
+          }),
+        );
       }
+      setState(() {
+        issue = null;
+        reconnectAvailable = false;
+        awaitingSnapshot = true;
+      });
       await _poll();
-      if (mounted && issue == null && state['update'] is Json) {
-        await WidgetsBinding.instance.endOfFrame;
-        if (!mounted) return;
-        final response = await _send('completeUpdateStartup', const {});
-        if (mounted) setState(() => state = response['state'] as Json);
-      }
-      if (mounted && issue == null) {
-        timer = Timer.periodic(const Duration(milliseconds: 450), (_) {
-          final update = state['update'] as Json?;
-          if (!closing &&
-              !requesting &&
-              state['busy'] != true &&
-              update?['automatic'] == true &&
-              update?['busy'] != true &&
-              DateTime.now().isAfter(nextAutomaticCheck)) {
-            nextAutomaticCheck = DateTime.now().add(const Duration(hours: 24));
-            unawaited(_command('checkUpdate'));
-            return;
-          }
-          final accounts = state['uniVpn'] as Json?;
-          final activeAccount = ((accounts?['gateways'] as List?) ?? const [])
-              .cast<Json>()
-              .any(
-                (gateway) =>
-                    gateway['checkingServer'] == true ||
-                    switch ((gateway['connection'] as Json?)?['status']) {
-                      'armed' ||
-                      'connecting' ||
-                      'waitingOtp' ||
-                      'authenticated' ||
-                      'disconnecting' => true,
-                      _ => false,
-                    },
-              );
-          if (state['running'] == true ||
-              state['busy'] == true ||
-              state['checkingExit'] == true ||
-              (state['update'] as Json?)?['busy'] == true ||
-              activeAccount) {
-            unawaited(_poll());
-          }
-        });
-      }
     } on ProcessException {
-      if (mounted) setState(() => issue = '找不到工作区组件。请解压完整的 Windows 便携包。');
+      _connectionFailed('无法启动工作区连接。请检查 Windows 便携包是否完整。');
+    } finally {
+      if (mounted) setState(() => connecting = false);
     }
+  }
+
+  void _connectionFailed(String message) {
+    if (!mounted || closing) return;
+    setState(() {
+      issue = message;
+      reconnectAvailable = true;
+    });
+  }
+
+  void _tick() {
+    if (closing || requesting || connecting) return;
+    if (issue != null) {
+      if (candidateShown &&
+          !startupComplete &&
+          reconnectAvailable &&
+          !candidateReconnectAttempted) {
+        candidateReconnectAttempted = true;
+        unawaited(_connect());
+      }
+      return;
+    }
+
+    final update = state['update'] as Json?;
+    if (startupComplete &&
+        !awaitingSnapshot &&
+        state['busy'] != true &&
+        update?['automatic'] == true &&
+        update?['busy'] != true &&
+        DateTime.now().isAfter(nextAutomaticCheck)) {
+      nextAutomaticCheck = DateTime.now().add(const Duration(hours: 24));
+      unawaited(_command('checkUpdate'));
+      return;
+    }
+    final accounts = state['uniVpn'] as Json?;
+    final activeAccount = ((accounts?['gateways'] as List?) ?? const [])
+        .cast<Json>()
+        .any(
+          (gateway) =>
+              gateway['checkingServer'] == true ||
+              switch ((gateway['connection'] as Json?)?['status']) {
+                'armed' ||
+                'connecting' ||
+                'waitingOtp' ||
+                'authenticated' ||
+                'disconnecting' => true,
+                _ => false,
+              },
+        );
+    if (awaitingSnapshot ||
+        !startupComplete ||
+        state['running'] == true ||
+        state['busy'] == true ||
+        state['discovering'] == true ||
+        state['checkingExit'] == true ||
+        update?['busy'] == true ||
+        activeAccount ||
+        ++idlePollTicks >= 12) {
+      idlePollTicks = 0;
+      unawaited(_poll());
+      return;
+    }
+    _scheduleAutomaticUpdate();
   }
 
   Future<Json> _send(String command, Json parameters) =>
       widget.transport?.call(command, parameters) ??
       bridge!.send(command, parameters);
 
-  Future<List<String>> _readClashRules(int offset) async {
+  Future<List<Json>> _readImportedRules(int offset, String? revision) async {
     if (issue case final error?) throw BridgeFailure(error);
-    final answer = await _send('readClashRules', {'offset': offset});
+    final answer = await _send('readClashRules', {
+      'offset': offset,
+      'revision': ?revision,
+    });
     if (answer['error'] case final String error) throw BridgeFailure(error);
-    return (answer['importedRules'] as List).cast<String>();
+    final states = answer['importedRuleStates'] as List?;
+    if (states != null) return states.cast<Json>();
+    // 旧宿主只返回文本，界面显示列表但不提供可写开关。
+    return [
+      for (final (index, text) in (answer['importedRules'] as List).indexed)
+        {'index': offset + index, 'text': text, 'enabled': true},
+    ];
+  }
+
+  Future<Json> _readTrace(String flowId, int after) async {
+    final answer = await _send('readTrace', {'flowId': flowId, 'after': after});
+    if (answer['error'] case final String error) throw BridgeFailure(error);
+    return answer['trace'] as Json;
   }
 
   Future<List<Json>> _readApplications() async {
@@ -129,15 +204,88 @@ class _RoutingStudioState extends State<RoutingStudio> {
     try {
       final answer = await _send('state', const {});
       if (mounted && !requesting) {
-        setState(() => state = answer['state'] as Json);
+        if (answer['error'] case final String error) throw BridgeFailure(error);
+        setState(() {
+          state = answer['state'] as Json;
+          awaitingSnapshot = false;
+        });
+        final runtime = state['runtime'] as Json?;
+        final activeUi = runtime?['activeUiProcessId'] as int? ?? 0;
+        if (!closing &&
+            bridge != null &&
+            activeUi > 0 &&
+            activeUi != pid &&
+            runtime?['replacedUiProcessId'] == pid) {
+          closing = true;
+          try {
+            await bridge!.detachUi();
+            timer?.cancel();
+            await ServicesBinding.instance.exitApplication(
+              AppExitType.required,
+            );
+          } finally {
+            closing = false;
+          }
+          return;
+        }
+        if (!startupComplete && !closing) await _completeStartup();
         _scheduleAutomaticUpdate();
       }
     } on BridgeFailure catch (error) {
-      timer?.cancel();
-      if (mounted) setState(() => issue = error.message);
+      if (error.disconnected) {
+        _connectionFailed(error.message);
+      } else if (!error.transient && mounted) {
+        setState(() => issue = error.message);
+      }
     } finally {
       polling = false;
     }
+  }
+
+  Future<void> _completeStartup() async {
+    if (state['update'] is Json) {
+      await WidgetsBinding.instance.endOfFrame;
+      if (!mounted || closing || issue != null) return;
+      if (!startupAcknowledged) {
+        final response = await _send('completeUpdateStartup', const {});
+        if (response['error'] case final String error) {
+          throw BridgeFailure(error);
+        }
+        if (!mounted) return;
+        setState(() => state = response['state'] as Json);
+        startupAcknowledged = true;
+      }
+      if (StudioBridge.updateNonce case final nonce?) {
+        if (!candidateShown) {
+          const chrome = MethodChannel('routingstudio/window_chrome');
+          try {
+            final protocol = await chrome.invokeMethod<int>('prepareHotUi');
+            if (protocol != 1) {
+              throw const BridgeFailure('新版窗口不支持本次界面切换。');
+            }
+            await chrome.invokeMethod<void>('showAfterUpdate');
+          } on PlatformException {
+            throw const BridgeFailure('新版窗口未能显示，当前版本继续运行。');
+          } on MissingPluginException {
+            throw const BridgeFailure('新版窗口不支持本次界面切换。');
+          }
+          candidateShown = true;
+        }
+        // 回包丢失后先读取宿主的接管结果。同一事务可重复确认。
+        if ((state['runtime'] as Json?)?['activeUiProcessId'] != pid) {
+          final response = await _send('confirmHotUpdate', {
+            'nonce': nonce,
+            'processId': pid,
+          });
+          if (response['error'] case final String error) {
+            throw BridgeFailure(error);
+          }
+          if (!mounted) return;
+          setState(() => state = response['state'] as Json);
+        }
+      }
+    }
+    if (mounted) setState(() => startupComplete = true);
   }
 
   Future<String?> _command(String command, [Json parameters = const {}]) async {
@@ -153,7 +301,7 @@ class _RoutingStudioState extends State<RoutingStudio> {
       if (mounted) setState(() => state = response['state'] as Json);
       return response['error'] as String?;
     } on BridgeFailure catch (error) {
-      if (mounted) setState(() => issue = error.message);
+      if (error.disconnected) _connectionFailed(error.message);
       return error.message;
     } finally {
       if (mounted) setState(() => requesting = false);
@@ -162,78 +310,44 @@ class _RoutingStudioState extends State<RoutingStudio> {
 
   void _scheduleAutomaticUpdate() {
     final update = state['update'] as Json?;
-    if (closing ||
+    if (!startupComplete ||
+        awaitingSnapshot ||
+        issue != null ||
+        closing ||
         requesting ||
+        installing ||
         update?['automatic'] != true ||
         update?['ready'] != true ||
-        state['running'] == true ||
         state['busy'] == true ||
-        state['checkingExit'] == true ||
         state['dirty'] == true ||
-        state['clashImportPreview'] != null) {
+        state['clashImportPreview'] != null ||
+        navigator.currentState?.canPop() != false) {
       return;
     }
-    final accounts = state['uniVpn'] as Json?;
-    final activeAccount = ((accounts?['gateways'] as List?) ?? const [])
-        .cast<Json>()
-        .any(
-          (gateway) => switch ((gateway['connection'] as Json?)?['status']) {
-            'armed' ||
-            'connecting' ||
-            'waitingOtp' ||
-            'authenticated' ||
-            'disconnecting' => true,
-            _ => gateway['checkingServer'] == true,
-          },
-        );
     final latest = update?['latestVersion'] as String?;
-    if (activeAccount || latest == null || automaticUpdateAttempt == latest) {
+    if (latest == null || automaticUpdateAttempt == latest) {
       return;
     }
-    automaticUpdateAttempt = latest;
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) unawaited(_installUpdate(automatic: true));
-    });
+    unawaited(_installUpdate(automatic: true));
   }
 
   Future<void> _installUpdate({bool automatic = false}) async {
-    if (closing || requesting || (state['update'] as Json?)?['ready'] != true) {
-      return;
-    }
-    if (automatic &&
-        (state['running'] == true ||
-            state['busy'] == true ||
-            state['dirty'] == true)) {
+    if (closing ||
+        installing ||
+        requesting ||
+        issue != null ||
+        (state['update'] as Json?)?['ready'] != true) {
       return;
     }
     final context = navigator.currentContext;
     if (context == null) return;
-    if (!automatic) {
-      final proceed = await showDialog<bool>(
-        context: context,
-        builder: (context) => AlertDialog(
-          title: const Text('重启并更新？'),
-          content: Text(
-            state['dirty'] == true
-                ? '先保存当前规则，再关闭连接并更新。网络恢复确认后才会替换程序，工作区设置会保留。'
-                : '将先关闭本工作台的连接并确认网络恢复，再更新和重新打开。工作区设置会保留。',
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(context, false),
-              child: const Text('取消'),
-            ),
-            FilledButton(
-              onPressed: () => Navigator.pop(context, true),
-              child: const Text('重启并更新'),
-            ),
-          ],
-        ),
-      );
-      if (proceed != true || !mounted) return;
+    if (automatic) {
+      // 根导航栈上的对话框与底部弹层可能仍持有未提交的草稿。
+      if (navigator.currentState!.canPop()) return;
+      automaticUpdateAttempt =
+          (state['update'] as Json)['latestVersion'] as String;
     }
-    setState(() => closing = true);
-    var inputClosed = false;
+    setState(() => installing = true);
     try {
       if (state['dirty'] == true) {
         final error = await _command('saveRules');
@@ -244,20 +358,10 @@ class _RoutingStudioState extends State<RoutingStudio> {
           await _poll();
         }
       }
-      final error = await _command('installUpdate', {
-        'processId': pid,
-        'automatic': automatic,
-      });
+      final error = await _command('installUpdate', {'processId': pid});
       if (error != null) throw BridgeFailure(error);
-      timer?.cancel();
-      inputClosed = true;
-      await bridge?.closeGracefully();
-      if (widget.transport == null) {
-        await ServicesBinding.instance.exitApplication(AppExitType.required);
-      }
     } on BridgeFailure catch (error) {
       if (mounted) {
-        if (inputClosed) setState(() => issue = error.message);
         if (context.mounted) {
           ScaffoldMessenger.of(
             context,
@@ -265,16 +369,22 @@ class _RoutingStudioState extends State<RoutingStudio> {
         }
       }
     } finally {
-      if (mounted) setState(() => closing = false);
+      if (mounted) setState(() => installing = false);
     }
   }
 
   Future<AppExitResponse> _confirmExit() async {
-    if (closing || requesting) return AppExitResponse.cancel;
+    if (closing || requesting || connecting) return AppExitResponse.cancel;
     final context = navigator.currentContext;
     if (context == null) return AppExitResponse.cancel;
     closing = true;
     try {
+      if (StudioBridge.updateNonce != null && !startupComplete) {
+        // 尚未接管的候选窗口退出时只断开自己的连接。
+        bridge?.dispose();
+        timer?.cancel();
+        return AppExitResponse.exit;
+      }
       if (state['dirty'] != true) return await _finishExit();
       final choice = await showDialog<bool>(
         context: context,
@@ -321,18 +431,26 @@ class _RoutingStudioState extends State<RoutingStudio> {
       return AppExitResponse.cancel;
     } finally {
       closing = false;
+      if (timer?.isActive == true && bridge?.isDisconnected == true) {
+        _connectionFailed('工作区连接已中断，可以重新连接。');
+      }
     }
   }
 
   Future<AppExitResponse> _finishExit() async {
-    timer?.cancel();
     try {
-      await bridge?.closeGracefully();
+      final connection = bridge;
+      if (connection == null) {
+        throw const BridgeFailure('工作区未连接，无法确认后台是否已完成收尾。');
+      }
+      await connection.closeGracefully();
+      timer?.cancel();
       return AppExitResponse.exit;
     } on BridgeFailure catch (error) {
       final context = navigator.currentContext;
       if (context == null || !context.mounted) return AppExitResponse.cancel;
-      setState(() => issue = error.message);
+      await _poll();
+      if (!context.mounted) return AppExitResponse.cancel;
       final leave = await showDialog<bool>(
         context: context,
         builder: (context) => AlertDialog(
@@ -345,20 +463,38 @@ class _RoutingStudioState extends State<RoutingStudio> {
             ),
             TextButton(
               onPressed: () => Navigator.pop(context, true),
-              child: Text(error.recoveryUnconfirmed ? '退出，稍后重新检查' : '退出，稍后清理'),
+              child: Text(error.recoveryUnconfirmed ? '退出并转交后台恢复' : '退出，稍后清理'),
             ),
           ],
         ),
       );
-      return leave == true ? AppExitResponse.exit : AppExitResponse.cancel;
+      if (leave == true && error.recoveryUnconfirmed && bridge != null) {
+        try {
+          await bridge!.closeForRecovery();
+          timer?.cancel();
+        } on BridgeFailure catch (recoveryError) {
+          if (context.mounted) {
+            ScaffoldMessenger.of(
+              context,
+            ).showSnackBar(SnackBar(content: Text(recoveryError.message)));
+          }
+          return AppExitResponse.cancel;
+        }
+      }
+      if (leave != true) return AppExitResponse.cancel;
+      timer?.cancel();
+      return AppExitResponse.exit;
     }
   }
 
   @override
   void dispose() {
+    if (Platform.isWindows) _lifecycleChannel.setMethodCallHandler(null);
     lifecycle?.dispose();
     timer?.cancel();
-    bridge?.dispose();
+    final connection = bridge;
+    bridge = null;
+    connection?.dispose();
     super.dispose();
   }
 
@@ -370,16 +506,46 @@ class _RoutingStudioState extends State<RoutingStudio> {
       navigatorKey: navigator,
       debugShowCheckedModeBanner: false,
       theme: studioTheme(),
+      builder: (context, child) => reconnectAvailable
+          ? Column(
+              children: [
+                Expanded(child: child!),
+                Material(
+                  child: SafeArea(
+                    top: false,
+                    minimum: const EdgeInsets.symmetric(
+                      horizontal: 24,
+                      vertical: 8,
+                    ),
+                    child: Align(
+                      alignment: Alignment.centerRight,
+                      child: FilledButton(
+                        onPressed: connecting ? null : _connect,
+                        child: Text(connecting ? '正在重新连接…' : '重新连接'),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            )
+          : child!,
       home: Studio(
         page: page,
         onNavigate: (value) => setState(() => page = value),
         snapshot: state,
-        working: requesting || closing,
+        working:
+            requesting ||
+            closing ||
+            connecting ||
+            awaitingSnapshot ||
+            !startupComplete ||
+            installing,
         platformNotice:
             issue ?? (supported ? null : '本机代理驱动尚未接入此平台；不会启用系统 VPN。'),
         command: _command,
-        readClashRules: _readClashRules,
+        readImportedRules: _readImportedRules,
         readApplications: _readApplications,
+        readTrace: _readTrace,
       ),
     );
   }

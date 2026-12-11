@@ -10,9 +10,17 @@ using System.Security.Cryptography;
 
 namespace RoutingStudio;
 
-// 某个地址族不可用时，该族的接口索引为 0、源地址为 null。
+// 索引和地址用于默认出口自检；同族的局域网出口仍可用于按目标拨号。
 internal sealed record PhysicalNetworkInterface(
-    int Index4, int Index6, IPAddress Address4, IPAddress Address6, IPAddress[] DnsServers);
+    int Index4, int Index6, IPAddress Address4, IPAddress Address6, PhysicalDnsServer[] DnsServers)
+{
+    internal PhysicalEgressInterface[] EgressInterfaces { get; init; }
+}
+
+internal readonly record struct PhysicalEgressInterface(
+    AddressFamily Family, int Index, ulong Luid, uint Metric, bool AllowsDefaultRoute);
+
+internal readonly record struct PhysicalDnsServer(IPAddress Address, PhysicalEgressInterface Link);
 
 internal static partial class NativeEgress
 {
@@ -21,35 +29,74 @@ internal static partial class NativeEgress
     const int MaxUdpDnsQuery = 1232;
     const int DnsPort = 53;
     const int MaxOwnedSockets = 16384;
+    const int OwnedTcpCloseSeconds = 15;
     const ushort A = 1, Cname = 5, Aaaa = 28, Internet = 1;
+    static readonly object dnsAttemptKey = new();
     static Binding current;
     static readonly object ownedGate = new();
     static readonly Dictionary<(NativeNatFlow Flow, int InterfaceIndex), OwnedSocketRegistration> ownedSockets = new();
     static long pruneOwnedAt;
 
-    internal sealed record Binding(PhysicalNetworkInterface Interface, ulong Luid4, ulong Luid6);
+    internal sealed class Binding
+    {
+        internal PhysicalNetworkInterface Interface { get; }
+        internal PhysicalEgressInterface[] EgressInterfaces { get; }
+
+        internal Binding(PhysicalNetworkInterface physical, ulong luid4, ulong luid6)
+        {
+            Interface = physical;
+            if (physical.EgressInterfaces != null)
+            {
+                EgressInterfaces = physical.EgressInterfaces;
+                return;
+            }
+            var selected = new List<PhysicalEgressInterface>(2);
+            if (luid4 != 0) selected.Add(new(AddressFamily.InterNetwork, physical.Index4, luid4, 0, true));
+            if (luid6 != 0) selected.Add(new(AddressFamily.InterNetworkV6, physical.Index6, luid6, 0, true));
+            EgressInterfaces = selected.ToArray();
+        }
+    }
+
     sealed record Adapter(NetworkInterface Interface, IPInterfaceProperties Properties);
     internal readonly record struct DnsQuestion(string Name, ushort Type, ushort Class);
+    internal readonly record struct DnsAttempt(IPEndPoint Server, string Transport, long ElapsedMilliseconds);
     readonly record struct Answer(DnsQuestion Question, IPAddress Address, string Alias);
 
     sealed class OwnedSocketRegistration((NativeNatFlow Flow, int InterfaceIndex) key, Socket socket, long registeredAt)
         : IDisposable
     {
         readonly WeakReference<Socket> reference = new(socket);
+        long closedAt;
         internal long RegisteredAt => registeredAt;
-        internal bool IsOpen => reference.TryGetTarget(out var owner) &&
+        internal bool IsOpen => closedAt == 0 && reference.TryGetTarget(out var owner) &&
             owner.SafeHandle is { IsClosed: false, IsInvalid: false };
+
+        internal bool CanForget(long now)
+        {
+            if (IsOpen) return false;
+            if (key.Flow.Protocol != ProtocolType.Tcp) return true;
+            if (closedAt == 0) closedAt = now;
+            return now - closedAt >= OwnedTcpCloseSeconds * Stopwatch.Frequency;
+        }
 
         public void Dispose()
         {
             lock (ownedGate)
                 if (ownedSockets.TryGetValue(key, out var latest) && ReferenceEquals(latest, this))
-                    ownedSockets.Remove(key);
+                {
+                    if (key.Flow.Protocol != ProtocolType.Tcp) ownedSockets.Remove(key);
+                    else if (closedAt == 0) closedAt = Stopwatch.GetTimestamp();
+                }
         }
     }
 
+    internal static bool MatchesOwnedOutbound(NativeDivertPacket packet) =>
+        MatchesOwnedOutbound(packet.Metadata.OriginalFlow, packet.Metadata.InterfaceIndex, packet.Metadata.Timestamp,
+            packet.Info.TcpFlags, packet.Info.PayloadLength);
+
     // 仅查询原始出站元组；捕获时间必须是驱动记录的 QPC 时间，不是读取队列时的当前时间。
-    internal static bool MatchesOwnedOutbound(NativeNatFlow flow, int interfaceIndex, long capturedAt)
+    internal static bool MatchesOwnedOutbound(NativeNatFlow flow, int interfaceIndex, long capturedAt,
+        NativeTcpFlags tcpFlags = 0, int payloadLength = 0)
     {
         if (interfaceIndex <= 0 || flow.Protocol is not (ProtocolType.Tcp or ProtocolType.Udp) ||
             flow.SourceAddress == null || flow.DestinationAddress == null)
@@ -61,17 +108,25 @@ internal static partial class NativeEgress
         }, interfaceIndex);
         lock (ownedGate)
         {
-            if (!ownedSockets.TryGetValue(key, out var registration)) return false;
-            if (registration.IsOpen) return capturedAt >= registration.RegisteredAt;
-            ownedSockets.Remove(key);
-            return false;
+            if (!ownedSockets.TryGetValue(key, out var registration) || capturedAt < registration.RegisteredAt)
+                return false;
+            if (registration.IsOpen) return true;
+            if (registration.CanForget(Stopwatch.GetTimestamp()) || (tcpFlags & NativeTcpFlags.Syn) != 0)
+            {
+                ownedSockets.Remove(key);
+                return false;
+            }
+            // 关闭后驱动仍会交付 FIN、RST 和最后的 ACK。只放行该连接无负载的收尾报文。
+            const NativeTcpFlags closeFlags = NativeTcpFlags.Fin | NativeTcpFlags.Rst | NativeTcpFlags.Ack;
+            return payloadLength == 0 && (tcpFlags & closeFlags) != 0 &&
+                (tcpFlags & ~(closeFlags | NativeTcpFlags.Ece | NativeTcpFlags.Cwr)) == 0;
         }
     }
 
     internal static PhysicalNetworkInterface ReadPhysicalInterface()
     {
         if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException("物理出口绑定仅支持 Windows。");
-        var adapters = new Dictionary<(AddressFamily, int), Adapter>();
+        var adapters = new Dictionary<(AddressFamily Family, int Index), Adapter>();
         foreach (NetworkInterface item in NetworkInterface.GetAllNetworkInterfaces())
         {
             if (item.OperationalStatus != OperationalStatus.Up || item.NetworkInterfaceType == NetworkInterfaceType.Loopback)
@@ -83,7 +138,8 @@ internal static partial class NativeEgress
         }
 
         var defaults = new List<(AddressFamily Family, Adapter Adapter, ulong Metric)>();
-        var interfaces = new Dictionary<uint, InterfaceRow>();
+        var rows = new Dictionary<uint, InterfaceRow>();
+        var physical = new Dictionary<(AddressFamily Family, int Index), PhysicalEgressInterface>();
         CheckWin32(GetIpForwardTable2(0, out IntPtr table));
         try
         {
@@ -94,23 +150,24 @@ internal static partial class NativeEgress
             {
                 var route = Marshal.PtrToStructure<RouteRow>(IntPtr.Add(table, 8 + i * size));
                 var family = (AddressFamily)route.Destination.Family;
+                var key = (family, (int)route.Index);
                 if (route.Loopback != 0 || route.ValidLifetime == 0 ||
-                    !adapters.TryGetValue((family, (int)route.Index), out var adapter))
+                    !adapters.TryGetValue(key, out var adapter))
                     continue;
                 bool isDefault = route.PrefixLength == 0;
+                bool linkLocal = false;
                 if (!isDefault)
                 {
                     var destination = route.Destination.ToAddress();
                     // 默认分流可以从全零前缀开始；这里只排除不会充当出口的本地或组播范围。
-                    if (IPAddress.IsLoopback(destination) || destination.Equals(IPAddress.Broadcast) ||
-                        destination.IsIPv6Multicast || (destination.IsIPv6LinkLocal && route.PrefixLength >= 10) ||
-                        (family == AddressFamily.InterNetwork && destination.GetAddressBytes()[0] is >= 224 and <= 239))
+                    if (IPAddress.IsLoopback(destination) || LocalTrafficPolicy.IsMulticastOrLimitedBroadcast(destination))
                         continue;
+                    linkLocal = destination.IsIPv6LinkLocal && route.PrefixLength >= 10;
                 }
-                if (!interfaces.TryGetValue(route.Index, out var row))
+                if (!rows.TryGetValue(route.Index, out var row))
                 {
                     row = ReadInterface((int)route.Index);
-                    interfaces.Add(route.Index, row);
+                    rows.Add(route.Index, row);
                 }
                 if (row.Luid != route.Luid)
                     throw new IOException("Windows 路由接口已变化，请重新读取物理出口。");
@@ -118,34 +175,49 @@ internal static partial class NativeEgress
                 if (!IsPhysical(row))
                 {
                     // 普通虚拟网桥的直连子网不参与默认出口；隧道和其余非物理路由无法安全归属。
+                    if (linkLocal) continue;
                     if (isDefault || row.Type is (uint)NetworkInterfaceType.Ppp or (uint)NetworkInterfaceType.Tunnel ||
                         !IsAdapterSubnet(route, adapter))
                         throw new IOException("活动 VPN 或虚拟网卡存在出口路由冲突，无法安全确认物理出口。");
                     continue;
                 }
-                if (!isDefault) continue;
-                var ip = new IpInterfaceRow { Family = (ushort)family, Luid = row.Luid };
-                CheckWin32(GetIpInterfaceEntry(ref ip));
-                if (ip.Connected != 0 && ip.DisableDefaultRoutes == 0)
-                    defaults.Add((family, adapter, (ulong)route.Metric + ip.Metric));
+                if (!physical.TryGetValue(key, out var link))
+                {
+                    var ip = new IpInterfaceRow { Family = (ushort)family, Luid = row.Luid };
+                    CheckWin32(GetIpInterfaceEntry(ref ip));
+                    if (ip.Connected == 0) continue;
+                    link = new(family, (int)route.Index, row.Luid, ip.Metric, ip.DisableDefaultRoutes == 0);
+                    physical.Add(key, link);
+                }
+                if (isDefault && link.AllowsDefaultRoute)
+                    defaults.Add((family, adapter, (ulong)route.Metric + link.Metric));
             }
         }
         finally { FreeMibTable(table); }
 
         var exit4 = DefaultAdapter(defaults, AddressFamily.InterNetwork);
         var exit6 = DefaultAdapter(defaults, AddressFamily.InterNetworkV6);
-        if (exit4 != null && exit6 != null && exit4.Interface.Id != exit6.Interface.Id)
-            throw new IOException("IPv4 和 IPv6 默认出口属于不同网卡，无法选取单一物理出口。");
-        var exit = exit4 ?? exit6 ?? throw new IOException("Windows 没有可用的物理默认出口。");
-        var address4 = SourceAddress(exit, AddressFamily.InterNetwork);
-        var address6 = SourceAddress(exit, AddressFamily.InterNetworkV6);
-        if ((exit4 != null && address4 == null) || (exit6 != null && address6 == null))
-            throw new IOException("物理默认出口缺少已就绪的源地址。");
-        int index4 = address4 == null ? 0 : Index(exit, AddressFamily.InterNetwork);
-        int index6 = address6 == null ? 0 : Index(exit, AddressFamily.InterNetworkV6);
-        var dns = exit.Properties.DnsAddresses.Where(s => IsUnicast(s) &&
-            (s.AddressFamily == AddressFamily.InterNetwork ? index4 != 0 : index6 != 0)).Distinct().ToArray();
-        return new(index4, index6, address4, address6, dns);
+        var address4 = exit4 == null ? null : DefaultSourceAddress(exit4, AddressFamily.InterNetwork);
+        var address6 = exit6 == null ? null : DefaultSourceAddress(exit6, AddressFamily.InterNetworkV6);
+        if (address4 == null && address6 == null)
+            throw new IOException("Windows 没有具备已就绪源地址的物理默认出口。");
+        int index4 = address4 == null ? 0 : Index(exit4, AddressFamily.InterNetwork);
+        int index6 = address6 == null ? 0 : Index(exit6, AddressFamily.InterNetworkV6);
+        var dns = new List<PhysicalDnsServer>();
+        foreach (var exit in new[] { exit4, exit6 }.Where(exit => exit != null).Distinct())
+        {
+            foreach (var server in exit.Properties.DnsAddresses)
+            {
+                int index = Index(exit, server.AddressFamily);
+                if (IsUnicast(server) && physical.TryGetValue((server.AddressFamily, index), out var link) &&
+                    CanUseInterface(server, link))
+                    dns.Add(new(WithInterfaceScope(server, index), link));
+            }
+        }
+        return new(index4, index6, address4, address6, dns.Distinct().ToArray())
+        {
+            EgressInterfaces = physical.Values.ToArray()
+        };
     }
 
     internal static void Activate(PhysicalNetworkInterface physical)
@@ -168,16 +240,55 @@ internal static partial class NativeEgress
         ulong luid6 = CaptureInterface(physical.Index6, physical.Address6, AddressFamily.InterNetworkV6);
         if (luid4 == 0 && luid6 == 0)
             throw new ArgumentException("物理出口没有可用地址族。", nameof(physical));
-        if (physical.DnsServers.Any(s => !IsUnicast(s) ||
-            (s.AddressFamily == AddressFamily.InterNetwork ? luid4 == 0 : luid6 == 0) ||
-            (s.IsIPv6LinkLocal && s.ScopeId != 0 && s.ScopeId != physical.Index6)))
+        var servers = physical.DnsServers.Select(server => server.Address.AddressFamily == AddressFamily.InterNetwork
+            ? server : server with { Address = new IPAddress(server.Address.GetAddressBytes(), server.Address.ScopeId) })
+            .Distinct().ToArray();
+        var binding = new Binding(physical with { DnsServers = servers }, luid4, luid6);
+        if (servers.Any(server => !IsUnicast(server.Address) || !CanUseInterface(server.Address, server.Link) ||
+            !binding.EgressInterfaces.Contains(server.Link)))
             throw new ArgumentException("物理 DNS 快照包含不可用地址。", nameof(physical));
-        var servers = physical.DnsServers.Select(s => s.AddressFamily == AddressFamily.InterNetwork ? s :
-            new IPAddress(s.GetAddressBytes(), s.ScopeId)).Distinct().ToArray();
-        return new Binding(physical with { DnsServers = servers }, luid4, luid6);
+        return binding;
     }
 
     internal static void Deactivate() => Interlocked.Exchange(ref current, null);
+
+    internal static bool IsDirectedBroadcast(uint interfaceIndex, IPAddress destination)
+    {
+        if (!LocalTrafficPolicy.MayBeDirectedBroadcast(destination)) return false;
+        // 先核对捕获接口是否还有 Windows 自动维护的本地 /32 路由，避免每个单播包都枚举网卡。
+        var route = new RouteRow
+        {
+            Index = interfaceIndex,
+            Destination = SockaddrInet.From(destination),
+            PrefixLength = 32,
+            NextHop = SockaddrInet.From(IPAddress.Any)
+        };
+        const uint LocalInterfaceProtocol = 2;
+        if (GetIpForwardEntry2(ref route) != 0 || route.ValidLifetime == 0 || route.Protocol != LocalInterfaceProtocol)
+            return false;
+
+        // 本机单播同样可能有本地 /32 路由。读同一接口的在链前缀，避免使用切网前的快照。
+        if (GetUnicastIpAddressTable((ushort)AddressFamily.InterNetwork, out IntPtr table) != 0)
+            return false;
+        try
+        {
+            int count = Marshal.ReadInt32(table);
+            int size = Marshal.SizeOf<UnicastAddressRow>();
+            for (int i = 0; i < count; i++)
+            {
+                var row = Marshal.PtrToStructure<UnicastAddressRow>(IntPtr.Add(table, 8 + i * size));
+                if (row.Luid != route.Luid || row.ValidLifetime == 0 ||
+                    row.DadState is not (DuplicateAddressDetectionState.Deprecated or DuplicateAddressDetectionState.Preferred))
+                    continue;
+                var address = row.Address.ToAddress();
+                if (LocalTrafficPolicy.TryGetDirectedBroadcast(address, row.PrefixLength, out var broadcast) &&
+                    IsUnicast(address) && broadcast.Equals(destination))
+                    return true;
+            }
+            return false;
+        }
+        finally { FreeMibTable(table); }
+    }
 
     internal static Task<Socket> ConnectAsync(string host, int port, bool allowIpv6, CancellationToken cancellation) =>
         ConnectAsync(host, port, allowIpv6, SocketType.Stream, Volatile.Read(ref current), cancellation);
@@ -202,13 +313,13 @@ internal static partial class NativeEgress
         foreach (var address in addresses)
         {
             cancellation.ThrowIfCancellationRequested();
-            var endpoint = new IPEndPoint(WithInterfaceScope(address, binding), port);
+            var endpoint = new IPEndPoint(address, port);
             Socket socket = null;
             OwnedSocketRegistration registration = null;
             bool connected = false;
             try
             {
-                socket = OpenPeerSocket(endpoint, type, binding, out registration);
+                socket = OpenPeerSocket(ref endpoint, type, binding, out registration);
                 await socket.ConnectAsync(endpoint, cancellation).ConfigureAwait(false);
                 connected = true;
                 return socket;
@@ -239,8 +350,7 @@ internal static partial class NativeEgress
             if (literal.IsIPv4MappedToIPv6) literal = literal.MapToIPv4();
             if (!IsUnicast(literal, allowLoopback: binding == null))
                 throw new ArgumentException("拨号目标必须是可用的单播地址。", nameof(host));
-            if ((literal.AddressFamily == AddressFamily.InterNetworkV6 && !allowIpv6) ||
-                (binding != null && InterfaceIndex(binding, literal.AddressFamily) == 0))
+            if (literal.AddressFamily == AddressFamily.InterNetworkV6 && !allowIpv6)
                 throw new SocketException((int)SocketError.AddressFamilyNotSupported);
             return [literal];
         }
@@ -257,13 +367,13 @@ internal static partial class NativeEgress
             return usable.Length != 0 ? usable : throw new SocketException((int)SocketError.HostNotFound);
         }
 
-        bool ask4 = binding.Interface.Index4 != 0, ask6 = allowIpv6 && binding.Interface.Index6 != 0;
-        if (!ask4 && !ask6) throw new SocketException((int)SocketError.AddressFamilyNotSupported);
+        if (binding.EgressInterfaces.Length == 0) throw new SocketException((int)SocketError.AddressFamilyNotSupported);
         string name = ascii.TrimEnd('.');
-        var lookups = new List<Task<(IPAddress[] Addresses, Exception Failure)>>(2);
-        if (ask4) lookups.Add(LookupAsync(name, A, binding, cancellation));
-        if (ask6) lookups.Add(LookupAsync(name, Aaaa, binding, cancellation));
-        var results = await Task.WhenAll(lookups).ConfigureAwait(false);
+        // DNS 传输所用的地址族，与返回给规则、上游代理或隧道的目标地址族独立。
+        var lookup4 = LookupAsync(name, A, binding, cancellation);
+        var results = allowIpv6
+            ? await Task.WhenAll(lookup4, LookupAsync(name, Aaaa, binding, cancellation)).ConfigureAwait(false)
+            : [await lookup4.ConfigureAwait(false)];
         cancellation.ThrowIfCancellationRequested();
         var found = results.SelectMany(result => result.Addresses).Distinct().ToArray();
         if (found.Length != 0) return found;
@@ -283,7 +393,8 @@ internal static partial class NativeEgress
             {
                 if (!visited.Add(name)) throw InvalidDns();
                 var question = new DnsQuestion(name, type, Internet);
-                var response = await QueryDnsCoreAsync(BuildQuery(question), question, null, binding, deadline.Token)
+                var response = await QueryDnsCoreAsync(BuildQuery(question), question, null, binding,
+                    preferTcp: false, deadline.Token)
                     .ConfigureAwait(false);
                 int code = response[3] & 15;
                 if (code == 3) return ([], null);
@@ -297,7 +408,9 @@ internal static partial class NativeEgress
         }
         catch (Exception ex) when (ex is IOException or InvalidDataException or TimeoutException or SocketException)
         {
-            return ([], ex);
+            // 无法访问 DNS 服务器与服务器确认没有记录是不同的失败阶段。
+            return ([], ex is SocketException { SocketErrorCode: SocketError.HostNotFound or SocketError.NoData }
+                ? new IOException("物理 DNS 服务器不可达。", ex) : ex);
         }
         catch (OperationCanceledException) when (!cancellation.IsCancellationRequested)
         {
@@ -307,16 +420,20 @@ internal static partial class NativeEgress
 
     // originalServer 仅传 Router 已确认的非虚拟 DNS 目标；留空时使用启用前保存的物理 DNS。
     internal static Task<byte[]> QueryDnsAsync(
-        ReadOnlyMemory<byte> query, IPAddress originalServer, CancellationToken cancellation)
+        ReadOnlyMemory<byte> query, IPAddress originalServer, bool preferTcp, CancellationToken cancellation)
     {
         var binding = Volatile.Read(ref current) ?? throw new InvalidOperationException("物理出口策略尚未启用。");
-        if (originalServer != null && (!IsUnicast(originalServer) || InterfaceIndex(binding, originalServer.AddressFamily) == 0))
+        if (originalServer != null && (!IsUnicast(originalServer) ||
+            !binding.EgressInterfaces.Any(link => CanUseInterface(originalServer, link))))
             throw new ArgumentException("DNS 目标必须是物理出口可用的单播地址。", nameof(originalServer));
         if (query.Length > ushort.MaxValue) throw InvalidDns();
         var packet = query.ToArray();
         var question = ReadDnsQuestion(packet);
-        return QueryDnsCoreAsync(packet, question, originalServer, binding, cancellation);
+        return QueryDnsCoreAsync(packet, question, originalServer, binding, preferTcp, cancellation);
     }
+
+    internal static DnsAttempt? GetDnsAttempt(Exception error) =>
+        error.Data[dnsAttemptKey] is DnsAttempt attempt ? attempt : null;
 
     internal static DnsQuestion ReadDnsQuestion(ReadOnlySpan<byte> query)
     {
@@ -365,31 +482,43 @@ internal static partial class NativeEgress
     }
 
     static async Task<byte[]> QueryDnsCoreAsync(byte[] query, DnsQuestion question, IPAddress originalServer,
-        Binding binding, CancellationToken cancellation)
+        Binding binding, bool preferTcp, CancellationToken cancellation)
     {
         // 只对传输失败换服务器；NXDOMAIN、NODATA 等最终答案原样交还 Router。
-        var servers = originalServer != null ? [originalServer] : binding.Interface.DnsServers;
-        if (servers.Length == 0) throw new IOException("物理出口没有配置可用的 DNS 服务器。");
+        var servers = binding.Interface.DnsServers;
+        int serverCount = originalServer != null ? 1 : servers.Length;
+        if (serverCount == 0) throw new IOException("物理出口没有配置可用的 DNS 服务器。");
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
         budget.CancelAfter(TimeSpan.FromSeconds(8));
         Exception failure = null;
-        for (int i = 0; i < servers.Length; i++)
+        for (int i = 0; i < serverCount; i++)
         {
             try
             {
-                var endpoint = new IPEndPoint(WithInterfaceScope(servers[i], binding), DnsPort);
-                var response = await ExchangeDnsAsync(query, question, endpoint, binding, budget.Token).ConfigureAwait(false);
+                // 使用系统配置的 DNS 时保留其所属网卡；显式 DNS 目标仍按原地址选路。
+                PhysicalDnsServer? configured = originalServer == null ? servers[i] : null;
+                var endpoint = new IPEndPoint(configured?.Address ?? originalServer, DnsPort);
+                var response = await ExchangeDnsAsync(query, question, endpoint, binding, preferTcp, budget.Token,
+                    configured?.Link)
+                    .ConfigureAwait(false);
                 // SERVFAIL、NOTIMP、REFUSED 可尝试快照中下一台；最后一台仍返回它的真实状态码。
-                if (i == servers.Length - 1 || (response[3] & 15) is not (2 or 4 or 5)) return response;
+                if (i == serverCount - 1 || (response[3] & 15) is not (2 or 4 or 5)) return response;
                 failure = new IOException("物理 DNS 服务器未能完成查询。");
             }
             catch (Exception ex) when (ex is TimeoutException or IOException or InvalidDataException or SocketException)
             {
-                failure = ex is SocketException socketError ? new SocketException(socketError.ErrorCode) : ex;
+                failure = ex;
+                if (ex is SocketException socketError)
+                {
+                    failure = new SocketException(socketError.ErrorCode);
+                    failure.Data[dnsAttemptKey] = ex.Data[dnsAttemptKey];
+                }
             }
-            catch (OperationCanceledException) when (!cancellation.IsCancellationRequested)
+            catch (OperationCanceledException ex) when (!cancellation.IsCancellationRequested)
             {
-                throw new TimeoutException("物理 DNS 查询超过总时限。");
+                var timeout = new TimeoutException("物理 DNS 查询超过总时限。");
+                timeout.Data[dnsAttemptKey] = ex.Data[dnsAttemptKey];
+                throw timeout;
             }
         }
         cancellation.ThrowIfCancellationRequested();
@@ -397,21 +526,23 @@ internal static partial class NativeEgress
     }
 
     static async Task<byte[]> ExchangeDnsAsync(byte[] query, DnsQuestion question, IPEndPoint endpoint,
-        Binding binding, CancellationToken cancellation)
+        Binding binding, bool preferTcp, CancellationToken cancellation, PhysicalEgressInterface? dnsLink = null)
     {
         ushort originalId = Read16(query, 0);
         // 对外使用随机 ID，连通的 UDP 套接字同时约束源地址和端口。
         ushort id = (ushort)RandomNumberGenerator.GetInt32(ushort.MaxValue + 1);
         var wire = (byte[])query.Clone();
         Write16(wire, 0, id);
+        bool udpAttempt = !preferTcp && wire.Length <= MaxUdpDnsQuery;
+        long started = Stopwatch.GetTimestamp();
         try
         {
             byte[] response = null;
             using var attempt = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
-            attempt.CancelAfter(TimeSpan.FromSeconds(2));
-            if (wire.Length <= MaxUdpDnsQuery)
+            if (udpAttempt)
             {
-                using var udp = OpenPeerSocket(endpoint, SocketType.Dgram, binding, out var udpRegistration);
+                attempt.CancelAfter(TimeSpan.FromSeconds(2));
+                using var udp = OpenPeerSocket(ref endpoint, SocketType.Dgram, binding, out var udpRegistration, dnsLink);
                 using var ownedUdp = udpRegistration;
                 await udp.ConnectAsync(endpoint, attempt.Token).ConfigureAwait(false);
                 if (await udp.SendAsync(wire.AsMemory(), SocketFlags.None, attempt.Token).ConfigureAwait(false) != wire.Length)
@@ -431,8 +562,10 @@ internal static partial class NativeEgress
             }
             if (response == null)
             {
+                udpAttempt = false;
+                started = Stopwatch.GetTimestamp();
                 attempt.CancelAfter(TimeSpan.FromSeconds(2));
-                using var tcp = OpenPeerSocket(endpoint, SocketType.Stream, binding, out var tcpRegistration);
+                using var tcp = OpenPeerSocket(ref endpoint, SocketType.Stream, binding, out var tcpRegistration, dnsLink);
                 using var ownedTcp = tcpRegistration;
                 var frame = new byte[wire.Length + 2];
                 Write16(frame, 0, (ushort)wire.Length);
@@ -452,9 +585,20 @@ internal static partial class NativeEgress
             Write16(response, 0, originalId);
             return response;
         }
-        catch (OperationCanceledException) when (!cancellation.IsCancellationRequested)
+        catch (Exception error) when (error is OperationCanceledException or TimeoutException or
+            IOException or InvalidDataException or SocketException)
         {
-            throw new TimeoutException("物理 DNS 服务器响应超时。");
+            // 只携带实际失败的尝试，不把查询内容或异常文本写入日志。
+            var details = new DnsAttempt(endpoint, udpAttempt ? "UDP" : "TCP",
+                (long)Stopwatch.GetElapsedTime(started).TotalMilliseconds);
+            if (error is OperationCanceledException && !cancellation.IsCancellationRequested)
+            {
+                var timeout = new TimeoutException("物理 DNS 服务器响应超时。");
+                timeout.Data[dnsAttemptKey] = details;
+                throw timeout;
+            }
+            error.Data[dnsAttemptKey] = details;
+            throw;
         }
     }
 
@@ -580,17 +724,19 @@ internal static partial class NativeEgress
     static void Write16(Span<byte> packet, int offset, ushort value) => BinaryPrimitives.WriteUInt16BigEndian(packet[offset..], value);
     static InvalidDataException InvalidDns() => new("DNS 报文格式、大小或问题不符合协议。");
 
-    static Socket OpenPeerSocket(IPEndPoint peer, SocketType type, Binding binding, out OwnedSocketRegistration registration)
+    static Socket OpenPeerSocket(ref IPEndPoint peer, SocketType type, Binding binding,
+        out OwnedSocketRegistration registration, PhysicalEgressInterface? dnsLink = null)
     {
-        var socket = OpenSocket(peer.AddressFamily, type, binding);
         registration = null;
-        if (binding == null) return socket;
+        if (binding == null && dnsLink == null) return OpenSocket(peer.AddressFamily, type);
+        var (link, source) = SelectPeerRoute(peer.Address, binding, dnsLink, GetBestRoute2);
+        peer = new IPEndPoint(WithInterfaceScope(peer.Address, link.Index), peer.Port);
+        var socket = OpenSocket(peer.AddressFamily, type, link);
         try
         {
-            var source = peer.AddressFamily == AddressFamily.InterNetwork ? binding.Interface.Address4 : binding.Interface.Address6;
             socket.ExclusiveAddressUse = true;
-            socket.Bind(new IPEndPoint(WithInterfaceScope(source, binding), 0));
-            registration = RegisterBoundSocket(socket, peer, InterfaceIndex(binding, peer.AddressFamily));
+            socket.Bind(new IPEndPoint(WithInterfaceScope(source, link.Index), 0));
+            registration = RegisterBoundSocket(socket, peer, link.Index);
             return socket;
         }
         catch
@@ -599,6 +745,63 @@ internal static partial class NativeEgress
             throw;
         }
     }
+
+    delegate uint BestRouteLookup(IntPtr luid, uint index, IntPtr source, in SockaddrInet destination,
+        uint options, out RouteRow route, out SockaddrInet bestSource);
+
+    static (PhysicalEgressInterface Link, IPAddress Source) SelectPeerRoute(IPAddress destination, Binding binding,
+        PhysicalEgressInterface? dnsLink, BestRouteLookup lookup)
+    {
+        PhysicalEgressInterface best = default;
+        IPAddress source = null;
+        int prefixLength = -1;
+        ulong metric = 0;
+        bool hasInterface = false, ambiguous = false;
+        foreach (var link in binding.EgressInterfaces)
+        {
+            if ((dnsLink.HasValue && dnsLink.Value != link) || !CanUseInterface(destination, link)) continue;
+            hasInterface = true;
+            var scoped = WithInterfaceScope(destination, link.Index);
+            var target = SockaddrInet.From(scoped);
+            // 限定在已核验的物理接口，请 Windows 为此目标匹配路由和源地址。
+            uint status = lookup(IntPtr.Zero, (uint)link.Index, IntPtr.Zero, in target, 0,
+                out var route, out var bestSource);
+            // 接口移除后 GetBestRoute2 返回 ERROR_FILE_NOT_FOUND，其余候选仍可独立核验。
+            if (status is 2 or 50 or 1168 or 1231 or 1232) continue;
+            CheckWin32(status);
+            if (route.Luid != link.Luid || route.Index != (uint)link.Index ||
+                bestSource.Family != (ushort)destination.AddressFamily) continue;
+            var candidate = bestSource.ToAddress();
+            if (!CanUseRoute(destination, link, route.PrefixLength, candidate)) continue;
+
+            ulong candidateMetric = (ulong)route.Metric + link.Metric;
+            if (route.PrefixLength < prefixLength || route.PrefixLength == prefixLength && candidateMetric > metric)
+                continue;
+            if (route.PrefixLength == prefixLength && candidateMetric == metric)
+            {
+                ambiguous = true;
+                continue;
+            }
+            best = link;
+            source = candidate;
+            prefixLength = route.PrefixLength;
+            metric = candidateMetric;
+            ambiguous = false;
+        }
+        if (ambiguous) throw new IOException("目标存在同优先级的物理路由，无法安全选取网卡。");
+        if (source == null)
+            throw new SocketException((int)(hasInterface ? SocketError.NetworkUnreachable : SocketError.AddressFamilyNotSupported));
+        return (best, source);
+    }
+
+    static bool CanUseInterface(IPAddress destination, PhysicalEgressInterface link) =>
+        destination.AddressFamily == link.Family &&
+        (!destination.IsIPv6LinkLocal || destination.ScopeId == 0 || destination.ScopeId == link.Index);
+
+    static bool CanUseRoute(IPAddress destination, PhysicalEgressInterface link, int prefixLength, IPAddress source) =>
+        IsUnicast(source, allowLoopback: IPAddress.IsLoopback(destination)) &&
+        (prefixLength != 0 || link.AllowsDefaultRoute && !destination.IsIPv6LinkLocal) &&
+        source.IsIPv6LinkLocal == destination.IsIPv6LinkLocal;
 
     static OwnedSocketRegistration RegisterBoundSocket(Socket socket, IPEndPoint peer, int interfaceIndex)
     {
@@ -612,7 +815,7 @@ internal static partial class NativeEgress
             if (now >= pruneOwnedAt)
             {
                 foreach (var pair in ownedSockets)
-                    if (!pair.Value.IsOpen) ownedSockets.Remove(pair.Key);
+                    if (pair.Value.CanForget(now)) ownedSockets.Remove(pair.Key);
                 pruneOwnedAt = now + 5 * Stopwatch.Frequency;
             }
             if (ownedSockets.TryGetValue(key, out var previous))
@@ -633,17 +836,15 @@ internal static partial class NativeEgress
         address.AddressFamily == AddressFamily.InterNetworkV6 && address.ScopeId != 0
             ? new IPAddress(address.GetAddressBytes()) : address;
 
-    static Socket OpenSocket(AddressFamily family, SocketType type, Binding binding)
+    static Socket OpenSocket(AddressFamily family, SocketType type, PhysicalEgressInterface? link = null)
     {
         var socket = new Socket(family, type, type == SocketType.Stream ? ProtocolType.Tcp : ProtocolType.Udp);
-        if (binding == null) return socket;
+        if (link == null) return socket;
         bool bound = false;
         try
         {
-            int index = InterfaceIndex(binding, family);
-            if (index == 0) throw new SocketException((int)SocketError.AddressFamilyNotSupported);
-            ulong expected = family == AddressFamily.InterNetwork ? binding.Luid4 : binding.Luid6;
-            if (ConvertInterfaceIndexToLuid((uint)index, out ulong actual) != 0 || actual != expected)
+            int index = link.Value.Index;
+            if (ConvertInterfaceIndexToLuid((uint)index, out ulong actual) != 0 || actual != link.Value.Luid)
                 throw new IOException("已保存的物理网卡不可用，请停止隧道后重新读取出口。");
             // Winsock 的 IPv4 选项使用网络字节序，IPv6 选项使用主机字节序。
             bool ipv4 = family == AddressFamily.InterNetwork;
@@ -655,17 +856,8 @@ internal static partial class NativeEgress
         finally { if (!bound) socket.Dispose(); }
     }
 
-    static IPAddress WithInterfaceScope(IPAddress address, Binding binding)
-    {
-        if (binding == null || !address.IsIPv6LinkLocal) return address;
-        int index = binding.Interface.Index6;
-        if (address.ScopeId != 0 && address.ScopeId != index)
-            throw new ArgumentException("IPv6 链路本地地址的作用域与物理出口不一致。");
-        return address.ScopeId == index ? address : new IPAddress(address.GetAddressBytes(), index);
-    }
-
-    static int InterfaceIndex(Binding binding, AddressFamily family) =>
-        family == AddressFamily.InterNetwork ? binding.Interface.Index4 : binding.Interface.Index6;
+    static IPAddress WithInterfaceScope(IPAddress address, int index) =>
+        address.IsIPv6LinkLocal && address.ScopeId == 0 ? new IPAddress(address.GetAddressBytes(), index) : address;
 
     static bool IsUnicast(IPAddress address, bool allowLoopback = false)
     {
@@ -682,12 +874,11 @@ internal static partial class NativeEgress
         family == AddressFamily.InterNetwork ? adapter.Properties.GetIPv4Properties().Index : adapter.Properties.GetIPv6Properties().Index;
 
     [SupportedOSPlatform("windows")]
-    static IPAddress SourceAddress(Adapter adapter, AddressFamily family) => adapter.Properties.UnicastAddresses
+    static IPAddress DefaultSourceAddress(Adapter adapter, AddressFamily family) => adapter.Properties.UnicastAddresses
         .Where(item => item.Address.AddressFamily == family &&
             item.DuplicateAddressDetectionState is DuplicateAddressDetectionState.Preferred or DuplicateAddressDetectionState.Deprecated &&
-            IsUnicast(item.Address))
+            IsUnicast(item.Address) && !item.Address.IsIPv6LinkLocal)
         .OrderBy(item => item.DuplicateAddressDetectionState != DuplicateAddressDetectionState.Preferred)
-        .ThenBy(item => item.Address.IsIPv6LinkLocal)
         .Select(item => item.Address).FirstOrDefault();
 
     static Adapter DefaultAdapter(List<(AddressFamily Family, Adapter Adapter, ulong Metric)> defaults, AddressFamily family)
@@ -709,7 +900,8 @@ internal static partial class NativeEgress
         if (bits == prefixBytes.Length * 8)
             return adapter.Properties.UnicastAddresses.Any(item =>
                 item.Address.GetAddressBytes().AsSpan().SequenceEqual(prefixBytes) ||
-                (bits == 32 && IsBroadcast(item, prefixBytes)));
+                (bits == 32 && LocalTrafficPolicy.TryGetDirectedBroadcast(item.Address, item.PrefixLength, out var broadcast)
+                    && broadcast.Equals(prefix)));
         foreach (var item in adapter.Properties.UnicastAddresses)
         {
             if (item.Address.AddressFamily != prefix.AddressFamily || item.PrefixLength != bits) continue;
@@ -719,14 +911,6 @@ internal static partial class NativeEgress
                 return true;
         }
         return false;
-    }
-
-    static bool IsBroadcast(UnicastIPAddressInformation item, byte[] prefix)
-    {
-        if (item.Address.AddressFamily != AddressFamily.InterNetwork || item.PrefixLength >= 31) return false;
-        uint host = uint.MaxValue >> item.PrefixLength;
-        return (BinaryPrimitives.ReadUInt32BigEndian(item.Address.GetAddressBytes()) | host) ==
-            BinaryPrimitives.ReadUInt32BigEndian(prefix);
     }
 
     static ulong CaptureInterface(int index, IPAddress address, AddressFamily family)
@@ -750,6 +934,57 @@ internal static partial class NativeEgress
         return row;
     }
 
+    internal static ulong? FindPresentInterfaceLuid(Guid id, ulong knownLuid = 0)
+    {
+        ulong? mapped = MapInterfaceGuidToLuid(id);
+        if (mapped is ulong luid && HasInterfaceRow(luid)) return luid;
+        return knownLuid != 0 && knownLuid != mapped && HasInterfaceRow(knownLuid) ? knownLuid : null;
+    }
+
+    internal static ulong? MapInterfaceGuidToLuid(Guid id)
+    {
+        uint status = ConvertInterfaceGuidToLuid(in id, out ulong luid);
+        return ReadInterfaceMapping(status, luid);
+    }
+
+    static ulong? ReadInterfaceMapping(uint status, ulong luid)
+    {
+        // 标识转换可能仍命中已删除网卡，只用结果定位真实的接口记录。
+        if (status is 2 or 87 or 1168) return null;
+        CheckInterfaceQuery(status);
+        return luid;
+    }
+
+    static bool HasInterfaceRow(ulong luid)
+    {
+        var row = new InterfaceRow { Luid = luid };
+        uint status = GetIfEntry2(ref row);
+        if (status != 2)
+        {
+            CheckInterfaceQuery(status);
+            if (row.Type != NativeTunDevice.InterfaceType ||
+                row.OperStatus is not ((uint)OperationalStatus.Down or (uint)OperationalStatus.NotPresent))
+                return true;
+        }
+        // Wintun 的二层记录可能在设备移除后仍显示 Down。两族 IP 接口与 PnP 设备均须不存在。
+        return HasIpInterfaceRow(luid, AddressFamily.InterNetwork) || HasIpInterfaceRow(luid, AddressFamily.InterNetworkV6);
+    }
+
+    static bool HasIpInterfaceRow(ulong luid, AddressFamily family)
+    {
+        var row = new IpInterfaceRow { Luid = luid, Family = (ushort)family };
+        uint status = GetIpInterfaceEntry(ref row);
+        if (status is 2 or 1168) return false;
+        CheckInterfaceQuery(status);
+        return true;
+    }
+
+    static void CheckInterfaceQuery(uint status)
+    {
+        if (status != 0)
+            throw new System.ComponentModel.Win32Exception((int)status, $"无法核对 Windows 网络接口（错误 {status}）。");
+    }
+
     static void EnsureWindows()
     {
         if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException("物理出口绑定仅支持 Windows。");
@@ -770,6 +1005,24 @@ internal static partial class NativeEgress
         [FieldOffset(12)] uint v61;
         [FieldOffset(16)] uint v62;
         [FieldOffset(20)] uint v63;
+        [FieldOffset(24)] uint scope;
+
+        internal static SockaddrInet From(IPAddress address)
+        {
+            Span<byte> bytes = stackalloc byte[16];
+            address.TryWriteBytes(bytes, out int written);
+            return written == 4
+                ? new() { Family = (ushort)address.AddressFamily, v4 = BinaryPrimitives.ReadUInt32LittleEndian(bytes) }
+                : new()
+                {
+                    Family = (ushort)address.AddressFamily,
+                    v60 = BinaryPrimitives.ReadUInt32LittleEndian(bytes),
+                    v61 = BinaryPrimitives.ReadUInt32LittleEndian(bytes[4..]),
+                    v62 = BinaryPrimitives.ReadUInt32LittleEndian(bytes[8..]),
+                    v63 = BinaryPrimitives.ReadUInt32LittleEndian(bytes[12..]),
+                    scope = (uint)address.ScopeId
+                };
+        }
 
         internal IPAddress ToAddress()
         {
@@ -779,7 +1032,7 @@ internal static partial class NativeEgress
             BinaryPrimitives.WriteUInt32LittleEndian(bytes[4..], v61);
             BinaryPrimitives.WriteUInt32LittleEndian(bytes[8..], v62);
             BinaryPrimitives.WriteUInt32LittleEndian(bytes[12..], v63);
-            return new IPAddress(bytes);
+            return new IPAddress(bytes, scope);
         }
     }
 
@@ -793,7 +1046,18 @@ internal static partial class NativeEgress
         [FieldOffset(44)] internal SockaddrInet NextHop;
         [FieldOffset(76)] internal uint ValidLifetime;
         [FieldOffset(84)] internal uint Metric;
+        [FieldOffset(88)] internal uint Protocol;
         [FieldOffset(92)] internal byte Loopback;
+    }
+
+    [StructLayout(LayoutKind.Explicit, Size = 80)]
+    struct UnicastAddressRow
+    {
+        [FieldOffset(0)] internal SockaddrInet Address;
+        [FieldOffset(32)] internal ulong Luid;
+        [FieldOffset(52)] internal uint ValidLifetime;
+        [FieldOffset(60)] internal byte PrefixLength;
+        [FieldOffset(64)] internal DuplicateAddressDetectionState DadState;
     }
 
     [StructLayout(LayoutKind.Explicit, Size = 1352)]
@@ -819,6 +1083,13 @@ internal static partial class NativeEgress
     [DllImport("iphlpapi.dll", ExactSpelling = true)]
     static extern uint GetIpForwardTable2(ushort family, out IntPtr table);
     [DllImport("iphlpapi.dll", ExactSpelling = true)]
+    static extern uint GetIpForwardEntry2(ref RouteRow row);
+    [DllImport("iphlpapi.dll", ExactSpelling = true)]
+    static extern uint GetUnicastIpAddressTable(ushort family, out IntPtr table);
+    [DllImport("iphlpapi.dll", ExactSpelling = true)]
+    static extern uint GetBestRoute2(IntPtr luid, uint index, IntPtr source, in SockaddrInet destination,
+        uint options, out RouteRow route, out SockaddrInet bestSource);
+    [DllImport("iphlpapi.dll", ExactSpelling = true)]
     static extern void FreeMibTable(IntPtr memory);
     [DllImport("iphlpapi.dll", ExactSpelling = true)]
     static extern uint GetIfEntry2(ref InterfaceRow row);
@@ -826,4 +1097,6 @@ internal static partial class NativeEgress
     static extern uint GetIpInterfaceEntry(ref IpInterfaceRow row);
     [DllImport("iphlpapi.dll", ExactSpelling = true)]
     static extern uint ConvertInterfaceIndexToLuid(uint index, out ulong luid);
+    [DllImport("iphlpapi.dll", ExactSpelling = true)]
+    static extern uint ConvertInterfaceGuidToLuid(in Guid id, out ulong luid);
 }

@@ -2,6 +2,8 @@
 #include <tlhelp32.h>
 
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <string>
 
 namespace {
@@ -116,6 +118,18 @@ bool TestPortable(const wchar_t* executable) {
              "use a fresh build-stage bundle without an existing workspace")) {
     return false;
   }
+  // 本机 GUI 验收也显式选择 manual，不能依赖默认配置或伪造 CI 环境。
+  const auto test_workspace =
+      std::filesystem::path(directory) / L"bridge" / L"workspace";
+  std::filesystem::create_directory(test_workspace);
+  {
+    std::ofstream settings(test_workspace / L"workspace.json",
+                           std::ios::binary);
+    settings << R"({"Applications":{},"CaptureMode":"manual","AutomaticUpdate":false,"UniVpnAutoImport":false})";
+    if (!Check(static_cast<bool>(settings), "write an explicit manual workspace")) {
+      return false;
+    }
+  }
 
   Session session;
   const HDESK original = GetThreadDesktop(GetCurrentThreadId());
@@ -202,9 +216,15 @@ bool TestPortable(const wchar_t* executable) {
     return false;
   }
 
-  PostMessageW(query.window, WM_CLOSE, 0, 0);
-  if (!Check(WaitForSingleObject(session.process.hProcess, 15000) ==
-                 WAIT_OBJECT_0,
+  // 首帧可能早于首次宿主状态；退出被启动过程拒绝时，待状态就绪再请求。
+  const ULONGLONG close_deadline = GetTickCount64() + 15000;
+  do {
+    PostMessageW(query.window, WM_CLOSE, 0, 0);
+    if (WaitForSingleObject(session.process.hProcess, 250) == WAIT_OBJECT_0) {
+      break;
+    }
+  } while (GetTickCount64() < close_deadline);
+  if (!Check(WaitForSingleObject(session.process.hProcess, 0) == WAIT_OBJECT_0,
              "close the actual application through its normal exit flow")) {
     return false;
   }

@@ -13,22 +13,23 @@ namespace RoutingStudio;
 internal sealed record DesktopUpdateState(string status, string currentVersion, string latestVersion,
     bool automatic, long bytes, long total, string error, bool ready)
 {
-    public bool busy => status is "checking" or "downloading" or "preparing";
+    public bool busy => status is "checking" or "downloading" or "preparing" or "applying";
     public string message => status switch
     {
-        "ready" => "更新已校验；分流运行时等待手动重启更新。",
+        "ready" => "更新已校验，可以立即热更新，已有连接继续保持。",
         "current" => "当前版本不低于最新正式版。",
-        "preparing" => "正在核验运行文件或等待安全重启。",
+        "preparing" => "正在校验新版界面与核心，现有连接继续运行。",
+        "applying" => "正在切换新版界面与核心，已有连接继续保持。",
         _ => null
     };
 }
 
-internal sealed class DesktopUpdate : IAsyncDisposable
+internal sealed partial class DesktopUpdate : IAsyncDisposable
 {
     internal const string Repository = "jz-jz/routingstudio";
     private const long PackageLimit = 512L * 1024 * 1024;
     private readonly string application;
-    private readonly Version current;
+    private Version current;
     private CancellationTokenSource cancellation;
     private Task operation = Task.CompletedTask;
     private bool closing;
@@ -38,15 +39,60 @@ internal sealed class DesktopUpdate : IAsyncDisposable
     internal bool Busy => !operation.IsCompleted;
     internal bool Automatic => State.automatic;
     internal bool RecoveryBlocked => recoveryBlocked;
+    internal bool CanRecheckRecovery => recoveryBlocked && !Busy && !closing;
 
     internal DesktopUpdate(string applicationDirectory, string currentVersion, bool automatic)
     {
         application = UpdateFiles.RegularDirectory(applicationDirectory);
+        runtimeDirectory = RuntimeLayout.CurrentDirectory(application);
         current = ParseVersion(currentVersion.Split('+')[0]);
         State = new("idle", current.ToString(3), null, automatic, 0, 0, null, false);
     }
 
     internal void SetAutomatic(bool enabled) => State = State with { automatic = enabled };
+
+    internal Task RecheckRecoveryAsync()
+    {
+        if (!CanRecheckRecovery)
+            throw new InvalidDataException("当前没有需要重新核验的更新事务。");
+        cancellation?.Dispose();
+        cancellation = new();
+        operation = RecheckRecoveryCoreAsync(cancellation.Token);
+        return operation;
+    }
+
+    private async Task RecheckRecoveryCoreAsync(CancellationToken token)
+    {
+        string error = State.error;
+        State = State with { status = "checking", error = null };
+        try
+        {
+            RuntimeLayout.VerifyCurrentDirectory(application, runtimeDirectory);
+            if (abandonedHotDirectory != null)
+            {
+                if (abandonedHotProcess?.IsAlive == true)
+                    throw new InvalidDataException("新版候选界面仍未退出。");
+                if (Directory.Exists(abandonedHotDirectory))
+                    await Task.Run(() => UpdateFiles.Recycle(abandonedHotDirectory), token);
+                abandonedHotDirectory = null;
+                abandonedHotProcess = null;
+            }
+            recoveryBlocked = false;
+            await Task.Run(() => CleanupAbandonedAsync(), token).ConfigureAwait(false);
+            if (!recoveryBlocked) State = State with { status = "idle", error = null };
+            else State = State with { status = "error", error = error };
+        }
+        catch (Exception failure) when (failure is IOException or InvalidDataException or UnauthorizedAccessException or Win32Exception
+            or ArgumentException or TimeoutException or JsonException or InvalidOperationException or OperationCanceledException)
+        {
+            recoveryBlocked = true;
+            State = State with { status = "error", automatic = false, error = error };
+        }
+        finally
+        {
+            State = State with { ready = !recoveryBlocked && prepared != null };
+        }
+    }
 
     internal void Check(bool download = false)
     {
@@ -77,19 +123,22 @@ internal sealed class DesktopUpdate : IAsyncDisposable
                 State = State with { status = "current", latestVersion = null, ready = prepared != null };
                 return;
             }
-            State = State with { status = "available", latestVersion = release.Version.ToString(3), total = release.Size };
-            if (!download) return;
+            string releaseVersion = release.Version.ToString(3);
             if (prepared != null)
             {
                 var existing = UpdateFiles.ReadPlan(prepared);
-                if (existing.Version == release.Version.ToString(3))
+                if (existing.Version == releaseVersion)
                 {
-                    State = State with { status = "ready", ready = true };
+                    State = State with { status = "ready", latestVersion = releaseVersion, ready = true,
+                        bytes = release.Size, total = release.Size };
                     return;
                 }
-                await Task.Run(() => UpdateFiles.Recycle(prepared));
+                string stale = prepared;
                 prepared = null;
+                await Task.Run(() => UpdateFiles.Recycle(stale));
             }
+            State = State with { status = "available", latestVersion = releaseVersion, total = release.Size, ready = false };
+            if (!download) return;
             stage = UpdateFiles.NewStage(application);
             string msi = Path.Combine(stage, release.Name);
             State = State with { status = "downloading", ready = false };
@@ -120,6 +169,15 @@ internal sealed class DesktopUpdate : IAsyncDisposable
         {
             State = State with { status = "idle", error = "更新操作已取消，当前版本未变更。", ready = prepared != null };
         }
+        catch (InvalidDataException)
+        {
+            if (stage == null && prepared != null)
+            {
+                stage = prepared;
+                prepared = null;
+            }
+            State = State with { status = "error", error = "更新校验失败。请重新下载更新。", ready = false };
+        }
         catch (Exception error) when (error is HttpRequestException or IOException or UnauthorizedAccessException
             or JsonException or FormatException or Win32Exception or InvalidOperationException or ArgumentException or KeyNotFoundException)
         {
@@ -131,63 +189,9 @@ internal sealed class DesktopUpdate : IAsyncDisposable
             if (stage != null)
             {
                 try { await Task.Run(() => UpdateFiles.Recycle(stage)); }
-                catch (Exception error) when (error is IOException or UnauthorizedAccessException or Win32Exception)
+                catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException or Win32Exception)
                 { State = State with { error = "更新暂存未能回收，已保留供下次安全清理。" }; }
             }
-        }
-    }
-
-    // 仅在 UI 已保存选择且工作区 CloseAsync 确认网络恢复后调用。
-    internal void LaunchPrepared(int applicationProcessId)
-    {
-        if (Busy || prepared == null || !State.ready)
-            throw new InvalidDataException("请先下载并校验更新。");
-        var plan = UpdateFiles.ReadPlan(prepared);
-        UpdateFiles.VerifyPayload(plan);
-        using var app = Process.GetProcessById(applicationProcessId);
-        string executable = app.MainModule?.FileName;
-        if (!string.Equals(executable, Path.Combine(application, "RoutingStudio.exe"), StringComparison.OrdinalIgnoreCase))
-            throw new InvalidDataException("更新发起程序与当前工作台不一致。");
-        plan.ApplicationPid = app.Id;
-        plan.ApplicationStarted = app.StartTime.ToUniversalTime().Ticks;
-        plan.BridgePid = Environment.ProcessId;
-        plan.BridgeStarted = Process.GetCurrentProcess().StartTime.ToUniversalTime().Ticks;
-        plan.Installed = WindowsUpdatePackage.IsInstalled(application);
-        plan.Phase = "armed";
-        UpdateFiles.WritePlan(plan);
-        var start = new ProcessStartInfo(Path.Combine(prepared, "payload", "bridge", "RoutingBridge.exe"))
-        {
-            UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = prepared
-        };
-        start.ArgumentList.Add("--apply-update");
-        start.ArgumentList.Add(Path.Combine(prepared, "plan.json"));
-        using var helper = Process.Start(start) ?? throw new IOException("无法启动更新助手。");
-        try
-        {
-            long helperStarted = helper.StartTime.ToUniversalTime().Ticks;
-            var deadline = Stopwatch.StartNew();
-            while (deadline.Elapsed < TimeSpan.FromSeconds(5))
-            {
-                if (helper.HasExited) throw new IOException("更新助手在完成启动确认前已退出。");
-                if (HelperAcknowledged(UpdateFiles.ReadPlan(prepared), prepared, plan.Nonce, helper.Id, helperStarted))
-                {
-                    State = State with { status = "preparing" };
-                    prepared = null;
-                    return;
-                }
-                Thread.Sleep(50);
-            }
-            throw new IOException("更新助手未能在退出预算内确认启动。");
-        }
-        catch
-        {
-            // 父桥接和窗口仍在，助手尚无提交条件；只关闭本次创建的助手。
-            if (!helper.HasExited)
-            {
-                helper.Kill(true);
-                if (!helper.WaitForExit(2000)) throw new IOException("更新助手尚未退出，旧版未替换。");
-            }
-            throw;
         }
     }
 
@@ -213,7 +217,7 @@ internal sealed class DesktopUpdate : IAsyncDisposable
     internal async Task CompleteStartupAsync(CancellationToken cancellation = default)
     {
         try { await CompleteStartupCoreAsync(cancellation); }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException or Win32Exception
+        catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException or Win32Exception
             or ArgumentException or TimeoutException or JsonException or OperationCanceledException)
         {
             recoveryBlocked = true;
@@ -225,6 +229,7 @@ internal sealed class DesktopUpdate : IAsyncDisposable
     private async Task CompleteStartupCoreAsync(CancellationToken cancellation)
     {
         cancellation.ThrowIfCancellationRequested();
+        RuntimeLayout.VerifyCurrentDirectory(application, runtimeDirectory);
         string marker = Path.Combine(application, ".routingstudio-update.json");
         if (!File.Exists(marker)) { await CleanupAbandonedAsync(); return; }
         UpdateFiles.RegularFile(marker);
@@ -266,6 +271,7 @@ internal sealed class DesktopUpdate : IAsyncDisposable
 
     private async Task CleanupAbandonedAsync()
     {
+        await CleanupRetiredRuntimesAsync();
         if (!Directory.Exists(UpdateFiles.StagingRoot)) return;
         UpdateFiles.RegularDirectory(UpdateFiles.StagingRoot);
         string prefix = UpdateFiles.ApplicationId(application);

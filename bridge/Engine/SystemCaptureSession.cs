@@ -17,7 +17,7 @@ internal sealed class CaptureStartupException(CaptureStartupStage stage, Excepti
 {
     internal CaptureStartupStage Stage { get; } = stage;
 
-    private static string StageLabel(CaptureStartupStage value) => value switch
+    internal static string StageLabel(CaptureStartupStage value) => value switch
     {
         CaptureStartupStage.PhysicalInterface => "物理出口识别",
         CaptureStartupStage.RecoveryGuard => "网络恢复监护",
@@ -61,8 +61,8 @@ internal sealed class SystemCaptureSession : IAsyncDisposable
     private SystemProxyLease guardian;
     private Task disposal;
     private bool physicalActive;
-    private bool captureRecoveryUncertain;
     private volatile bool active;
+    internal NetworkRecoveryReport RecoveryReport { get; private set; }
 
     private SystemCaptureSession(ProxyEngine engine, UniVpnCoordinator accounts, UniVpnGateway[] gateways)
     {
@@ -83,7 +83,8 @@ internal sealed class SystemCaptureSession : IAsyncDisposable
     }
 
     internal static async Task<SystemCaptureSession> StartAsync(ProxyEngine engine, UniVpnCoordinator accounts,
-        UniVpnGateway[] gateways, string recoveryDirectory, CancellationToken cancellation)
+        UniVpnGateway[] gateways, string recoveryDirectory, CancellationToken cancellation,
+        IProgress<CaptureStartupStage> progress = null)
     {
         if (!NativeTunDevice.IsElevated)
             throw new UnauthorizedAccessException("系统分流需要 Windows 管理员授权，请重新以管理员身份打开 RoutingStudio。");
@@ -91,24 +92,37 @@ internal sealed class SystemCaptureSession : IAsyncDisposable
         var stage = CaptureStartupStage.PhysicalInterface;
         try
         {
+            progress?.Report(stage);
             cancellation.ThrowIfCancellationRequested();
             var physical = NativeEgress.ReadPhysicalInterface();
             NativeEgress.Activate(physical);
             session.physicalActive = true;
             stage = CaptureStartupStage.RecoveryGuard;
-            var guardian = await Task.Run(() => SystemProxyLease.Prepare(recoveryDirectory,
-                id => StartWatchdog(recoveryDirectory, id), cancellation), cancellation).ConfigureAwait(false);
+            progress?.Report(stage);
+            SystemProxyLease guardian;
+            try
+            {
+                guardian = await Task.Run(() => SystemProxyLease.Prepare(recoveryDirectory,
+                    id => StartWatchdog(recoveryDirectory, id), cancellation), cancellation).ConfigureAwait(false);
+            }
+            catch (SystemProxyLease.PreparationRecoveryException error)
+            {
+                session.guardian = error.Lease;
+                throw;
+            }
             session.guardian = guardian;
             string nativeDirectory = Path.Combine(AppContext.BaseDirectory, "native");
             string driver = Path.Combine(nativeDirectory, "wintun.dll");
             string divertDll = Path.Combine(nativeDirectory, "WinDivert.dll");
             NativeTunCapture capture;
             stage = CaptureStartupStage.TunDevice;
+            progress?.Report(stage);
             try
             {
                 capture = await NativeTunCapture.StartAsync(driver, engine, session.RouteRawAsync, cancellation, guardian,
                     openDivert: async (index, token) =>
                     {
+                        progress?.Report(CaptureStartupStage.PhysicalCapture);
                         try
                         {
                             return await NativeDivertDevice.StartAsync(divertDll, DivertDllSha256,
@@ -121,21 +135,24 @@ internal sealed class SystemCaptureSession : IAsyncDisposable
                     }, isOwnEgress: NativeEgress.MatchesOwnedOutbound)
                     .ConfigureAwait(false);
             }
-            catch (AggregateException)
+            catch (CaptureRollbackException error)
             {
-                // 捕获启动和底层清理均失败时，不撤销尚未确认已移除的 TUN 的出口保护。
-                session.captureRecoveryUncertain = true;
+                // 保留本次捕获句柄及真实清理结果，重试时重新核验，不能留下永久失败占位符。
+                session.capture = error.Capture;
                 throw;
             }
             session.capture = capture;
             stage = CaptureStartupStage.TunChallenge;
+            progress?.Report(stage);
             var health = await capture.ProbeHealthAsync(cancellation).ConfigureAwait(false);
             if (!health.Healthy) throw new IOException("系统流量接入未通过双向自检。");
             stage = CaptureStartupStage.PhysicalChallenge;
+            progress?.Report(stage);
             await capture.ProbePhysicalHealthAsync(physical, cancellation).ConfigureAwait(false);
             bool CaptureAlive() => !capture.Completion.IsCompleted && !engine.HasExited;
             if (!CaptureAlive()) throw new IOException("系统流量接入在启动完成前已中断。");
             stage = CaptureStartupStage.SystemProxy;
+            progress?.Report(stage);
             await Task.Run(() => guardian.Apply(engine.Endpoints.DefaultPort, cancellation, CaptureAlive), cancellation)
                 .ConfigureAwait(false);
             cancellation.ThrowIfCancellationRequested();
@@ -149,7 +166,8 @@ internal sealed class SystemCaptureSession : IAsyncDisposable
             try { await session.DisposeAsync().ConfigureAwait(false); }
             catch (Exception cleanup)
             {
-                throw new AggregateException("系统流量接入启动失败，且未能完整恢复。", diagnosed, cleanup);
+                throw new CaptureStartupRecoveryException(session, diagnosed, session.RecoveryReport ??
+                    new NetworkRecoveryReport([NetworkRecoveryDiagnostic.FromException(NetworkRecoveryStage.Capture, cleanup)], []));
             }
             if (ReferenceEquals(diagnosed, failure)) throw;
             throw diagnosed;
@@ -198,8 +216,15 @@ internal sealed class SystemCaptureSession : IAsyncDisposable
         }
         UniVpnSession session = await opening.ConfigureAwait(false);
         if (session == null)
-            throw new InvalidDataException(accounts.GetState(gateway).error ??
-                "所选 UniVPN 账号未连接，请在已保存账号中输入密码完成认证。");
+        {
+            cancellation.ThrowIfCancellationRequested();
+            UniVpnConnectionState state = accounts.GetState(gateway);
+            if (state.certificateIssue != null)
+                throw new UniVpnOutletUnavailableException(certificatePending: true);
+            if (state.error != null)
+                throw new InvalidDataException(state.error);
+            throw new UniVpnOutletUnavailableException(certificatePending: false);
+        }
 
         lock (lifecycle)
         {
@@ -290,7 +315,11 @@ internal sealed class SystemCaptureSession : IAsyncDisposable
         if (outlets.TryGetForcedSession(info, out UniVpnSession session) ||
             outlets.TryGetOriginalSession(info, out session))
         {
-            if (session != null) await SendUniVpnAsync(session, packet, cancellation).ConfigureAwait(false);
+            if (session != null)
+            {
+                await SendUniVpnAsync(session, packet, cancellation).ConfigureAwait(false);
+                engine.ObserveRawPacket(request, null, info.PayloadLength);
+            }
             return true;
         }
         // 普通 TCP 先交给透明监听器恢复域名并匹配规则，再以强制 socket 接入 UniVPN。
@@ -301,8 +330,17 @@ internal sealed class SystemCaptureSession : IAsyncDisposable
         if (!engine.IsUniVpn(decision)) return false;
         if (info.IpVersion != 4)
             throw new UniVpnIpv4TargetException("所选 UniVPN 通道仅支持 IPv4，不能承载原始 IPv6 数据报 [univpn_ipv6_unsupported]。");
-        (session, _) = await FindSessionAsync(decision, cancellation).ConfigureAwait(false);
+        try
+        {
+            (session, _) = await FindSessionAsync(decision, cancellation).ConfigureAwait(false);
+        }
+        catch (UniVpnOutletUnavailableException unavailable)
+        {
+            engine.RecordRawUniVpnUnavailable(request, decision, unavailable);
+            throw;
+        }
         await SendUniVpnAsync(session, packet, cancellation).ConfigureAwait(false);
+        engine.ObserveRawPacket(request, decision, info.PayloadLength);
         return true;
     }
 
@@ -311,6 +349,8 @@ internal sealed class SystemCaptureSession : IAsyncDisposable
         lock (lifecycle)
         {
             active = false;
+            // 立即标记捕获取消，再让后台做清理，避免核心先停而捕获仍提交新流。
+            capture?.BeginStop();
             return new ValueTask(disposal ??= Task.Run(DisposeCoreAsync));
         }
     }
@@ -320,15 +360,69 @@ internal sealed class SystemCaptureSession : IAsyncDisposable
         var cleanup = new NetworkCleanup();
         cleanup.Try(lifetime.Cancel);
         cleanup.Try(() => engine.UniVpnConnect = null);
+        // 先取消接入与所有会话，彼此独立的收尾同时进行；不等 VPN 退出后才停止捕获。
+        Task<bool> captureStop = capture == null ? Task.FromResult(true) :
+            cleanup.TryAsync(() => capture.DisposeAsync().AsTask());
+        Task<bool> accountsStop = cleanup.TryAsync(accounts.StopAsync);
+        Task<bool> outletsStop = cleanup.TryAsync(() => outlets.DisposeAsync().AsTask());
         cleanup.Try(() => guardian?.RestoreProxy());
-        await cleanup.TryAsync(accounts.StopAsync).ConfigureAwait(false);
-        await cleanup.TryAsync(() => outlets.DisposeAsync().AsTask()).ConfigureAwait(false);
-        bool tunStopped = capture == null ? !captureRecoveryUncertain :
-            await cleanup.TryAsync(() => capture.DisposeAsync().AsTask()).ConfigureAwait(false);
-        cleanup.Try(() => guardian?.Dispose());
-        if (physicalActive && tunStopped) cleanup.Try(NativeEgress.Deactivate);
+        await Task.WhenAll(captureStop, accountsStop, outletsStop).ConfigureAwait(false);
+        bool tunStopped = await captureStop.ConfigureAwait(false);
+        var pending = new List<NetworkRecoveryDiagnostic>();
+        var runtime = new List<NetworkRecoveryDiagnostic>();
+        if (capture?.CleanupReport is { } report) pending.AddRange(report.Pending);
+        else if (!tunStopped) pending.Add(new(NetworkRecoveryStage.Capture, "cleanup_unconfirmed"));
+        try
+        {
+            guardian?.Dispose();
+            if (guardian != null)
+                pending.RemoveAll(item => item.Stage is NetworkRecoveryStage.TunAdapter or NetworkRecoveryStage.SystemProxy
+                    or NetworkRecoveryStage.Firewall);
+        }
+        catch (NetworkRecoveryException error) { pending.AddRange(error.Report.Pending); }
+        if (physicalActive && pending.Count == 0)
+        {
+            cleanup.Try(NativeEgress.Deactivate);
+            physicalActive = false;
+        }
         cleanup.Try(lifetime.Dispose);
-        cleanup.ThrowIfFailed("系统流量接入未能完整恢复。");
+        foreach (var error in cleanup.Failures)
+            runtime.Add(NetworkRecoveryDiagnostic.FromException(NetworkRecoveryStage.Capture, error));
+        RecoveryReport = new(pending, runtime);
+        if (!RecoveryReport.Confirmed) throw new NetworkRecoveryException(RecoveryReport);
+    }
+
+    internal async Task<NetworkRecoveryReport> RetryRecoveryAsync()
+    {
+        if (disposal != null)
+        {
+            try { await disposal.ConfigureAwait(false); }
+            catch (Exception) { /* 原收尾结果已保存；只重试仍由租约认领的资源。 */ }
+        }
+        if (RecoveryReport == null)
+            return new([new(NetworkRecoveryStage.Capture, "cleanup_unconfirmed")], []);
+        // 不能复制上次的 Capture/WinDivert 失败结论；收尾结束后依据当前句柄重新判断。
+        var pending = RecoveryReport.Pending.ToList();
+        if (capture != null)
+        {
+            pending.RemoveAll(item => item.Stage is NetworkRecoveryStage.Capture or NetworkRecoveryStage.WinDivert);
+            pending.AddRange((await capture.RetryRecoveryAsync().ConfigureAwait(false)).Pending);
+        }
+        if (guardian != null)
+        {
+            pending.RemoveAll(item => item.Stage is
+                NetworkRecoveryStage.LeaseJournal or NetworkRecoveryStage.LeaseOwner or NetworkRecoveryStage.Watchdog or
+                NetworkRecoveryStage.SystemProxy or NetworkRecoveryStage.Firewall or NetworkRecoveryStage.TunAdapter);
+            // 互斥等待和设备核验可能阻塞，不能占用处理状态查询与用户操作的消息线程。
+            try { await Task.Run(guardian.Dispose).ConfigureAwait(false); }
+            catch (NetworkRecoveryException error) { pending.AddRange(error.Report.Pending); }
+        }
+        if (physicalActive && pending.Count == 0)
+        {
+            NativeEgress.Deactivate();
+            physicalActive = false;
+        }
+        return RecoveryReport = new(pending, RecoveryReport.RuntimeFaults);
     }
 }
 
@@ -336,11 +430,13 @@ internal sealed class SystemCaptureSession : IAsyncDisposable
 internal sealed class NetworkCleanup
 {
     private readonly List<Exception> failures = new();
-    internal bool Failed => failures.Count != 0;
+    internal bool Failed { get { lock (failures) return failures.Count != 0; } }
+    internal IReadOnlyList<Exception> Failures { get { lock (failures) return failures.ToArray(); } }
 
     internal void Add(Exception error)
     {
-        if (!failures.Contains(error)) failures.Add(error);
+        lock (failures)
+            if (!failures.Contains(error)) failures.Add(error);
     }
 
     internal void Try(Action action)
@@ -359,7 +455,7 @@ internal sealed class NetworkCleanup
         catch (Exception error) { Add(error); return false; }
     }
 
-    internal AggregateException ToException(string message) => new(message, failures);
+    internal AggregateException ToException(string message) => new(message, Failures);
 
     internal void ThrowIfFailed(string message)
     {

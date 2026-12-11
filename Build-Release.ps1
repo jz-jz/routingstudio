@@ -46,9 +46,9 @@ try {
     $packageDirectory = [IO.Directory]::CreateDirectory((Join-Path $stage 'release')).FullName
     & $Dotnet tool restore
     if ($LASTEXITCODE) { throw 'WiX tool restore failed.' }
-    & $Dotnet restore $project -r win-x64 --locked-mode -p:SelfContained=true @dotnetPaths @extraSource
+    & $Dotnet restore $project -r win-x64 --locked-mode -p:Configuration=Release -p:SelfContained=true -p:PublishReadyToRun=true @dotnetPaths @extraSource
     if ($LASTEXITCODE) { throw '.NET locked dependencies failed to restore.' }
-    & $Dotnet publish $project --no-restore -c Release -r win-x64 --self-contained -p:UseSharedCompilation=false -o $bridge @dotnetPaths
+    & $Dotnet publish $project --no-restore -c Release -r win-x64 --self-contained -p:PublishReadyToRun=true -p:UseSharedCompilation=false -o $bridge @dotnetPaths
     if ($LASTEXITCODE) { throw 'Bridge build failed.' }
 
     $export = @{

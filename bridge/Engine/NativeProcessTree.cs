@@ -18,6 +18,23 @@ internal static class NativeProcessTree
     private const int StatusProcessIsTerminating = unchecked((int)0xC000010A);
     private static readonly int BasicInformationSize = Marshal.SizeOf<ProcessBasicInformation>();
 
+    internal static string ParentImage(Process child)
+    {
+        int status = NtQueryInformationProcess(child.SafeHandle, 0, out ProcessBasicInformation info,
+            BasicInformationSize, out _);
+        if (status is StatusAccessDenied or StatusProcessIsTerminating || child.HasExited) return null;
+        if (status != 0)
+            throw new InvalidOperationException($"读取管道连接的父进程失败（NTSTATUS 0x{status:X8}）。");
+        try
+        {
+            using var parent = Process.GetProcessById(checked((int)info.ParentProcessId));
+            // 核对创建时间，排除父 PID 已被复用的情况。
+            return IsChildOf(child, parent) ? parent.MainModule?.FileName : null;
+        }
+        catch (ArgumentException) { return null; }
+        catch (Win32Exception error) when (error.NativeErrorCode is AccessDenied or InvalidParameter or NotFound) { return null; }
+    }
+
     internal static string[] Ancestors(int processId)
     {
         if (processId <= 0) return [];
@@ -83,6 +100,26 @@ internal static class NativeProcessTree
         }
         // 调用方持有父进程句柄；即使父进程已退出，也可排除其 PID 被复用的情况。
         return info.ParentProcessId == (nuint)parent.Id && created > parentCreated;
+    }
+
+    internal static bool TryReadLiveImage(int processId, out string path)
+    {
+        path = null;
+        // 查询可执行文件路径不需要读取提权进程的模块或内存。
+        using var process = OpenProcess(QueryAndSynchronize, false, checked((uint)processId));
+        if (process.IsInvalid)
+        {
+            int error = Marshal.GetLastPInvokeError();
+            if (error is InvalidParameter or NotFound) return true;
+            throw new Win32Exception(error);
+        }
+        var image = new StringBuilder(1024);
+        if (TryReadImage(process, image))
+        {
+            path = image.ToString();
+            return true;
+        }
+        return HasExited(process);
     }
 
     private static bool TryReadImage(SafeProcessHandle process, StringBuilder image)

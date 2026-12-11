@@ -17,10 +17,12 @@ if (!(Test-Path -LiteralPath (Join-Path ([Environment]::SystemDirectory) 'curl.e
 $testSources = @(
     'ClashYamlTest.cs'
     'DesktopUpdateTest.cs'
+    'DesktopHotUpdateTest.cs'
     'NativeIpPacketTest.cs'
     'NativeNatTableTest.cs'
     'NativeProcessTreeTest.cs'
     'NativeTunCaptureTest.cs'
+    'NativeDivertLifecycleTest.cs'
     'NativeEgressTest.cs'
     'NativeProxyListenerTest.cs'
     'NativeRoutingPlanTest.cs'
@@ -30,6 +32,13 @@ $testSources = @(
     'DesktopLifecycleTest.cs'
     'UniVpnCoordinatorTest.cs'
     'UniVpnPacketOutletTest.cs'
+    'DesktopRulePreferencesTest.cs'
+    'ConnectionTraceStoreTest.cs'
+    'LocalTrafficPolicyTest.cs'
+    'HotCoreTest.cs'
+    'WindowsCredentialStoreTest.cs'
+    'RuntimePipeLineReaderTest.cs'
+    'RuntimePipeLifecycleTest.cs'
 )
 
 $entrySource = @'
@@ -45,15 +54,21 @@ internal static class NativeTestEntry
     {
         if (args is [NativeProcessTreeTest.ChildArgument])
             return NativeProcessTreeTest.RunChild();
+        if (args is ["--runtime-exit-child"])
+            return RuntimePipeLifecycleTest.RunChild();
+        if (args is ["--hot-ui-child", var mode])
+            return DesktopUpdate.RunHotUiChild(mode);
 
         (string Suite, Type Type, string Method)[] suites =
         [
             (nameof(ClashYamlTest), typeof(ClashYamlTest), nameof(ClashYamlTest.Run)),
             (nameof(DesktopUpdateTest), typeof(DesktopUpdateTest), nameof(DesktopUpdateTest.Run)),
+            ("DesktopHotUpdateTest", typeof(DesktopUpdate), nameof(DesktopUpdate.AssertHotUiLifecycleAsync)),
             (nameof(NativeIpPacketTest), typeof(NativeIpPacketTest), nameof(NativeIpPacketTest.Run)),
             (nameof(NativeNatTableTest), typeof(NativeNatTableTest), nameof(NativeNatTableTest.Run)),
             (nameof(NativeProcessTreeTest), typeof(NativeProcessTreeTest), nameof(NativeProcessTreeTest.Run)),
             ("NativeTunCaptureTest", typeof(NativeTunCapture), nameof(NativeTunCapture.AssertCaptureInterfaceWriteContract)),
+            ("NativeDivertLifecycleTest", typeof(NativeDivertDevice), nameof(NativeDivertDevice.AssertRecoveryLifecycleAsync)),
             ("NativeEgressTest", typeof(NativeEgress), "Main"),
             (nameof(NativeProxyListenerTest), typeof(NativeProxyListenerTest), "Main"),
             (nameof(NativeRoutingPlanTest), typeof(NativeRoutingPlanTest), "Main"),
@@ -62,7 +77,14 @@ internal static class NativeTestEntry
             (nameof(UniVpnProtocolChecks), typeof(UniVpnProtocolChecks), nameof(UniVpnProtocolChecks.RunAsync)),
             (nameof(DesktopLifecycleTest), typeof(DesktopLifecycleTest), nameof(DesktopLifecycleTest.RunAsync)),
             (nameof(UniVpnCoordinatorTest), typeof(UniVpnCoordinatorTest), nameof(UniVpnCoordinatorTest.RunAsync)),
-            (nameof(UniVpnPacketOutletTest), typeof(UniVpnPacketOutletTest), nameof(UniVpnPacketOutletTest.Run))
+            (nameof(UniVpnPacketOutletTest), typeof(UniVpnPacketOutletTest), nameof(UniVpnPacketOutletTest.Run)),
+            (nameof(DesktopRulePreferencesTest), typeof(DesktopRulePreferencesTest), nameof(DesktopRulePreferencesTest.RunAsync)),
+            (nameof(ConnectionTraceStoreTest), typeof(ConnectionTraceStoreTest), nameof(ConnectionTraceStoreTest.Run)),
+            (nameof(LocalTrafficPolicyTest), typeof(LocalTrafficPolicyTest), nameof(LocalTrafficPolicyTest.Run)),
+            (nameof(HotCoreTest), typeof(HotCoreTest), nameof(HotCoreTest.RunAsync)),
+            (nameof(WindowsCredentialStoreTest), typeof(WindowsCredentialStoreTest), nameof(WindowsCredentialStoreTest.Run)),
+            (nameof(RuntimePipeLineReaderTest), typeof(RuntimePipeLineReaderTest), nameof(RuntimePipeLineReaderTest.RunAsync)),
+            (nameof(RuntimePipeLifecycleTest), typeof(RuntimePipeLifecycleTest), nameof(RuntimePipeLifecycleTest.RunAsync))
         ];
         int failures = 0;
         foreach (var suite in suites)

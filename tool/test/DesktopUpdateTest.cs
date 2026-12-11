@@ -1,3 +1,5 @@
+using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
 
@@ -78,11 +80,156 @@ internal static class DesktopUpdateTest
         acknowledgment.Phase = "awaiting-startup";
         Check(!DesktopUpdate.HelperAcknowledged(acknowledgment, "owned-stage", "owned-nonce", 123, 456), "父进程退出前不接受越阶段确认");
         VerifyConcurrentPlanSnapshots(Check, Reject);
+        VerifyRuntimePointerLayout(Check, Reject);
+        VerifyRuntimePointerRecovery(Check);
         Check(StartupRegistration.IsOwned("\"C:\\Apps\\RoutingStudio.exe\"", "\"C:\\Apps\\RoutingStudio.exe\""), "启动项核对完整命令");
         Check(!StartupRegistration.IsOwned("\"C:\\Other\\RoutingStudio.exe\"", "\"C:\\Apps\\RoutingStudio.exe\""), "不删除其他目录的启动项");
         Check(!StartupRegistration.IsOwned(1, "\"C:\\Apps\\RoutingStudio.exe\""), "不覆盖非字符串启动值");
         Check(StartupRegistration.ForApplication(AppContext.BaseDirectory) != null, "独立桥接和缺失主 EXE 时仍能解析所属启动项");
         return count;
+    }
+
+    private static void VerifyRuntimePointerLayout(Action<bool, string> check, Action<Action, string> reject)
+    {
+        const string candidate = "3.8.0-0123456789ABCDEF";
+        string application = Directory.CreateDirectory(Path.Combine(AppContext.BaseDirectory, "pointer-layout")).FullName;
+        string pointer = RuntimeLayout.Pointer(application);
+        string runtime = Path.GetDirectoryName(pointer)!;
+        string versions = Path.Combine(runtime, "versions");
+        string CreateVersion(string name)
+        {
+            string directory = Path.Combine(versions, name);
+            string bridge = Directory.CreateDirectory(Path.Combine(directory, "bridge")).FullName;
+            File.WriteAllBytes(Path.Combine(directory, "RoutingStudio.exe"), []);
+            File.WriteAllBytes(Path.Combine(bridge, "RoutingBridge.dll"), []);
+            return directory;
+        }
+
+        check(RuntimeLayout.CoreAssembly(application) == null, "没有受管目录时使用原版");
+        File.WriteAllText(runtime, "");
+        reject(() => RuntimeLayout.CoreAssembly(application), "受管目录被普通文件占用时拒绝回退");
+        File.Move(runtime, runtime + ".file");
+        Directory.CreateDirectory(runtime);
+        check(RuntimeLayout.CoreAssembly(application) == null, "受管目录存在但指针缺失时使用原版");
+        Directory.CreateDirectory(pointer);
+        reject(() => RuntimeLayout.CoreAssembly(application), "指针不能是目录");
+        Directory.Move(pointer, pointer + ".directory");
+
+        string current = CreateVersion(candidate);
+        string executable = Path.Combine(current, "RoutingStudio.exe");
+        string bridge = Path.Combine(current, "bridge");
+        string core = Path.Combine(bridge, "RoutingBridge.dll");
+        foreach (string invalid in new[] { "3.8-0123456789ABCDEF", "3..0-0123456789ABCDEF", "3.A.0-0123456789ABCDEF",
+            "3.8.0.1-0123456789ABCDEF", "３.8.0-0123456789ABCDEF", "3.8.0-0123456789ABCDE-" })
+        {
+            CreateVersion(invalid);
+            File.WriteAllText(pointer, invalid);
+            reject(() => RuntimeLayout.CoreAssembly(application), "即使目标目录存在也拒绝错误版本名 " + invalid);
+        }
+        foreach (string invalid in new[] { "", "\r\n", candidate.ToLowerInvariant(), candidate + "\nextra",
+            candidate + new string('\n', 83) })
+        {
+            File.WriteAllText(pointer, invalid);
+            reject(() => RuntimeLayout.CoreAssembly(application), "拒绝空指针、错误后缀、多行内容或超长指针");
+        }
+        File.WriteAllText(pointer, candidate, new UTF8Encoding(encoderShouldEmitUTF8Identifier: true));
+        reject(() => RuntimeLayout.CoreAssembly(application), "拒绝 UTF-8 BOM");
+        File.WriteAllText(pointer, candidate + "\r\n");
+        check(RuntimeLayout.CurrentDirectory(application) == current && RuntimeLayout.CoreAssembly(application) == core,
+            "从合法 ASCII 指针解析真实目录和入口");
+        RuntimeLayout.VerifyCurrentDirectory(application, current);
+        using (var locked = new FileStream(pointer, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            try { RuntimeLayout.CoreAssembly(application); throw new InvalidOperationException("锁定指针不得回退"); }
+            catch (IOException error) when ((error.HResult & 0xffff) == 32) { check(true, "显式报告指针的共享冲突"); }
+        }
+        if (OperatingSystem.IsWindows())
+        {
+            var pointerFile = new FileInfo(pointer);
+            var deniedAcl = pointerFile.GetAccessControl(AccessControlSections.Access);
+            byte[] originalAcl = deniedAcl.GetSecurityDescriptorBinaryForm();
+            var everyone = new SecurityIdentifier(WellKnownSidType.WorldSid, null);
+            deniedAcl.AddAccessRule(new FileSystemAccessRule(everyone, FileSystemRights.Read, AccessControlType.Deny));
+            try
+            {
+                pointerFile.SetAccessControl(deniedAcl);
+                bool readDenied = false;
+                try { using var probe = File.OpenRead(pointer); }
+                catch (UnauthorizedAccessException) { readDenied = true; }
+                if (readDenied)
+                {
+                    try { RuntimeLayout.CoreAssembly(application); throw new InvalidOperationException("无权读取的指针不得回退"); }
+                    catch (UnauthorizedAccessException) { check(true, "显式报告指针拒绝访问"); }
+                }
+                else Console.WriteLine("SKIP 指针 ACL 检查，测试文件的拒读规则未生效。");
+            }
+            finally
+            {
+                // 显式标记访问规则已变更，否则 SetAccessControl 不会写回原 ACL。
+                var restoredAcl = new FileSecurity();
+                restoredAcl.SetSecurityDescriptorBinaryForm(originalAcl, AccessControlSections.Access);
+                pointerFile.SetAccessControl(restoredAcl);
+            }
+            check(RuntimeLayout.CoreAssembly(application) == core, "还原 ACL 后同一个指针重新可读");
+        }
+
+        File.Move(core, core + ".file");
+        reject(() => RuntimeLayout.CoreAssembly(application), "核心入口缺失时拒绝回退");
+        Directory.CreateDirectory(core);
+        reject(() => RuntimeLayout.VerifyCurrentDirectory(application, current), "核心入口不能是目录");
+        Directory.Move(core, core + ".directory");
+        File.Move(core + ".file", core);
+        File.Move(executable, executable + ".file");
+        Directory.CreateDirectory(executable);
+        reject(() => RuntimeLayout.CoreAssembly(application), "界面入口不能是目录");
+        Directory.Move(executable, executable + ".directory");
+        File.Move(executable + ".file", executable);
+        Directory.Move(bridge, bridge + ".directory");
+        File.WriteAllText(bridge, "");
+        reject(() => RuntimeLayout.CoreAssembly(application), "桥接受管目录不能是普通文件");
+        File.Move(bridge, bridge + ".file");
+        Directory.Move(bridge + ".directory", bridge);
+        Directory.Move(versions, versions + ".directory");
+        File.WriteAllText(versions, "");
+        reject(() => RuntimeLayout.CoreAssembly(application), "版本受管目录不能是普通文件");
+        File.Move(versions, versions + ".file");
+        Directory.Move(versions + ".directory", versions);
+
+        File.Move(pointer, pointer + ".file");
+        try { File.CreateSymbolicLink(pointer, pointer + ".file"); }
+        catch (IOException error) when ((error.HResult & 0xffff) == 1314)
+        {
+            Console.WriteLine("SKIP 指针链接检查，当前用户没有创建符号链接的权限。");
+            return;
+        }
+        reject(() => RuntimeLayout.CurrentDirectory(application), "拒绝指向普通文件的指针链接");
+        File.Move(pointer + ".file", pointer + ".moved");
+        reject(() => RuntimeLayout.CurrentDirectory(application), "悬空指针链接不得回退");
+
+        Directory.Move(runtime, runtime + ".moved");
+        Directory.CreateSymbolicLink(runtime, runtime + ".missing");
+        reject(() => RuntimeLayout.CurrentDirectory(application), "受管目录是悬空链接时不得回退");
+    }
+
+    private static void VerifyRuntimePointerRecovery(Action<bool, string> check)
+    {
+        string application = Directory.CreateDirectory(Path.Combine(AppContext.BaseDirectory, "runtime-pointer")).FullName;
+        var updates = new DesktopUpdate(application, "3.7.0", true);
+        try
+        {
+            const string candidate = "3.8.0-0123456789ABCDEF";
+            string pointer = RuntimeLayout.Pointer(application);
+            Directory.CreateDirectory(Path.Combine(application, ".runtime", "versions", candidate));
+            WorkspaceSettings.WriteText(pointer, candidate);
+            updates.CompleteStartupAsync().GetAwaiter().GetResult();
+            check(updates.RecoveryBlocked && !updates.Automatic, "运行过程中出现指向另一版本的指针应阻止后续更新");
+            updates.RecheckRecoveryAsync().GetAwaiter().GetResult();
+            check(updates.RecoveryBlocked && updates.State.status == "error", "即使没有遗留暂存，实际指针错误也不得解除恢复阻塞");
+            UpdateFiles.Recycle(pointer);
+            updates.RecheckRecoveryAsync().GetAwaiter().GetResult();
+            check(!updates.RecoveryBlocked && updates.State.status == "idle", "运行版本和指针一致后可以解除恢复阻塞");
+        }
+        finally { updates.DisposeAsync().AsTask().GetAwaiter().GetResult(); }
     }
 
     private static void VerifyConcurrentPlanSnapshots(Action<bool, string> check, Action<Action, string> reject)

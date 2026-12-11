@@ -15,14 +15,103 @@ internal static class NativeProxyListenerTest
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(35));
         var token = timeout.Token;
         await CurlHttpAsync(token);
+        await ApplicationLocalHopAsync(token);
         await CurlIpv6ProcessAsync(token);
+        await ConnectIpv6WithoutHostPortAsync(token);
         await ChunkedHttpAsync(token);
         await ReloadAndHalfCloseAsync(token);
         await SocksAsync(token);
         await ResetDirectionAsync(token);
+        VerifyNormalCloseClassification();
+        await PreserveFirstRelayFailureAsync(token);
         await RejectAndDisposeAsync(token);
         await DisposeDuringRelayAsync(token);
         Console.WriteLine("PASS: HTTP, SOCKS5, process attribution, byte counts, half-close, drain and cancellation.");
+    }
+
+    static void VerifyNormalCloseClassification()
+    {
+        foreach (string code in new[] { "client_read_reset", "client_read_eof", "client_write_reset" })
+            Check(ProxyEngine.IsNormalClientCloseCode(code), "client close classified as normal: " + code);
+        foreach (string code in new[] { "handshake_eof", "handshake_reset", "handshake_cancelled" })
+            Check(ProxyEngine.IsNormalPreHandshakeCloseCode(code), "pre-handshake close classified as normal: " + code);
+        Check(ProxyEngine.IsNormalShutdownProblem("连接超时或已取消", true) &&
+            !ProxyEngine.IsNormalShutdownProblem("连接超时或已取消", false),
+            "only stop-triggered cancellation is treated as normal shutdown");
+        Check(ProxyEngine.IsNormalClientCloseProblem("来源应用已关闭连接 [client_write_reset]") &&
+            ProxyEngine.IsNormalClientCloseProblem("来源应用已断开，无法回传数据 [client_write_reset]") &&
+            ProxyEngine.IsNormalClientCloseProblem("来源侧 TCP 连接已重置 [client_read_reset]") &&
+            !ProxyEngine.IsNormalClientCloseProblem("Windows 已中止 TCP 连接 [client_read_aborted]") &&
+            !ProxyEngine.IsNormalClientCloseProblem("上游重置连接 [upstream_read_reset]"),
+            "current and legacy client close wording stay out of warnings");
+        Check(NativeProxyListener.FailureCode(new IOException("本机中止",
+            new SocketException((int)SocketError.ConnectionAborted))) == "transport_aborted" &&
+            NativeProxyListener.FailureCode(new SocketException((int)SocketError.ConnectionReset)) == "transport_reset",
+            "a local Winsock abort is distinct from a peer reset");
+        using var engine = new ProxyEngine(new ProxyEndpoints(18080, 0, new Dictionary<string, int>()));
+        Task stopping = engine.StopProcessAsync();
+        Check(engine.IsStopping, "停止请求必须在异步入口首次执行前立即可见");
+        stopping.GetAwaiter().GetResult();
+        Console.WriteLine("PASS: client close wording, pre-handshake EOF and shutdown cancellation classification.");
+    }
+
+    static async Task ApplicationLocalHopAsync(CancellationToken token)
+    {
+        using var local = NewServer();
+        using var curl = StartCurl("--noproxy", "", "--proxy", $"http://127.0.0.1:{Port(local)}",
+            "http://route-diagnostic.invalid/");
+        try
+        {
+            using var accepted = await local.AcceptTcpClientAsync(token);
+            await ReadHeaderAsync(accepted.GetStream(), token);
+            var hops = NativeProxyListener.ReadApplicationLocalHops("curl.exe");
+            Check(hops.Any(hop => hop.endpoint == $"127.0.0.1:{Port(local)}" &&
+                hop.process == Path.GetFileName(Environment.ProcessPath) && hop.managed && hop.connections == 1),
+                "诊断必须用两端真实元组核对应用到本机中转的连接归属");
+            Check(NativeProxyListener.ReadApplicationLocalHops("no-such-routing-application.exe").Length == 0,
+                "不能把其他应用的回环连接归给被诊断应用");
+            var all = NativeProxyListener.ReadApplicationLocalHops(
+                new[] { "curl.exe", "no-such-routing-application.exe" });
+            Check(all["curl.exe"].Any(hop => hop.endpoint == $"127.0.0.1:{Port(local)}") &&
+                all["no-such-routing-application.exe"].Length == 0, "一次真实连接快照分别核对所有应用");
+            Check(!NativeProxyListener.ReadApplicationLocalHops(Path.GetFileName(Environment.ProcessPath))
+                .Any(hop => hop.process == "curl.exe"),
+                "本机服务接受连接的一端不能误报为主动使用客户端代理");
+            await accepted.GetStream().WriteAsync(Ok, token);
+            await curl.WaitForExitAsync(token);
+            Check(curl.ExitCode == 0, "只读诊断不能中断真实连接");
+        }
+        finally { if (!curl.HasExited) curl.Kill(); }
+        Console.WriteLine("PASS: actual curl local-hop diagnosis, exact reverse tuple and no connection mutation.");
+    }
+
+    static async Task ConnectIpv6WithoutHostPortAsync(CancellationToken token)
+    {
+        using var origin = new TcpListener(IPAddress.IPv6Loopback, 0);
+        origin.Start();
+        int port = ((IPEndPoint)origin.LocalEndpoint).Port;
+        using var proxy = new Fixture(async (request, ct) =>
+        {
+            Check(request.Host == "::1" && request.Port == port && request.FlowId != Guid.Empty,
+                "IPv6 CONNECT keeps its target, port and flow identity");
+            return new NetworkStream(await NativeEgress.ConnectAsync("::1", port, true, ct), ownsSocket: true);
+        });
+        using var client = await OpenAsync(proxy.Port, token);
+        var wire = client.GetStream();
+        await SendAsync(wire, $"CONNECT [::1]:{port} HTTP/1.1\r\nHost: [::1]\r\n\r\n", token);
+        Check((await ReadHeaderAsync(wire, token)).StartsWith("HTTP/1.1 200", StringComparison.Ordinal),
+            "CONNECT Host without port inherits the CONNECT authority port");
+        using var peer = await origin.AcceptTcpClientAsync(token);
+        await SendAsync(wire, "ipv6", token);
+        Check(await ReadTextAsync(peer.GetStream(), 4, token) == "ipv6", "actual IPv6 origin receives payload");
+        await SendAsync(peer.GetStream(), "back", token);
+        Check(await ReadTextAsync(wire, 4, token) == "back", "actual IPv6 origin returns payload");
+        using var wrong = await OpenAsync(proxy.Port, token);
+        await SendAsync(wrong.GetStream(), $"CONNECT [::1]:{port} HTTP/1.1\r\nHost: [::2]\r\n\r\n", token);
+        Check((await ReadHeaderAsync(wrong.GetStream(), token)).StartsWith("HTTP/1.1 400", StringComparison.Ordinal),
+            "different IPv6 Host remains rejected");
+        Check(proxy.Requests.Count == 1, "mismatching Host must not open an upstream");
+        Console.WriteLine("PASS: actual IPv6 CONNECT with omitted Host port, duplex bytes and mismatch rejection.");
     }
 
     static async Task CurlHttpAsync(CancellationToken token)
@@ -246,7 +335,12 @@ internal static class NativeProxyListenerTest
 
     static async Task ResetDirectionAsync(CancellationToken token)
     {
-        foreach (bool resetClient in new[] { false, true })
+        foreach (var (resetClient, upstreamEndsFirst, expected) in new[]
+        {
+            (false, false, "upstream_read_reset"),
+            (true, false, "client_read_reset"),
+            (true, true, "upstream_eof_then_client_reset")
+        })
         {
             using var origin = NewServer();
             using var proxy = new Fixture((_, ct) => DialAsync(Port(origin), ct));
@@ -261,15 +355,46 @@ internal static class NativeProxyListenerTest
             Check(await ReadTextAsync(wire, banner.Length, token) == banner, "SSH banner forwarded before reset");
             await SendAsync(wire, banner, token);
             Check(await ReadTextAsync(upstream, banner.Length, token) == banner, "SSH client banner forwarded before reset");
-            // 完成双向传输后用真实 RST 结束指定一端，不能把两种故障都写成上传中断。
+            if (upstreamEndsFirst)
+            {
+                peer.Client.Shutdown(SocketShutdown.Send);
+                Check(await wire.ReadAsync(new byte[1].AsMemory(), token) == 0, "upstream EOF forwarded before client reset");
+            }
+            // 完成双向传输后用真实 RST 结束指定一端。
             var reset = resetClient ? client : peer;
             reset.Client.LingerState = new LingerOption(true, 0);
             reset.Client.Close(0);
             await proxy.DrainAsync(token);
-            string expected = resetClient ? "client_read_reset" : "upstream_read_reset";
             Check(proxy.Closed.Single().Problem == expected, "RST classified as " + expected);
         }
-        Console.WriteLine("PASS: real SSH banner relay and distinct client/upstream TCP reset diagnostics");
+        Console.WriteLine("PASS: SSH banner relay, TCP reset direction, and upstream EOF before client reset");
+    }
+
+    static async Task PreserveFirstRelayFailureAsync(CancellationToken token)
+    {
+        var clientRead = new TaskCompletionSource<int>();
+        using var client = new RelayReadStream(cancellation =>
+        {
+            // 取消回调内同步完成读取，让两侧故障都能被收尾代码观察到。
+            cancellation.Register(() => clientRead.SetException(
+                new IOException("Test client reset", new SocketException((int)SocketError.ConnectionReset))));
+            return new ValueTask<int>(clientRead.Task);
+        });
+        using var upstream = new RelayReadStream(_ => ValueTask.FromException<int>(new IOException("Test upstream read failure")));
+
+        try
+        {
+            await NativeProxyListener.RelayStreamAsync(client, upstream, (_, _) => { }, token);
+            throw new InvalidOperationException("relay unexpectedly succeeded");
+        }
+        catch (IOException error)
+        {
+            Check(clientRead.Task.IsFaulted && !token.IsCancellationRequested,
+                "relay cancellation triggers the secondary client reset");
+            string code = NativeProxyListener.FailureCode(error);
+            Check(code == "upstream_read_io", "upstream read failure must survive secondary client reset, got " + code);
+        }
+        Console.WriteLine("PASS: the first upstream failure survives a secondary client reset during cancellation");
     }
 
     static async Task RejectAndDisposeAsync(CancellationToken token)
@@ -398,6 +523,12 @@ internal static class NativeProxyListenerTest
     static void Check(bool condition, string message)
     {
         if (!condition) throw new InvalidOperationException(message);
+    }
+
+    sealed class RelayReadStream(Func<CancellationToken, ValueTask<int>> read) : MemoryStream
+    {
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) =>
+            read(cancellationToken);
     }
 
     sealed class Fixture : IDisposable

@@ -258,22 +258,19 @@ internal static partial class NativeEgress
         finally { FreeMibTable(table); }
     }
 
-    [DllImport("iphlpapi.dll", ExactSpelling = true, CharSet = CharSet.Unicode)]
-    private static extern uint ConvertInterfaceAliasToLuid(string alias, out ulong luid);
-
-    [DllImport("iphlpapi.dll", ExactSpelling = true)]
-    private static extern uint ConvertInterfaceGuidToLuid(in Guid guid, out ulong luid);
-
-    internal static bool TestCaptureAdapterPresent(Guid id = default) =>
-        (id != Guid.Empty && InterfacePresent(ConvertInterfaceGuidToLuid(in id, out _))) ||
-        InterfacePresent(ConvertInterfaceAliasToLuid("RoutingStudio", out _));
-
-    private static bool InterfacePresent(uint status) => status switch
+    internal static string TestDescribeCaptureAdapter(Guid id)
     {
-        0 => true,
-        2 or 87 or 1168 => false,
-        _ => throw new IOException($"无法核对 Capture 网卡是否残留（状态 {status}）。")
-    };
+        uint guidStatus = ConvertInterfaceGuidToLuid(in id, out ulong luid);
+        if (guidStatus != 0) return $"guidStatus={guidStatus}";
+        var row = new InterfaceRow { Luid = luid };
+        uint layerStatus = GetIfEntry2(ref row);
+        var v4 = new IpInterfaceRow { Luid = luid, Family = (ushort)AddressFamily.InterNetwork };
+        uint v4Status = GetIpInterfaceEntry(ref v4);
+        var v6 = new IpInterfaceRow { Luid = luid, Family = (ushort)AddressFamily.InterNetworkV6 };
+        uint v6Status = GetIpInterfaceEntry(ref v6);
+        return $"luid={luid} layerStatus={layerStatus} layerIndex={row.Index} layerType={row.Type} " +
+            $"operStatus={row.OperStatus} v4Status={v4Status} v6Status={v6Status}";
+    }
 }
 
 internal sealed partial class NativeTunCapture
@@ -282,6 +279,11 @@ internal sealed partial class NativeTunCapture
     internal bool TestObservedNatTcp(IPEndPoint source, IPEndPoint destination) =>
         flows.TryGetValue(new NativeNatFlow(ProtocolType.Tcp, source.Address, checked((ushort)source.Port),
             destination.Address, checked((ushort)destination.Port)), out var state) && state.Path == PathKind.Nat;
+
+    internal bool TestObservedSshNat(IPAddress destination, int port) =>
+        flows.Any(pair => pair.Key.Protocol == ProtocolType.Tcp &&
+            pair.Key.DestinationAddress.Equals(destination) && pair.Key.DestinationPort == port &&
+            pair.Value.Path == PathKind.Nat);
 
     internal bool TestObservedUdp(IPEndPoint source, IPEndPoint destination, int? physicalIndex)
     {
@@ -298,7 +300,7 @@ internal sealed class NativeTestEntry
 {
     private static readonly IPAddress Target4 = IPAddress.Parse("198.51.100.83");
     private static readonly IPAddress Target6 = IPAddress.Parse("2001:db8::83");
-    private const int TcpPort = 47281, UdpPort = 47282, StunPort = 19302;
+    private const int TcpPort = 47281, UdpPort = 47282, SshPort = 47283, StunPort = 19302;
     private const string ConnectHost = "capture-site.test";
     private const int ConnectPort = 8443;
     private const uint StunCookie = 0x2112A442;
@@ -340,7 +342,7 @@ internal sealed class NativeTestEntry
             return 0;
         }
         if (args is not [string dll, "--windivert-probe", string divertDll, string divertDllSha256,
-            string divertDriverSha256, "--allow-network-changes"])
+            string divertDriverSha256, "--allow-network-changes", string sshFixture, string powershell])
             throw new ArgumentException("缺少 Capture DLL、WinDivert 锁定参数或显式授权参数。");
 
         Console.WriteLine("RUN WinDivert 官方驱动可用性：保持默认防护，Open(false) 后关闭");
@@ -350,13 +352,61 @@ internal sealed class NativeTestEntry
         Console.WriteLine("PASS WinDivert 驱动可加载且探针句柄已关闭；此项不验收流量转发");
         await VerifyProxyLeaseAsync();
         var failures = new List<Exception>();
-        try { await new NativeTestEntry().RunAsync(dll, divertDll, divertDllSha256, divertDriverSha256); }
+        try { await VerifyCaptureRestartAsync(dll, divertDll, divertDllSha256, divertDriverSha256); }
+        catch (Exception error) { failures.Add(error); }
+        try { await new NativeTestEntry().RunAsync(dll, divertDll, divertDllSha256, divertDriverSha256, sshFixture, powershell); }
         catch (Exception error) { failures.Add(error); }
         try { await VerifyCaptureCrashAsync(dll, divertDll, divertDllSha256, divertDriverSha256); }
         catch (Exception error) { failures.Add(error); }
         if (failures.Count != 0) throw new AggregateException("Windows Capture CI 验收失败。", failures);
         Console.WriteLine("PASS Windows Capture 全部验收");
         return 0;
+    }
+
+    private static async Task VerifyCaptureRestartAsync(string dll, string divertDll, string dllHash, string driverHash)
+    {
+        Console.WriteLine("RUN 同一进程真实 TUN 连续启停与资源复核");
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(90));
+        string before = SystemProxyLease.CaptureTestFingerprint();
+        for (int round = 1; round <= 3; round++)
+        {
+            if (CaptureAdapter() != null || ProductFirewallRules() != 0)
+                throw new IOException("连续启动前仍有本产品网卡或防火墙规则。");
+            var elapsed = Stopwatch.StartNew();
+            var physical = NativeEgress.ReadPhysicalInterface();
+            NativeEgress.Activate(physical);
+            try
+            {
+                int[] ports = ProxyEngine.AvailablePorts(2, new HashSet<int>());
+                using var engine = new ProxyEngine(new ProxyEndpoints(ports[0], ports[1], new Dictionary<string, int>()));
+                await engine.SubmitAsync("""{"rules":["MATCH,DIRECT"]}""", validate: false, deadline.Token);
+                int watchdogPid = 0;
+                using var guardian = SystemProxyLease.Prepare(NormalLease,
+                    id => StartWatchdog(NormalLease, id, out watchdogPid), deadline.Token);
+                using var watchdog = OpenWatchdogObserver(watchdogPid);
+                await using (var owned = await NativeTunCapture.StartAsync(dll, engine,
+                    (_, _, _) => Task.FromResult(false), deadline.Token, guardian,
+                    openDivert: (index, token) => NativeDivertDevice.StartAsync(divertDll, dllHash, driverHash, index, token),
+                    isOwnEgress: NativeEgress.MatchesOwnedOutbound))
+                {
+                    if (!(await owned.ProbeHealthAsync(deadline.Token)).Healthy)
+                        throw new IOException("连续启动的 TUN 双向挑战失败。");
+                    await owned.ProbePhysicalHealthAsync(physical, deadline.Token);
+                    guardian.Apply(engine.Endpoints.DefaultPort, deadline.Token, () => !owned.Completion.IsCompleted);
+                    AssertLeaseApplied(NormalLease, before, Environment.ProcessId);
+                    guardian.RestoreProxy();
+                    // 与生产关闭顺序一致，先取消接入，再并行等待接入和核心收尾。
+                    var captureStop = owned.DisposeAsync().AsTask();
+                    await Task.WhenAll(captureStop, engine.StopProcessAsync()).WaitAsync(deadline.Token);
+                }
+                guardian.Dispose();
+                await AssertLeaseRestoredAsync(NormalLease, before, watchdog);
+                if (CaptureAdapter() != null || ProductFirewallRules() != 0)
+                    throw new IOException("连续停止后仍有本产品网卡或防火墙规则。");
+                Console.WriteLine($"PASS TUN 启停第 {round}/3 轮，{elapsed.ElapsedMilliseconds} ms；系统代理、网卡与防火墙均复核");
+            }
+            finally { NativeEgress.Deactivate(); }
+        }
     }
 
     private static async Task RunCaptureChildAsync(string dll, string divertDll, string divertDllSha256,
@@ -410,7 +460,7 @@ internal sealed class NativeTestEntry
         string divertDriverSha256)
     {
         Console.WriteLine("RUN 带 guardian 的真实 Capture 崩溃回收");
-        if (NativeEgress.TestCaptureAdapterPresent() || CaptureAdapter() != null || ProductFirewallRules() != 0)
+        if (CaptureAdapter() != null || ProductFirewallRules() != 0)
             throw new IOException("已有产品网卡或规则，拒绝启动新的崩溃测试。");
         string before = SystemProxyLease.CaptureTestFingerprint();
         var start = Self("--capture-child", dll, divertDll, divertDllSha256, divertDriverSha256, "--allow-network-changes");
@@ -439,7 +489,7 @@ internal sealed class NativeTestEntry
             AssertLeaseApplied(CaptureCrashLease, before, child.Id);
             registered = SystemProxyLease.TestRegisteredFirewallRules(CaptureCrashLease, child.Id);
             names = registered.Select(rule => rule.Name).ToArray();
-            if (!NativeEgress.TestCaptureAdapterPresent(adapter) || !NativeEgress.TestHasRoutes(index) ||
+            if (!SystemProxyLease.IsTunAdapterPresent(adapter) || !NativeEgress.TestHasRoutes(index) ||
                 ProductFirewallRules() != 4 || names.Distinct(StringComparer.OrdinalIgnoreCase).Count() != 4 ||
                 names.Any(name => ObserveFirewall(name)?.Fingerprint.Enabled != true))
                 throw new IOException("崩溃前未观测到本次 adapter、routes 和四条已登记的活动规则。");
@@ -528,11 +578,11 @@ internal sealed class NativeTestEntry
         long start = Stopwatch.GetTimestamp();
         do
         {
-            bool adapterRemains = NativeEgress.TestCaptureAdapterPresent(adapter) || CaptureAdapter() != null;
+            bool adapterRemains = SystemProxyLease.IsTunAdapterPresent(adapter) || CaptureAdapter() != null;
             bool routesRemain = NativeEgress.TestHasRoutes(index);
             if (!adapterRemains && !routesRemain) return;
             if (Stopwatch.GetElapsedTime(start) >= TimeSpan.FromSeconds(20))
-                throw new IOException($"Capture 崩溃回收超时：网卡残留={adapterRemains}，路由残留={routesRemain}。");
+                throw new IOException($"Capture 回收超时：网卡残留={adapterRemains}，路由残留={routesRemain}。");
             await Task.Delay(250);
         } while (true);
     }
@@ -648,9 +698,10 @@ internal sealed class NativeTestEntry
         { throw new TimeoutException("系统代理未恢复原指纹或加密恢复记录未清空。", error); }
     }
 
-    private async Task RunAsync(string dll, string divertDll, string divertDllSha256, string divertDriverSha256)
+    private async Task RunAsync(string dll, string divertDll, string divertDllSha256, string divertDriverSha256,
+        string sshFixture, string powershell)
     {
-        using var time = new CancellationTokenSource(TimeSpan.FromSeconds(90));
+        using var time = new CancellationTokenSource(TimeSpan.FromMinutes(6));
         using var echoDatagrams = udpEcho;
         CancellationToken token = time.Token;
         if (CaptureAdapter() != null || ProductFirewallRules() != 0)
@@ -662,6 +713,7 @@ internal sealed class NativeTestEntry
         var physical = NativeEgress.ReadPhysicalInterface();
         if (physical.Address4 == null)
             throw new InvalidOperationException("runner 没有可显式绑定的物理 IPv4 地址。");
+        CaptureSshFixture ssh = null;
         // 物理出口启用后不允许拨号到回环地址；仍由本机回显端接收生产出站连接。
         using var echoConnections = tcpEcho = new TcpListener(physical.Address4, 0);
         IPAddress[] stunAddresses;
@@ -675,12 +727,14 @@ internal sealed class NativeTestEntry
         string before = SystemProxyLease.CaptureTestFingerprint();
         var errors = new List<Exception>();
         int index = 0;
+        Guid adapterIdentity = Guid.Empty;
         bool physicalActive = false;
         try
         {
+            ssh = await CaptureSshFixture.StartAsync(sshFixture, powershell, physical.Address4, token);
             tcpEcho.Start();
             int echoPort = ((IPEndPoint)tcpEcho.LocalEndpoint).Port;
-            var ports = ProxyEngine.AvailablePorts(2, new HashSet<int> { echoPort, TcpPort, UdpPort });
+            var ports = ProxyEngine.AvailablePorts(2, new HashSet<int> { echoPort, TcpPort, UdpPort, SshPort, ssh.ProxyPort });
             using var engine = new ProxyEngine(new ProxyEndpoints(ports[0], ports[1], new Dictionary<string, int>()));
             try
             {
@@ -689,31 +743,61 @@ internal sealed class NativeTestEntry
                 string parentRule = $"AND,((PROCESS-NAME,{Path.GetFileName(Environment.ProcessPath)})," +
                     $"(DOMAIN,{ConnectHost}),(DST-PORT,{ConnectPort}))";
                 string stunRule = $"AND,((NETWORK,udp),(IP-CIDR,{stun.Address}/32,no-resolve),(DST-PORT,{StunPort}))";
+                string sshRule = $"AND,((PROCESS-NAME,ssh.exe),(IP-CIDR,{Target4}/32,no-resolve),(DST-PORT,{SshPort}))";
+                var ancestors = NativeProcessTree.Ancestors(Environment.ProcessId);
+                var runnerControl = new[] { "Runner.Worker.exe", "Runner.Listener.exe" }
+                    .Where(name => ancestors.Contains(name, StringComparer.OrdinalIgnoreCase))
+                    .ToHashSet(StringComparer.OrdinalIgnoreCase);
+                if (runnerControl.Count == 0)
+                    throw new IOException("未核验到本次 GitHub runner 的控制进程祖先。");
+                var rules = new JsonArray(parentRule + ",ci-connect", processRule + ",ci-curl", stunRule + ",DIRECT",
+                    sshRule + ",ci-ssh", $"IP-CIDR,{Target4}/32,ci-echo", $"IP-CIDR6,{Target6}/128,ci-echo");
+                foreach (string name in runnerControl)
+                    rules.Add($"AND,((PROCESS-NAME,{name}),(NETWORK,tcp),(DST-PORT,443)),DIRECT");
+                rules.Add("MATCH,REJECT");
+                Console.WriteLine($"[CI CONTROL] Verified runner HTTPS owners: {string.Join(", ", runnerControl)}");
                 var plan = new JsonObject
                 {
                     ["proxies"] = new JsonArray(EchoProxy("ci-echo", physical.Address4, echoPort),
                         EchoProxy("ci-curl", physical.Address4, echoPort),
-                        EchoProxy("ci-connect", physical.Address4, echoPort)),
-                    ["rules"] = new JsonArray(parentRule + ",ci-connect", processRule + ",ci-curl", stunRule + ",DIRECT",
-                        $"IP-CIDR,{Target4}/32,ci-echo", $"IP-CIDR6,{Target6}/128,ci-echo", "MATCH,REJECT")
+                        EchoProxy("ci-connect", physical.Address4, echoPort),
+                        EchoProxy("ci-ssh", physical.Address4, ssh.ProxyPort)),
+                    ["rules"] = rules
                 };
                 await engine.SubmitAsync(plan.ToJsonString(), validate: false, token);
                 // 代理租约已单独恢复；公网 HTTPS 由生产物理出口直连，无需添加分流规则。
                 NativeEgress.Activate(physical);
                 physicalActive = true;
                 var ownedHttps = new ConcurrentDictionary<NativeNatFlow, byte>();
-                capture = await NativeTunCapture.StartAsync(dll, engine, RouteRawAsync, token,
+                var abortFlow = new TaskCompletionSource<NativeNatFlow>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var socketClosed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                var resetMatched = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                capture = await NativeTunCapture.StartAsync(dll, engine, (packet, request, ct) =>
+                    {
+                        // PROCESS-NAME 也会匹配祖先；测试子进程不得继承 runner 控制出口。
+                        for (int i = 0; i < request.ProcessAncestors.Length; i++)
+                            if (runnerControl.Contains(request.ProcessAncestors[i]))
+                                request.ProcessAncestors[i] = "";
+                        return RouteRawAsync(packet, request, ct);
+                    }, token,
                     openDivert: (tunIndex, ct) => NativeDivertDevice.StartAsync(divertDll, divertDllSha256,
                         divertDriverSha256, tunIndex, ct),
-                    isOwnEgress: (flow, interfaceIndex, capturedAt) =>
+                    isOwnEgress: packet =>
                     {
-                        bool owned = NativeEgress.MatchesOwnedOutbound(flow, interfaceIndex, capturedAt);
+                        var flow = packet.Metadata.OriginalFlow;
+                        bool abort = (packet.Info.TcpFlags & NativeTcpFlags.Rst) != 0 &&
+                            abortFlow.Task.IsCompletedSuccessfully && abortFlow.Task.Result == flow;
+                        // 确保测试观察的是套接字已经关闭后才处理的物理 RST。
+                        if (abort && !socketClosed.Task.Wait(TimeSpan.FromSeconds(3))) return false;
+                        bool owned = NativeEgress.MatchesOwnedOutbound(packet);
+                        if (abort) resetMatched.TrySetResult(owned);
                         if (owned && flow.Protocol == ProtocolType.Tcp && flow.DestinationPort == 443)
                             ownedHttps.TryAdd(flow, 0);
                         return owned;
                     });
                 index = capture.InterfaceIndex;
                 var adapter = CaptureAdapter() ?? throw new IOException("启动后未观察到产品网卡。");
+                adapterIdentity = Guid.Parse(adapter.Id);
                 var properties = adapter.GetIPProperties();
                 var v4 = properties.GetIPv4Properties();
                 var v6 = properties.GetIPv6Properties();
@@ -730,12 +814,56 @@ internal sealed class NativeTestEntry
                 await capture.ProbePhysicalHealthAsync(physical, token);
                 Console.WriteLine("PASS Capture 内置物理 TCP/UDP 随机挑战");
                 await VerifyOwnedHttpsAsync(ownedHttps, token);
+                using (var abort = await NativeEgress.ConnectAsync("api.ipify.org", 443, false, token))
+                {
+                    var source = (IPEndPoint)abort.LocalEndPoint;
+                    var destination = (IPEndPoint)abort.RemoteEndPoint;
+                    abortFlow.SetResult(new(ProtocolType.Tcp, source.Address, (ushort)source.Port,
+                        destination.Address, (ushort)destination.Port));
+                    var beforeAbort = capture.GetStats();
+                    abort.Close(0);
+                    socketClosed.SetResult();
+                    if (!await resetMatched.Task.WaitAsync(TimeSpan.FromSeconds(8), token))
+                        throw new IOException("已关闭自有套接字的物理 RST 丢失出口归属。");
+                    for (int i = 0; i < 40 && capture.GetStats().DivertPassedPackets == beforeAbort.DivertPassedPackets; i++)
+                        await Task.Delay(50, token);
+                    var after = capture.GetStats();
+                    if (after.DivertPassedPackets == beforeAbort.DivertPassedPackets ||
+                        after.DivertInjectionDrops != beforeAbort.DivertInjectionDrops)
+                        throw new IOException("已关闭自有套接字的物理 RST 未通过 WinDivert 回送。");
+                    Console.WriteLine("PASS WinDivert 自有 TCP 套接字关闭后的物理 RST");
+                }
                 await ExerciseAsync("IPv4", Target4, capture.Address4, v4.Mtu, token);
                 await ExerciseAsync("IPv6", Target6, capture.Address6, v6.Mtu, token);
                 await VerifyCurlAsync(engine, processRule, "ci-curl", token);
                 await VerifyCurlAsync(engine, processRule, "ci-curl", token, absoluteOrigin: true);
                 await VerifyStunAsync(engine, stun, stunRule, token);
                 await ExerciseAsync("绑定物理 IPv4", Target4, physical.Address4, v4.Mtu, token, physicalIndex: physical.Index4);
+                var beforeSsh = capture.GetStats();
+                await ssh.RunAsync(async ct =>
+                {
+                    // 已认证的 SSH 进入空闲后重载规则，原连接必须继续使用已建立的出口。
+                    var changed = (JsonObject)plan.DeepClone();
+                    changed["rules"].AsArray().Insert(0, sshRule + ",REJECT");
+                    await engine.ReloadAsync(changed.ToJsonString(), engine.Endpoints, ct, token);
+                    var next = await engine.SelectPacketAsync(new(Target4.ToString(), SshPort, "ssh.exe", 0, Target4),
+                        udp: false, ct);
+                    if (next.Outlet != "REJECT")
+                        throw new IOException("SSH 空闲期间提交的新规则没有对新连接生效。");
+                    Console.WriteLine("PASS SSH 空闲期间新规则已生效，原会话继续验收");
+                }, token);
+                await engine.ReloadAsync(plan.ToJsonString(), engine.Endpoints, token, token);
+                var afterSsh = capture.GetStats();
+                if (!capture.TestObservedSshNat(Target4, SshPort) ||
+                    afterSsh.NatOutboundPackets <= beforeSsh.NatOutboundPackets ||
+                    afterSsh.NatReplyPackets <= beforeSsh.NatReplyPackets)
+                    throw new IOException("真实 SSH 虽已结束，但未证实本次 TUN/NAT 双向路径。");
+                AssertRuleRecord(engine, $"{Target4}:{SshPort}", "tcp", sshRule, "ci-ssh");
+                Console.WriteLine("PASS 真实 OpenSSH 经 TUN/NAT：90 秒无保活、随机挑战、双向各 1 MiB SHA256、EOF、进程选路和捕获回注");
+                Console.WriteLine("RUN 真实捕获 TCP 空闲 40 秒后继续双向传输，不启用保活");
+                await ProbeTcpAsync(Target4, physical.Address4, 127, token, TimeSpan.FromSeconds(40));
+                await ProbeTcpAsync(Target6, capture.Address6, 127, token, TimeSpan.FromSeconds(40));
+                Console.WriteLine("PASS 绑定物理 IPv4 与 TUN IPv6 长连接空闲超过 32 秒后仍能完整收发和半关闭");
                 await VerifyVirtualDnsAsync(engine, plan, token);
                 await VerifyCurlAsync(engine, parentRule, "ci-connect", token, throughLegacyProxy: true);
                 await VerifyCurlAsync(engine, parentRule, "ci-connect", token, throughLegacyProxy: true, socksProxy: true);
@@ -759,7 +887,7 @@ internal sealed class NativeTestEntry
                     catch (Exception cleanup)
                     {
                         errors.Add(cleanup);
-                        ReportAdapter("正常停止失败", index);
+                        ReportAdapter("正常停止失败", index, adapterIdentity);
                     }
                 }
             }
@@ -770,6 +898,7 @@ internal sealed class NativeTestEntry
             try
             {
                 // 网卡身份消失意味着它不再持有接口地址或 DNS；单独核对路由及规则。
+                if (index != 0) await AssertCaptureGoneAsync(adapterIdentity, index);
                 if (CaptureAdapter() != null || NativeEgress.TestHasRoutes(index) || ProductFirewallRules() != 0)
                     throw new IOException("停止后仍有本次 Capture 创建的网卡、路由或入站规则。");
                 if (physicalActive && (capture == null || capture.Completion.IsCompleted))
@@ -782,6 +911,11 @@ internal sealed class NativeTestEntry
                 errors.Add(cleanup);
                 ReportAdapter("正常停止回收检查", index);
             }
+            if (ssh != null)
+            {
+                try { await ssh.DisposeAsync(); }
+                catch (Exception cleanup) { errors.Add(cleanup); }
+            }
         }
         if (errors.Count != 0)
             throw new AggregateException("真实 Capture 验证或回收失败。", errors);
@@ -790,6 +924,144 @@ internal sealed class NativeTestEntry
 
     private static JsonObject EchoProxy(string name, IPAddress address, int port) =>
         new() { ["name"] = name, ["type"] = "http", ["server"] = address.ToString(), ["port"] = port };
+
+    private sealed class CaptureSshFixture : IAsyncDisposable
+    {
+        private readonly Process process;
+        private readonly Task<string> diagnostics;
+        private bool probeFailed;
+        internal int ProxyPort { get; private set; }
+
+        private CaptureSshFixture(Process process)
+        {
+            this.process = process;
+            diagnostics = process.StandardError.ReadToEndAsync();
+        }
+
+        internal static async Task<CaptureSshFixture> StartAsync(string script, string powershell, IPAddress physical,
+            CancellationToken token)
+        {
+            var start = new ProcessStartInfo(powershell)
+            {
+                UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true,
+                RedirectStandardOutput = true, RedirectStandardError = true
+            };
+            foreach (string argument in new[] { "-NoProfile", "-NonInteractive", "-File", script,
+                "-PhysicalAddress", physical.ToString(), "-SyntheticHost", Target4.ToString(),
+                "-SyntheticPort", SshPort.ToString() }) start.ArgumentList.Add(argument);
+            var fixture = new CaptureSshFixture(Process.Start(start) ?? throw new IOException("SSH 验收服务未启动。"));
+            try
+            {
+                using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+                deadline.CancelAfter(TimeSpan.FromSeconds(90));
+                string line = await fixture.process.StandardOutput.ReadLineAsync(deadline.Token);
+                if (line?.Split(' ') is not ["SSH_FIXTURE_READY", var port] ||
+                    !int.TryParse(port, out int value) || value is < 1 or > 65535)
+                {
+                    string phase = line != null && System.Text.RegularExpressions.Regex.IsMatch(line,
+                        @"\ASSH_FIXTURE_FAILURE [A-Za-z0-9_-]+ [A-Za-z0-9_.]+\z") ? " " + line : "";
+                    throw new IOException("SSH 验收服务未返回有效准备结果。" + phase);
+                }
+                fixture.ProxyPort = value;
+                return fixture;
+            }
+            catch (Exception failure)
+            {
+                try { await fixture.DisposeAsync(); }
+                catch (Exception cleanup) { throw new AggregateException("SSH 验收准备及收尾均未完成。", failure, cleanup); }
+                throw;
+            }
+        }
+
+        internal async Task RunAsync(Func<CancellationToken, Task> onIdle, CancellationToken token)
+        {
+            string phase = "Control", code = "RunFailed";
+            Console.WriteLine($"[SSH_CAPTURE_RUN_BEGIN] {DateTimeOffset.UtcNow:O}");
+            try
+            {
+                await process.StandardInput.WriteLineAsync("RUN");
+                using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+                deadline.CancelAfter(TimeSpan.FromSeconds(150));
+                string line = await process.StandardOutput.ReadLineAsync(deadline.Token);
+                bool idleReported = line == "SSH_FIXTURE_IDLE";
+                if (idleReported)
+                {
+                    phase = "IdleRuleReload";
+                    code = "IdleRuleReloadFailed";
+                    await onIdle(deadline.Token);
+                    line = await process.StandardOutput.ReadLineAsync(deadline.Token);
+                }
+                const string prefix = "SSH_FIXTURE_RESULT ";
+                if (line == null || !line.StartsWith(prefix, StringComparison.Ordinal))
+                {
+                    code = "MissingResult";
+                    throw new IOException("SSH 验收服务未返回连续性结果。");
+                }
+                phase = "Result";
+                code = "InvalidResult";
+                using var document = JsonDocument.Parse(line[prefix.Length..]);
+                var result = document.RootElement;
+                bool clientVerified = result.GetProperty("ProbeSuccess").GetBoolean();
+                string relayClosure = ReadResultLabel(result, "RelayClosure", "Invalid");
+                if (clientVerified)
+                    Console.WriteLine($"[SSH_CLIENT_VERIFIED] IdleSeconds={result.GetProperty("ObservedIdleSeconds").GetDouble():F3} " +
+                        $"Challenge={result.GetProperty("ChallengeVerified").GetBoolean()} " +
+                        $"UploadBytes={result.GetProperty("UploadBytesVerified").GetInt32()} " +
+                        $"DownloadBytes={result.GetProperty("DownloadBytesVerified").GetInt32()} " +
+                        $"EOF={result.GetProperty("EofVerified").GetBoolean()} ExitCode={result.GetProperty("ExitCode").GetInt32()} " +
+                        $"RelayClosure={relayClosure}");
+                phase = ReadResultLabel(result, "Phase", "Unknown");
+                code = ReadResultLabel(result, "ErrorCode", "InvalidResult");
+                probeFailed = !result.GetProperty("Success").GetBoolean();
+                bool reverseVerified = result.TryGetProperty("ReverseForwardVerified", out var verified) &&
+                    verified.GetBoolean();
+                bool reverseReleased = result.TryGetProperty("ReverseForwardReleased", out var released) &&
+                    released.GetBoolean();
+                if (!idleReported || probeFailed || !clientVerified ||
+                    relayClosure is not ("Complete" or "ServerResetAfterSshComplete") ||
+                    !reverseVerified || !reverseReleased ||
+                    result.GetProperty("ObservedIdleSeconds").GetDouble() < 90 ||
+                    !result.GetProperty("ChallengeVerified").GetBoolean() ||
+                    result.GetProperty("UploadBytesVerified").GetInt32() != 1048576 ||
+                    result.GetProperty("DownloadBytesVerified").GetInt32() != 1048576 ||
+                    !result.GetProperty("EofVerified").GetBoolean() || result.GetProperty("ExitCode").GetInt32() != 0)
+                    throw new IOException("真实 OpenSSH 经 TUN 的空闲、数据校验、反向转发或退出结果未通过：" + phase + "/" + code);
+                Console.WriteLine("PASS SSH 反向转发：空闲后双向随机挑战，退出后原端口释放");
+                code = "None";
+            }
+            catch (OperationCanceledException)
+            {
+                code = token.IsCancellationRequested ? "CaptureCancelled" : "ResultTimeout";
+                throw;
+            }
+            finally { Console.WriteLine($"[SSH_CAPTURE_RUN_END] {DateTimeOffset.UtcNow:O} Phase={phase} ErrorCode={code}"); }
+        }
+
+        private static string ReadResultLabel(JsonElement result, string field, string fallback) =>
+            result.TryGetProperty(field, out var value) && value.ValueKind == JsonValueKind.String &&
+            value.GetString() is string text &&
+            System.Text.RegularExpressions.Regex.IsMatch(text, @"\A[A-Za-z][A-Za-z0-9]{0,47}\z") ? text : fallback;
+
+        public async ValueTask DisposeAsync()
+        {
+            try
+            {
+                if (!process.HasExited)
+                {
+                    await process.StandardInput.WriteLineAsync("STOP");
+                    process.StandardInput.Close();
+                    try { await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(8)); }
+                    catch (TimeoutException) { process.Kill(entireProcessTree: true); await process.WaitForExitAsync(); }
+                }
+                string cleanupDiagnostic = await diagnostics;
+                // 协议中的 1 也表示已报告的探测失败；清理失败会另写 stderr。
+                if (process.ExitCode != 0 &&
+                    !(process.ExitCode == 1 && probeFailed && cleanupDiagnostic.Length == 0))
+                    throw new IOException("SSH 验收服务未正常收尾，退出码 " + process.ExitCode + "。");
+            }
+            finally { process.Dispose(); }
+        }
+    }
 
     private static bool IsPublicIpv4(IPAddress address)
     {
@@ -1116,10 +1388,11 @@ internal sealed class NativeTestEntry
         Console.WriteLine($"PASS {label} TCP NAT（大流与半关闭）/ UDP 捕获回注（小报文与 MTU 边界）");
     }
 
-    private async Task ProbeTcpAsync(IPAddress target, IPAddress source, int length, CancellationToken cancellation)
+    private async Task ProbeTcpAsync(IPAddress target, IPAddress source, int length, CancellationToken cancellation,
+        TimeSpan idle = default)
     {
         using var scenario = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
-        scenario.CancelAfter(TimeSpan.FromSeconds(12));
+        scenario.CancelAfter(TimeSpan.FromSeconds(12) + idle);
         CancellationToken token = scenario.Token;
         byte[] payload = Payload(length);
         string clientStage = "bind", echoStage = "accept";
@@ -1127,6 +1400,7 @@ internal sealed class NativeTestEntry
         bool? connectMatched = null;
         int clientSent = 0, clientRead = 0, echoSent = 0, echoRead = 0;
         long started = Stopwatch.GetTimestamp();
+        var connected = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         Task clientTask = DriveClient(), echoTask = ServeEcho();
         try { await Task.WhenAll(clientTask, echoTask); }
         catch
@@ -1154,6 +1428,12 @@ internal sealed class NativeTestEntry
             if (!bound.Address.Equals(source) || bound.Port == 0)
                 throw new IOException("TCP 客户端实际绑定地址或端口与用例不符。");
             var stream = client.GetStream();
+            if (idle > TimeSpan.Zero)
+            {
+                await connected.Task.WaitAsync(token);
+                clientStage = "idle-without-keepalive";
+                await Task.Delay(idle, token);
+            }
             clientStage = "write-request";
             await stream.WriteAsync(payload, token);
             clientSent = length;
@@ -1185,6 +1465,7 @@ internal sealed class NativeTestEntry
                 connectMatched = matched;
                 if (matched) echoStage = "write-CONNECT-200";
             });
+            connected.TrySetResult();
             var request = new byte[length];
             echoStage = "read-request";
             await ReadCountedAsync(stream, request, count => echoRead = count, token);
@@ -1278,7 +1559,10 @@ internal sealed class NativeTestEntry
     }
 
     private static NetworkInterface CaptureAdapter() => NetworkInterface.GetAllNetworkInterfaces()
-        .SingleOrDefault(nic => nic.Name.Equals("RoutingStudio", StringComparison.OrdinalIgnoreCase));
+        .SingleOrDefault(nic => Guid.TryParse(nic.Id, out Guid id) &&
+            (nic.Name.Equals(NativeTunDevice.AdapterAlias(id), StringComparison.OrdinalIgnoreCase) ||
+             nic.Name.Equals(NativeTunDevice.TunnelType, StringComparison.OrdinalIgnoreCase)) &&
+            SystemProxyLease.IsTunAdapterPresent(id));
 
     private static void Diagnose(string stage, Action write)
     {
@@ -1305,8 +1589,9 @@ internal sealed class NativeTestEntry
     private static string DescribeAdapter(int index, Guid identity)
     {
         var adapter = CaptureAdapter();
+        if (identity == Guid.Empty && adapter != null) identity = Guid.Parse(adapter.Id);
         string presence = $"expectedGuid={identity:D} expectedIndex={index} " +
-            $"aliasOrGuidPresent={NativeEgress.TestCaptureAdapterPresent(identity)} routesPresent={NativeEgress.TestHasRoutes(index)}";
+            $"routesPresent={NativeEgress.TestHasRoutes(index)} state={NativeEgress.TestDescribeCaptureAdapter(identity)}";
         if (adapter == null) return presence + " adapter=absent";
         var properties = adapter.GetIPProperties();
         var v4 = properties.GetIPv4Properties();
@@ -1478,5 +1763,6 @@ internal sealed class NativeTestEntry
 '@
 
 $entryArguments = @($driver.FullName, '--windivert-probe', $divert.FullName, $divertLock.dll.sha256,
-    $divertLock.driver.sha256, '--allow-network-changes')
+    $divertLock.driver.sha256, '--allow-network-changes',
+    (Join-Path $PSScriptRoot 'Test-WindowsSshCaptureFixture.ps1'), (Get-Process -Id $PID).Path)
 & (Join-Path $PSScriptRoot 'Invoke-NativeTestProject.ps1') -Suite WindowsCapture -EntrySource $entrySource -EntryArguments $entryArguments

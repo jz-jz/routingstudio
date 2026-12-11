@@ -9,6 +9,7 @@ project(runner LANGUAGES CXX)
 add_executable(${BINARY_NAME} WIN32
   "flutter_window.cpp"
   "main.cpp"
+  "runtime_launcher.cpp"
   "utils.cpp"
   "window_activation.cpp"
   "window_tray.cpp"
@@ -36,7 +37,7 @@ target_compile_definitions(${BINARY_NAME} PRIVATE "NOMINMAX")
 # Add dependency libraries and include directories. Add any application-specific
 # dependencies here.
 target_link_libraries(${BINARY_NAME} PRIVATE flutter flutter_wrapper_app)
-target_link_libraries(${BINARY_NAME} PRIVATE dwmapi shell32)
+target_link_libraries(${BINARY_NAME} PRIVATE comctl32 dwmapi shell32)
 target_link_options(${BINARY_NAME} PRIVATE "$<$<CONFIG:Release>:/PDBALTPATH:%_PDB%>")
 # 使用项目清单中的管理员声明，避免链接器再次生成相冲突的 asInvoker 声明。
 target_link_options(${BINARY_NAME} PRIVATE "/MANIFESTUAC:NO")
@@ -60,7 +61,7 @@ add_executable(routingstudio_windows_frame_test EXCLUDE_FROM_ALL
   "Runner.rc"
   "runner.exe.manifest"
 )
-target_link_libraries(routingstudio_windows_frame_test PRIVATE flutter dwmapi)
+target_link_libraries(routingstudio_windows_frame_test PRIVATE flutter comctl32 dwmapi)
 target_link_options(routingstudio_windows_frame_test PRIVATE "/MANIFESTUAC:NO")
 add_custom_command(TARGET routingstudio_windows_frame_test POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E copy_if_different "${FLUTTER_LIBRARY}"

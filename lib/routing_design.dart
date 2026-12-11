@@ -3,7 +3,7 @@ import 'package:flutter/material.dart';
 const routingCanvas = Color(0xfff4f6fb);
 const routingSurface = Colors.white;
 const routingInk = Color(0xff162036);
-const routingMuted = Color(0xff526078);
+const routingMuted = Color(0xff465670);
 const routingBorder = Color(0xffdde3ef);
 const routingAccent = Color(0xff3b4fcb);
 const routingAccentWash = Color(0xffeef0ff);
@@ -38,7 +38,7 @@ ThemeData routingTheme({
     horizontal: 16,
     vertical: 10,
   );
-  final buttonSize = Size(0, desktop ? 43 : 48);
+  final buttonSize = Size(0, desktop ? 42 : 48);
   final theme = ThemeData(
     useMaterial3: true,
     colorScheme: colors,
@@ -84,6 +84,28 @@ ThemeData routingTheme({
       helperMaxLines: 2,
     ),
     dividerTheme: DividerThemeData(color: colors.outlineVariant),
+    switchTheme: SwitchThemeData(
+      trackColor: WidgetStateProperty.resolveWith((states) {
+        if (states.contains(WidgetState.disabled)) {
+          return colors.surfaceContainerHighest;
+        }
+        return states.contains(WidgetState.selected)
+            ? colors.primary
+            : colors.surfaceContainerHigh;
+      }),
+      trackOutlineColor: WidgetStateProperty.resolveWith((states) {
+        if (states.contains(WidgetState.disabled)) return colors.outlineVariant;
+        if (states.contains(WidgetState.selected)) return colors.primary;
+        return colors.outline;
+      }),
+      trackOutlineWidth: const WidgetStatePropertyAll(1.5),
+      thumbColor: WidgetStateProperty.resolveWith((states) {
+        if (states.contains(WidgetState.disabled)) return colors.outline;
+        return states.contains(WidgetState.selected)
+            ? colors.onPrimary
+            : colors.onSurfaceVariant;
+      }),
+    ),
     filledButtonTheme: FilledButtonThemeData(
       style: FilledButton.styleFrom(
         backgroundColor: colors.primary,
@@ -101,9 +123,8 @@ ThemeData routingTheme({
       ),
     ),
   );
-  if (desktop) return theme;
   final text = theme.textTheme;
-  TextStyle mobileType(
+  TextStyle type(
     TextStyle base,
     double size,
     double height,
@@ -117,36 +138,257 @@ ThemeData routingTheme({
     leadingDistribution: TextLeadingDistribution.even,
   );
   // 中文统一使用系统无衬线字体与明确行高，避免拉丁字距和混合字体挤压正文。
-  return theme.copyWith(
-    textTheme: text.copyWith(
-      headlineSmall: mobileType(text.headlineSmall!, 24, 1.3, FontWeight.w700),
-      titleLarge: mobileType(text.titleLarge!, 20, 1.35, FontWeight.w700),
-      titleMedium: mobileType(text.titleMedium!, 16, 1.4, FontWeight.w600),
-      titleSmall: mobileType(text.titleSmall!, 14, 1.4, FontWeight.w600),
-      bodyLarge: mobileType(text.bodyLarge!, 16, 1.5, FontWeight.w400),
-      bodyMedium: mobileType(text.bodyMedium!, 14, 1.5, FontWeight.w400),
-      bodySmall: mobileType(text.bodySmall!, 13, 1.45, FontWeight.w400),
-      labelLarge: mobileType(text.labelLarge!, 14, 1.35, FontWeight.w600),
-      labelMedium: mobileType(text.labelMedium!, 12, 1.35, FontWeight.w500),
-      labelSmall: mobileType(text.labelSmall!, 11, 1.35, FontWeight.w500),
+  final localizedText = text.copyWith(
+    headlineSmall: type(text.headlineSmall!, 24, 1.3, FontWeight.w700),
+    titleLarge: type(
+      text.titleLarge!,
+      desktop ? 21 : 20,
+      1.35,
+      FontWeight.w700,
     ),
+    titleMedium: type(text.titleMedium!, 16, 1.4, FontWeight.w600),
+    titleSmall: type(text.titleSmall!, 14, 1.4, FontWeight.w600),
+    bodyLarge: type(text.bodyLarge!, desktop ? 15 : 16, 1.5, FontWeight.w400),
+    bodyMedium: type(text.bodyMedium!, 14, 1.5, FontWeight.w400),
+    bodySmall: type(text.bodySmall!, 13, 1.45, FontWeight.w400),
+    labelLarge: type(
+      text.labelLarge!,
+      14,
+      desktop ? 1.4 : 1.35,
+      FontWeight.w600,
+    ),
+    labelMedium: type(
+      text.labelMedium!,
+      desktop ? 13 : 12,
+      1.35,
+      FontWeight.w500,
+    ),
+    labelSmall: type(
+      text.labelSmall!,
+      desktop ? 12 : 11,
+      desktop ? 1.3 : 1.35,
+      FontWeight.w500,
+    ),
+  );
+  if (desktop) {
+    final fieldBorder = OutlineInputBorder(
+      borderRadius: const BorderRadius.all(Radius.circular(10)),
+      borderSide: BorderSide(color: colors.outline),
+    );
+    WidgetStateProperty<BorderSide?> focusSide(
+      Color focus, {
+      BorderSide? rest,
+    }) => WidgetStateProperty.resolveWith((states) {
+      if (states.contains(WidgetState.disabled)) return null;
+      return states.contains(WidgetState.focused)
+          ? BorderSide(color: focus, width: 2)
+          : rest;
+    });
+    return theme.copyWith(
+      textTheme: localizedText,
+      appBarTheme: theme.appBarTheme.copyWith(
+        titleTextStyle: localizedText.titleLarge!.copyWith(
+          color: colors.onSurface,
+        ),
+      ),
+      inputDecorationTheme: theme.inputDecorationTheme.copyWith(
+        enabledBorder: fieldBorder,
+        contentPadding: const EdgeInsets.symmetric(
+          horizontal: 12,
+          vertical: 12,
+        ),
+        hintStyle: localizedText.bodyMedium!.copyWith(
+          color: colors.onSurfaceVariant,
+        ),
+        helperStyle: localizedText.bodySmall!.copyWith(
+          color: colors.onSurfaceVariant,
+        ),
+        errorStyle: localizedText.bodySmall!.copyWith(color: colors.error),
+        errorMaxLines: 3,
+      ),
+      filledButtonTheme: FilledButtonThemeData(
+        style: theme.filledButtonTheme.style!.copyWith(
+          visualDensity: VisualDensity.standard,
+          side: focusSide(colors.onSurface),
+        ),
+      ),
+      outlinedButtonTheme: OutlinedButtonThemeData(
+        style: theme.outlinedButtonTheme.style!.copyWith(
+          visualDensity: VisualDensity.standard,
+          side: focusSide(
+            colors.primary,
+            rest: BorderSide(color: colors.outline),
+          ),
+        ),
+      ),
+      textButtonTheme: TextButtonThemeData(
+        style: TextButton.styleFrom(
+          minimumSize: const Size(0, 40),
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+          shape: rounded,
+          visualDensity: VisualDensity.standard,
+        ).copyWith(side: focusSide(colors.primary)),
+      ),
+      iconButtonTheme: IconButtonThemeData(
+        style: IconButton.styleFrom(
+          foregroundColor: colors.onSurfaceVariant,
+        ).copyWith(side: focusSide(colors.primary)),
+      ),
+      menuButtonTheme: MenuButtonThemeData(
+        style: ButtonStyle(
+          textStyle: WidgetStatePropertyAll(localizedText.labelLarge),
+          side: focusSide(colors.primary),
+          shape: const WidgetStatePropertyAll(rounded),
+        ),
+      ),
+      listTileTheme: ListTileThemeData(
+        contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 4),
+        horizontalTitleGap: 10,
+        minVerticalPadding: 8,
+        titleTextStyle: localizedText.titleSmall!.copyWith(
+          color: colors.onSurface,
+        ),
+        subtitleTextStyle: localizedText.bodySmall!.copyWith(
+          color: colors.onSurfaceVariant,
+        ),
+      ),
+      tooltipTheme: TooltipThemeData(
+        decoration: BoxDecoration(
+          color: colors.inverseSurface,
+          borderRadius: BorderRadius.circular(8),
+        ),
+        textStyle: localizedText.bodySmall!.copyWith(
+          color: colors.onInverseSurface,
+        ),
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+        margin: const EdgeInsets.symmetric(horizontal: 8),
+      ),
+    );
+  }
+  return theme.copyWith(
+    textTheme: localizedText,
     appBarTheme: theme.appBarTheme.copyWith(
-      titleTextStyle: mobileType(text.titleLarge!, 20, 1.35, FontWeight.w600),
+      titleTextStyle: type(text.titleLarge!, 20, 1.35, FontWeight.w600),
     ),
     listTileTheme: ListTileThemeData(
       contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
       horizontalTitleGap: 12,
       minVerticalPadding: 10,
-      titleTextStyle: mobileType(text.titleMedium!, 16, 1.4, FontWeight.w600),
-      subtitleTextStyle: mobileType(
-        text.bodySmall!,
-        13,
-        1.45,
-        FontWeight.w400,
-      ).copyWith(color: colors.onSurfaceVariant),
+      titleTextStyle: localizedText.titleMedium,
+      subtitleTextStyle: localizedText.bodySmall!.copyWith(
+        color: colors.onSurfaceVariant,
+      ),
       iconColor: colors.onSurfaceVariant,
     ),
   );
+}
+
+class RoutingSwitch extends StatelessWidget {
+  const RoutingSwitch({
+    super.key,
+    required this.value,
+    required this.onChanged,
+    this.updating = false,
+    this.label,
+    this.tooltip,
+  });
+
+  final bool value;
+  final ValueChanged<bool>? onChanged;
+  final bool updating;
+  final String? label;
+  final String? tooltip;
+
+  @override
+  Widget build(BuildContext context) {
+    final control = Semantics(
+      label: label,
+      value: updating ? '正在更新' : null,
+      liveRegion: updating,
+      child: SizedBox(
+        width: 56,
+        height: 48,
+        child: Stack(
+          alignment: Alignment.center,
+          children: [
+            Transform.scale(
+              scale: .82,
+              transformHitTests: false,
+              child: Switch(
+                value: value,
+                onChanged: updating ? null : onChanged,
+                materialTapTargetSize: MaterialTapTargetSize.padded,
+              ),
+            ),
+            if (updating)
+              const Positioned(
+                right: 0,
+                top: 4,
+                child: SizedBox.square(
+                  dimension: 12,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+    return tooltip == null
+        ? control
+        : Tooltip(message: tooltip!, child: control);
+  }
+}
+
+class RoutingSwitchTile extends StatefulWidget {
+  const RoutingSwitchTile({
+    super.key,
+    required this.title,
+    required this.value,
+    required this.onChanged,
+    this.subtitle,
+    this.contentPadding = EdgeInsets.zero,
+  });
+
+  final Widget title;
+  final Widget? subtitle;
+  final bool value;
+  final Future<void> Function(bool)? onChanged;
+  final EdgeInsetsGeometry contentPadding;
+
+  @override
+  State<RoutingSwitchTile> createState() => _RoutingSwitchTileState();
+}
+
+class _RoutingSwitchTileState extends State<RoutingSwitchTile> {
+  bool _saving = false;
+
+  Future<void> _toggle(bool value) async {
+    if (_saving) return;
+    setState(() => _saving = true);
+    try {
+      await widget.onChanged!(value);
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final available = widget.onChanged != null && !_saving;
+    return MergeSemantics(
+      child: ListTile(
+        contentPadding: widget.contentPadding,
+        title: widget.title,
+        subtitle: widget.subtitle,
+        onTap: available ? () => _toggle(!widget.value) : null,
+        trailing: RoutingSwitch(
+          value: widget.value,
+          onChanged: available ? _toggle : null,
+          updating: _saving,
+        ),
+      ),
+    );
+  }
 }
 
 class RoutingBrand extends StatelessWidget {

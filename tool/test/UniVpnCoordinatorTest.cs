@@ -5,6 +5,7 @@ using System.Net;
 using System.Net.Security;
 using System.Net.Sockets;
 using System.Runtime.CompilerServices;
+using System.Security.Authentication;
 using System.Security.Cryptography;
 using System.Threading;
 using System.Threading.Tasks;
@@ -89,11 +90,19 @@ internal static class UniVpnCoordinatorTest
         await Task.Delay(idle + TimeSpan.FromMilliseconds(100), cancellation);
         Check(coordinator.GetState(manual) is { authenticated: true, onDemand: false } &&
             peer.AuthenticationCount == 3, "默认手动连接立即认证，不受空闲断开影响");
+        bool wasActive = coordinator.TryGetAuthenticatedSession(manual, out UniVpnSession manualSession);
+        coordinator.ClearCertificateFailure(manual);
+        Check(wasActive && coordinator.TryGetAuthenticatedSession(manual, out var retained) && retained == manualSession,
+            "清理证书故障时保留已认证会话");
 
         coordinator.Connect(rejecting, secret, "test", "gateway.test", onDemand: true);
         Check(await coordinator.EnsureConnectedAsync(rejecting, cancellation) == null &&
             coordinator.GetState(rejecting) is { status: "failed", onDemand: false, error: not null },
             "网关拒绝认证后暂停按需");
+        var authenticationFailure = coordinator.GetState(rejecting);
+        coordinator.ClearCertificateFailure(rejecting);
+        Check(authenticationFailure.certificateIssue == null && coordinator.GetState(rejecting) == authenticationFailure,
+            "清理证书故障时保留普通认证失败");
         for (int i = 0; i < 5; i++)
             Check(await coordinator.EnsureConnectedAsync(rejecting, cancellation) == null,
                 "失败后匹配流量不能重新认证");
@@ -113,6 +122,64 @@ internal static class UniVpnCoordinatorTest
 
         while (coordinator.TryReadLog(out RuntimeLog log))
             Check(!log.message.Contains(secret, StringComparison.Ordinal), "状态日志不泄漏密码");
+
+        await VerifyCertificateFailureAsync(peer, cancellation);
+    }
+
+    private static async Task VerifyCertificateFailureAsync(LoopbackGateway peer, CancellationToken cancellation)
+    {
+        const string password = "certificate-test-password";
+        const string rawError = "internal-tls-diagnostic-test-marker";
+        int openCount = 0;
+        int authenticatedBefore = peer.AuthenticationCount;
+        await using var coordinator = new UniVpnCoordinator(openSession: (options, suppliedPassword, requestOtp, token) =>
+        {
+            Interlocked.Increment(ref openCount);
+            if (options.CertificateSha256 == peer.Pin)
+                return peer.OpenAsync(options, suppliedPassword, requestOtp, token);
+
+            // 注入含诊断及测试密码的底层异常，验证对外状态和日志只传递固定证书提示。
+            return Task.FromException<UniVpnSession>(new UniVpnCertificateException(UniVpnCertificateIssue.PinMismatch,
+                new AuthenticationException(rawError + " " + suppliedPassword)));
+        });
+        var confirmed = new UniVpnGateway("127.0.0.1", peer.Port, "certificate", peer.Pin);
+        string wrongPin = (peer.Pin[0] == '0' ? "1" : "0") + peer.Pin[1..];
+        var previous = confirmed with { CertificateSha256 = wrongPin };
+        coordinator.Connect(previous, password, "test", "gateway.test", onDemand: true);
+
+        Check(await coordinator.EnsureConnectedAsync(previous, cancellation) == null, "证书拒绝后没有会话");
+        UniVpnConnectionState failed = coordinator.GetState(previous);
+        Check(failed is { status: "failed", authenticated: false, needsOtp: false, onDemand: false,
+                certificateIssue: nameof(UniVpnCertificateIssue.PinMismatch), error: not null } &&
+            failed.error.Contains("指纹不符", StringComparison.Ordinal) &&
+            !failed.error.Contains(rawError, StringComparison.Ordinal) &&
+            !failed.error.Contains(password, StringComparison.Ordinal),
+            "已保存指纹不匹配时，状态须记录证书分类和脱敏提示");
+        for (int i = 0; i < 5; i++)
+            Check(await coordinator.EnsureConnectedAsync(previous, cancellation) == null,
+                "证书失败后，后续匹配流量不能重试认证");
+        Check(Volatile.Read(ref openCount) == 1 && peer.AuthenticationCount == authenticatedBefore &&
+            coordinator.GetState(previous) == failed, "证书失败只尝试一次并保留故障状态");
+
+        coordinator.ClearCertificateFailure(confirmed);
+        Check(coordinator.GetState(previous) is { status: "disconnected", error: null, certificateIssue: null } &&
+            await coordinator.EnsureConnectedAsync(confirmed, cancellation) == null &&
+            Volatile.Read(ref openCount) == 1 && peer.AuthenticationCount == authenticatedBefore,
+            "清理证书故障后回到未连接，等待显式连接");
+        coordinator.Connect(confirmed, password, "test", "gateway.test");
+        Check(await coordinator.EnsureConnectedAsync(confirmed, cancellation) != null &&
+            coordinator.GetState(confirmed) is { status: "authenticated", certificateIssue: null } &&
+            Volatile.Read(ref openCount) == 2 && peer.AuthenticationCount == authenticatedBefore + 1,
+            "显式连接使用新指纹并完成回环认证");
+
+        int warnings = 0;
+        while (coordinator.TryReadLog(out RuntimeLog log))
+        {
+            Check(!log.message.Contains(rawError, StringComparison.Ordinal) &&
+                !log.message.Contains(password, StringComparison.Ordinal), "证书故障日志须隐藏底层异常和凭据");
+            if (log.level == "warn" && log.message == failed.error) warnings++;
+        }
+        Check(warnings == 1, "协调器只记录一次脱敏证书故障");
     }
 
     private static async Task WaitForStateAsync(UniVpnCoordinator coordinator, UniVpnGateway gateway,

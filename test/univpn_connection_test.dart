@@ -305,6 +305,204 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  for (final previousPin in <String?>[null, 'A' * 64]) {
+    testWidgets('证书失败先检查身份，${previousPin == null ? '首次信任' : '更新指纹'}后才能重新连接', (
+      tester,
+    ) async {
+      final fingerprint = 'B' * 64;
+      final site = <String, dynamic>{
+        'host': 'vpn.example.com',
+        'port': 443,
+        'username': 'fixture-user',
+        'certificateSha256': previousPin,
+        'connection': {
+          'status': 'failed',
+          'certificateIssue': previousPin == null
+              ? 'UntrustedRoot, NameMismatch'
+              : 'PinMismatch',
+          'error': '测试网关证书校验失败。',
+        },
+      };
+      final sent = <(String, Json)>[];
+      await showSite(tester, site, (name, [args = const {}]) async {
+        sent.add((name, args));
+        switch (name) {
+          case 'inspectUniVpn':
+            site['checkingServer'] = true;
+          case 'trustUniVpnCertificate':
+            site
+              ..['certificateSha256'] = args['sha256']
+              ..['connection'] = {'status': 'disconnected'};
+          default:
+            fail('意外的命令：$name');
+        }
+        return null;
+      });
+      final inspect = find.widgetWithText(FilledButton, '检查并核对证书');
+      final connect = find.widgetWithText(FilledButton, '连接网关');
+      expect(inspect, findsOneWidget);
+      expect(connect, findsNothing);
+      expect(find.text('修改 TLS 服务名'), findsNothing);
+      expect(find.byType(TextField), findsNothing);
+      expect(find.textContaining('请先检查并核对网关证书'), findsOneWidget);
+      await tap(tester, inspect);
+      await tester.pump(const Duration(seconds: 1));
+      expect(sent.single.$1, 'inspectUniVpn');
+      expect(sent.single.$2, {'index': 0});
+      expect(find.text('正在检查服务器证书…'), findsOneWidget);
+
+      site
+        ..['checkingServer'] = false
+        ..['serverIdentity'] = {
+          'certificateSha256': fingerprint,
+          'subject': 'CN=vpn.example.com',
+          'issuer': 'CN=Fixture CA',
+          'validFrom': '2026-01-01T00:00:00Z',
+          'validTo': '2028-01-01T00:00:00Z',
+          'tlsServerName': 'vpn.example.com',
+          'certificateTrusted': false,
+          'protocol': 'legacy',
+          'error': null,
+        };
+      await tester.pump(const Duration(seconds: 1));
+      expect(find.text('SHA-256 指纹：$fingerprint'), findsOneWidget);
+      expect(find.byType(TextField), findsNothing);
+      await tap(tester, find.widgetWithText(OutlinedButton, '信任此证书…'));
+      expect(find.textContaining('请先通过可信渠道核对'), findsOneWidget);
+      await tap(tester, find.widgetWithText(FilledButton, '确认信任'));
+      await tester.pump(const Duration(seconds: 1));
+      expect(sent.map((call) => call.$1), [
+        'inspectUniVpn',
+        'trustUniVpnCertificate',
+      ]);
+      expect(sent.last.$2, {'index': 0, 'sha256': fingerprint});
+      expect(inspect, findsNothing);
+      expect(tester.widget<FilledButton>(connect).onPressed, isNotNull);
+      await tap(tester, connect);
+      expect(find.widgetWithText(TextField, '网关登录密码'), findsOneWidget);
+      expect(sent, hasLength(2));
+      expect(tester.takeException(), isNull);
+    });
+  }
+
+  testWidgets('已固定的证书过期仍进入检查，不能确认信任或提交密码', (tester) async {
+    final fingerprint = 'A' * 64;
+    final site = <String, dynamic>{
+      'host': 'vpn.example.com',
+      'port': 443,
+      'username': 'fixture-user',
+      'certificateSha256': fingerprint,
+      'connection': {
+        'status': 'failed',
+        'certificateIssue': 'TimeInvalid',
+        'error': 'UniVPN 网关证书已过期或尚未生效。',
+      },
+    };
+    final sent = <String>[];
+    await showSite(tester, site, (name, [args = const {}]) async {
+      sent.add(name);
+      expect(name, 'inspectUniVpn');
+      site['serverIdentity'] = {
+        'certificateSha256': fingerprint,
+        'subject': 'CN=vpn.example.com',
+        'validFrom': '2024-01-01T00:00:00Z',
+        'validTo': '2025-01-01T00:00:00Z',
+        'certificateTrusted': false,
+        'protocol': 'legacy',
+        'error': '网关证书已过期或尚未生效，不能确认信任。',
+      };
+      return null;
+    });
+    final inspect = find.widgetWithText(FilledButton, '检查并核对证书');
+    await tap(tester, inspect);
+    await tester.pump(const Duration(seconds: 1));
+    expect(find.text('网关证书已过期或尚未生效，不能确认信任。'), findsOneWidget);
+    expect(find.widgetWithText(OutlinedButton, '信任此证书…'), findsNothing);
+    expect(find.widgetWithText(FilledButton, '连接网关'), findsNothing);
+    expect(find.byType(TextField), findsNothing);
+    expect(inspect, findsOneWidget);
+    expect(sent, ['inspectUniVpn']);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('仅 TLS 名称不匹配时可以修改名称，正式连接仍交由后台校验', (tester) async {
+    final site = <String, dynamic>{
+      'host': 'vpn.example.com',
+      'port': 443,
+      'username': 'fixture-user',
+      'connection': {
+        'status': 'failed',
+        'certificateIssue': 'NameMismatch',
+        'error': 'UniVPN TLS 服务名与网关证书不匹配。',
+      },
+      'serverIdentity': {
+        'certificateSha256': 'A' * 64,
+        'certificateTrusted': false,
+        'protocol': 'legacy',
+      },
+    };
+    final sent = <(String, Json)>[];
+    await showSite(tester, site, (name, [args = const {}]) async {
+      sent.add((name, args));
+      return '测试正式握手仍拒绝不受信任的证书';
+    });
+    await tap(tester, find.widgetWithText(OutlinedButton, '修改 TLS 服务名'));
+    final tlsName = find.widgetWithText(TextField, 'TLS 服务名');
+    expect(tlsName, findsOneWidget);
+    await tester.ensureVisible(tlsName);
+    await tester.enterText(tlsName, 'tls.example.com');
+    final secret = find.widgetWithText(TextField, '网关登录密码');
+    await tester.ensureVisible(secret);
+    await tester.enterText(secret, 'fixture-only');
+    final controller = tester.widget<TextField>(secret).controller!;
+    await tap(tester, find.widgetWithText(FilledButton, '开始认证'));
+    expect(sent.single.$1, 'connectUniVpn');
+    expect(sent.single.$2['tlsName'], 'tls.example.com');
+    expect(sent.single.$2.containsKey('certificateSha256'), isFalse);
+    expect(find.text('测试正式握手仍拒绝不受信任的证书'), findsOneWidget);
+    expect(controller.text, isEmpty);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('检查确认原身份恢复后可重新连接，不自动认证或要求重复信任', (tester) async {
+    final site = <String, dynamic>{
+      'host': 'vpn.example.com',
+      'port': 443,
+      'username': 'fixture-user',
+      'connection': {
+        'status': 'failed',
+        'certificateIssue': 'ChainInvalid',
+        'error': 'UniVPN 网关证书链或吊销状态校验失败。',
+      },
+    };
+    final sent = <String>[];
+    await showSite(tester, site, (name, [args = const {}]) async {
+      sent.add(name);
+      expect(name, 'inspectUniVpn');
+      site
+        ..['connection'] = {'status': 'disconnected'}
+        ..['serverIdentity'] = {
+          'certificateSha256': 'A' * 64,
+          'certificateTrusted': true,
+          'protocol': 'legacy',
+          'error': null,
+        };
+      return null;
+    });
+    await tap(tester, find.widgetWithText(FilledButton, '检查并核对证书'));
+    await tester.pump(const Duration(seconds: 1));
+    expect(find.widgetWithText(FilledButton, '检查并核对证书'), findsNothing);
+    expect(
+      tester
+          .widget<FilledButton>(find.widgetWithText(FilledButton, '连接网关'))
+          .onPressed,
+      isNotNull,
+    );
+    expect(find.text('信任此证书…'), findsNothing);
+    expect(sent, ['inspectUniVpn']);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('按需待命不冒充连接成功，关闭按需不会保留输入或自动重试', (tester) async {
     final site = <String, dynamic>{
       'host': 'vpn.example.com',
@@ -363,6 +561,143 @@ void main() {
     await tap(tester, connect);
     expect(tester.widget<TextField>(input).controller!.text, isEmpty);
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('启用按需时默认保存密码，重开后复用并可忘记', (tester) async {
+    const host = 'vpn.example.com';
+    const gatewayId = 'fixture-gateway';
+    final site = <String, dynamic>{
+      'host': host,
+      'port': 443,
+      'username': 'fixture-user',
+      'credential': {'gatewayId': gatewayId, 'saved': <Json>[]},
+    };
+    final sent = <(String, Json)>[];
+
+    Future<String?> command(String name, [Json args = const {}]) async {
+      sent.add((name, args));
+      switch (name) {
+        case 'connectUniVpn':
+          if (args['remember'] == true) {
+            site['credential'] = {
+              'gatewayId': gatewayId,
+              'saved': [
+                {'domain': host, 'tlsName': host},
+              ],
+            };
+          }
+          if (args['onDemand'] == true) {
+            site['connection'] = {'status': 'armed', 'onDemand': true};
+          }
+        case 'forgetUniVpnPassword':
+          site['credential'] = {'gatewayId': gatewayId, 'saved': <Json>[]};
+        default:
+          fail('意外的命令：$name');
+      }
+      return null;
+    }
+
+    await showSite(tester, site, command);
+    expect(find.text('网关密码未保存'), findsOneWidget);
+    final connect = find.widgetWithText(FilledButton, '连接网关');
+    await tap(tester, connect);
+    await tap(tester, find.widgetWithText(ChoiceChip, '按需连接'));
+    final remember = find.byKey(const ValueKey('remember-univpn-password'));
+    expect(tester.widget<CheckboxListTile>(remember).value, isTrue);
+    expect(sent, isEmpty);
+
+    final input = find.widgetWithText(TextField, '网关登录密码');
+    await tester.ensureVisible(input);
+    await tester.enterText(input, ' fixture-only password ');
+    final controller = tester.widget<TextField>(input).controller!;
+    await tap(tester, find.widgetWithText(FilledButton, '启用按需'));
+    expect(controller.text, isEmpty);
+    expect(sent.single.$1, 'connectUniVpn');
+    expect(sent.single.$2, {
+      'expectedGateway': gatewayId,
+      'domain': host,
+      'tlsName': host,
+      'onDemand': true,
+      'remember': true,
+      'useSaved': false,
+      'secret': ' fixture-only password ',
+    });
+    await tester.pump(const Duration(seconds: 1));
+    expect(find.text('网关密码已保存'), findsOneWidget);
+    expect(find.text('按需待命 · 命中流量后连接'), findsOneWidget);
+    expect(find.text('已认证 · 网关隧道已建立'), findsNothing);
+
+    await tester.pumpWidget(const SizedBox.shrink());
+    site.remove('connection');
+    await showSite(tester, site, command);
+    await tap(tester, connect);
+    expect(input, findsNothing);
+    expect(find.text('将使用已保存的网关密码。'), findsOneWidget);
+    await tap(tester, find.widgetWithText(FilledButton, '开始认证'));
+    expect(sent.last.$1, 'connectUniVpn');
+    expect(sent.last.$2, {
+      'expectedGateway': gatewayId,
+      'domain': host,
+      'tlsName': host,
+      'onDemand': false,
+      'remember': false,
+      'useSaved': true,
+    });
+    await tester.pump(const Duration(seconds: 1));
+    await tap(tester, find.widgetWithText(TextButton, '忘记密码'));
+    expect(sent.last.$1, 'forgetUniVpnPassword');
+    expect(sent.last.$2, {
+      'expectedGateway': gatewayId,
+      'domain': host,
+      'tlsName': host,
+    });
+    await tester.pump(const Duration(seconds: 1));
+    expect(find.text('网关密码未保存'), findsOneWidget);
+    await tap(tester, connect);
+    expect(tester.widget<TextField>(input).controller!.text, isEmpty);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('用新密码更新保存的认证配置，取消记住时仅提交本次登录', (tester) async {
+    const domain = 'OfficeRealm';
+    const tlsName = 'tls.example.com';
+    final site = <String, dynamic>{
+      'host': 'vpn.example.com',
+      'port': 16443,
+      'username': 'fixture-user',
+      'credential': {
+        'gatewayId': 'fixture-gateway',
+        'saved': [
+          {'domain': domain, 'tlsName': tlsName},
+        ],
+      },
+    };
+    final sent = <(String, Json)>[];
+    await showSite(tester, site, (name, [args = const {}]) async {
+      sent.add((name, args));
+      return '测试拒绝本次连接';
+    });
+    await tap(tester, find.widgetWithText(FilledButton, '连接网关'));
+    expect(find.text('认证域 $domain · TLS $tlsName'), findsOneWidget);
+    await tap(tester, find.widgetWithText(TextButton, '更新密码'));
+    final input = find.widgetWithText(TextField, '网关登录密码');
+    expect(tester.widget<TextField>(input).controller!.text, isEmpty);
+    await tester.ensureVisible(input);
+    await tester.enterText(input, 'fixture-replacement');
+    await tap(tester, find.byKey(const ValueKey('remember-univpn-password')));
+    await tap(tester, find.widgetWithText(FilledButton, '开始认证'));
+    expect(sent.single.$1, 'connectUniVpn');
+    expect(sent.single.$2, {
+      'expectedGateway': 'fixture-gateway',
+      'domain': domain,
+      'tlsName': tlsName,
+      'onDemand': false,
+      'remember': false,
+      'useSaved': false,
+      'secret': 'fixture-replacement',
+    });
+    expect(find.text('测试拒绝本次连接'), findsOneWidget);
+    expect(find.text('网关密码已保存'), findsOneWidget);
   });
 }
 

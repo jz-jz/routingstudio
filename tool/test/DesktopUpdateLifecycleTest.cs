@@ -14,10 +14,11 @@ internal static class DesktopUpdateLifecycleTest
             throw new InvalidOperationException("真实更新事务仅在隔离托管 Windows runner 验收。");
         if (args is ["worker", var target, var package, var appPid])
             return PrepareHelper(target, package, int.Parse(appPid));
-        if (args.Length != 3) throw new ArgumentException("需要新包、固定旧包和独立验收目录。");
-        foreach (bool installed in new[] { false, true })
-            foreach (bool crash in new[] { false, true })
-                await Scenario(args[0], args[1], args[2], installed, crash);
+        if (args.Length < 3) throw new ArgumentException("需要新包、独立验收目录和至少一个固定旧包。");
+        foreach (string baseline in args.Skip(2))
+            foreach (bool installed in new[] { false, true })
+                foreach (bool crash in new[] { false, true })
+                    await Scenario(args[0], baseline, args[1], installed, crash);
         return 0;
     }
 
@@ -65,9 +66,10 @@ internal static class DesktopUpdateLifecycleTest
     private static async Task Scenario(string package, string baseline, string root, bool installed, bool crash)
     {
         string label = (installed ? "installed" : "portable") + (crash ? "-rollback" : "-commit");
+        Version baselineVersion = DesktopUpdate.ParseVersion(Path.GetFileName(baseline).Split('-')[1]);
         Version releaseVersion = DesktopUpdate.ParseVersion(Path.GetFileName(package).Split('-')[1]);
-        Console.WriteLine("RUN  3.6.0 → " + releaseVersion.ToString(3) + " " + label);
-        string scenario = Directory.CreateDirectory(Path.Combine(root, label)).FullName;
+        Console.WriteLine($"RUN  {baselineVersion.ToString(3)} → {releaseVersion.ToString(3)} {label}");
+        string scenario = Directory.CreateDirectory(Path.Combine(root, baselineVersion.ToString(3), label)).FullName;
         string target = Directory.CreateDirectory(Path.Combine(scenario, "app")).FullName;
         string updateStage = null;
         Process old = null;
@@ -77,16 +79,16 @@ internal static class DesktopUpdateLifecycleTest
             if (installed) WindowsUpdatePackage.Install(baseline, target);
             else
             {
-                try { WindowsUpdatePackage.Extract(baseline, target, new Version(3, 6, 0), CancellationToken.None); }
-                catch (InvalidDataException error) when (error.Message == "更新桥接版本不符。" &&
-                    DesktopUpdate.ReadProductVersion(target) == new Version(3, 6, 0) &&
+                try { WindowsUpdatePackage.Extract(baseline, target, baselineVersion, CancellationToken.None); }
+                catch (InvalidDataException error) when (baselineVersion == new Version(3, 6, 0) &&
+                    error.Message == "更新桥接版本不符。" && DesktopUpdate.ReadProductVersion(target) == baselineVersion &&
                     FileVersionInfo.GetVersionInfo(Path.Combine(target, "bridge", "RoutingBridge.exe")).ProductVersion!.StartsWith("1.0.0", StringComparison.Ordinal))
                 {
                     // 固定旧版包已按公开散列核验；仅旧 bridge 元数据缺失，不放宽生产更新入口。
                 }
             }
-            if (DesktopUpdate.ReadProductVersion(target) != new Version(3, 6, 0))
-                throw new IOException("验收基线不是实际 3.6.0 程序。");
+            if (DesktopUpdate.ReadProductVersion(target) != baselineVersion)
+                throw new IOException($"验收基线不是实际 {baselineVersion.ToString(3)} 程序。");
             WriteManifest(target);
             string workspace = Directory.CreateDirectory(Path.Combine(target, "bridge", "workspace")).FullName;
             const string settings = "{\"DefaultPort\":0,\"Applications\":{},\"CaptureMode\":\"manual\"}";
@@ -102,9 +104,15 @@ internal static class DesktopUpdateLifecycleTest
             using var helper = Process.GetProcessById(armed.HelperPid);
             // 助手由工作进程启动，须在其退出前持有句柄，才能可靠读取退出码。
             _ = helper.SafeHandle;
-            if (!PostMessage(old.MainWindowHandle, 0x0010, IntPtr.Zero, IntPtr.Zero))
+            IntPtr oldWindow = await WaitWindow(old);
+            if (!PostMessage(oldWindow, 0x0010, IntPtr.Zero, IntPtr.Zero))
                 throw new IOException("无法请求旧窗口正常退出。");
-            await old.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(30));
+            Console.WriteLine($"UPDATE 已向旧版 Flutter 窗口发送关闭消息，基线={baselineVersion.ToString(3)}，场景={label}");
+            try { await old.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(30)); }
+            catch (TimeoutException error)
+            {
+                throw new TimeoutException($"旧版 Flutter 窗口未正常退出，基线={baselineVersion.ToString(3)}，场景={label}。", error);
+            }
             bool crashed = false;
             var deadline = Stopwatch.StartNew();
             while (!helper.HasExited && deadline.Elapsed < TimeSpan.FromSeconds(150))
@@ -127,7 +135,7 @@ internal static class DesktopUpdateLifecycleTest
             if (!helper.HasExited) throw new TimeoutException("真实更新事务未在验收期限内结束。");
             if (crash && (!crashed || helper.ExitCode != 1) || !crash && helper.ExitCode != 0)
                 throw new IOException("更新助手提交/回滚结果不符。");
-            Version expected = crash ? new Version(3, 6, 0) : releaseVersion;
+            Version expected = crash ? baselineVersion : releaseVersion;
             Version actual = DesktopUpdate.ReadProductVersion(target);
             bool settingsMatch = File.ReadAllText(Path.Combine(workspace, "workspace.json"), Encoding.UTF8) == settings;
             bool userMatch = File.ReadAllText(Path.Combine(target, "user-preserve.txt"), Encoding.UTF8) == "保留用户内容";
@@ -163,8 +171,11 @@ internal static class DesktopUpdateLifecycleTest
             foreach (var process in TargetProcesses(target, "RoutingStudio"))
                 using (process)
                 {
-                    if (!process.HasExited && process.MainWindowHandle != IntPtr.Zero)
-                        PostMessage(process.MainWindowHandle, 0x0010, IntPtr.Zero, IntPtr.Zero);
+                    if (!process.HasExited)
+                    {
+                        IntPtr window = DesktopUpdate.ResponsiveFlutterWindow(process.Id);
+                        if (window != IntPtr.Zero) PostMessage(window, 0x0010, IntPtr.Zero, IntPtr.Zero);
+                    }
                     if (!process.WaitForExit(15000)) { process.Kill(true); process.WaitForExit(10000); }
                 }
             old?.Dispose();
@@ -223,13 +234,13 @@ internal static class DesktopUpdateLifecycleTest
         return matches.ToArray();
     }
 
-    private static async Task WaitWindow(Process process)
+    private static async Task<IntPtr> WaitWindow(Process process)
     {
         var clock = Stopwatch.StartNew();
         while (!process.HasExited && clock.Elapsed < TimeSpan.FromSeconds(30))
         {
-            process.Refresh();
-            if (process.MainWindowHandle != IntPtr.Zero) return;
+            IntPtr window = DesktopUpdate.ResponsiveFlutterWindow(process.Id);
+            if (window != IntPtr.Zero) return window;
             await Task.Delay(50);
         }
         throw new IOException("真实工作台未能打开窗口。");
@@ -241,7 +252,8 @@ internal static class DesktopUpdateLifecycleTest
         while (clock.Elapsed < TimeSpan.FromSeconds(30))
         {
             foreach (var process in TargetProcesses(target, "RoutingStudio"))
-                using (process) if (!process.HasExited && process.MainWindowHandle != IntPtr.Zero) return;
+                using (process)
+                    if (!process.HasExited && DesktopUpdate.ResponsiveFlutterWindow(process.Id) != IntPtr.Zero) return;
             await Task.Delay(50);
         }
         throw new IOException("更新后未重新打开预期版本的工作台。");

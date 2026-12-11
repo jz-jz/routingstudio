@@ -1,6 +1,9 @@
 #Requires -Version 7.0
 [CmdletBinding()]
-param([Parameter(Mandatory)][string] $OutputDirectory)
+param(
+    [Parameter(Mandatory)][string] $OutputDirectory,
+    [string] $InputDirectory
+)
 
 $ErrorActionPreference = 'Stop'
 $utf8 = [Text.UTF8Encoding]::new($false)
@@ -56,49 +59,73 @@ $createdDownload = $false
 $createdOutput = $false
 $completed = $false
 try {
-    try {
-        $null = New-Item -ItemType Directory -Path $download
-        $createdDownload = $true
-        $archivePath = Join-Path $download $lock.archive.name
-        # 保留官方 ZIP 文件名；下载或安全防护失败时直接终止。
-        Invoke-WebRequest -Uri $uri -OutFile $archivePath -MaximumRedirection 4 -TimeoutSec 60
-        $stream = [IO.File]::Open($archivePath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
-        try {
-            if ((Get-FileHash -InputStream $stream -Algorithm SHA256).Hash -ine $lock.archive.sha256) {
-                throw 'WinDivert 官方 ZIP 的 SHA-256 与依赖锁不符。'
+    if ($InputDirectory) {
+        # 本地评审复用已锁定的输入；逐文件散列和下方驱动签名仍须通过。
+        $inputRoot = (Get-RegularDirectory $InputDirectory).FullName
+        $null = New-Item -ItemType Directory -Path $output
+        $createdOutput = $true
+        $files = [ordered]@{}
+        foreach ($file in $lock.dll, $lock.driver, $lock.license) {
+            $source = Get-Item -LiteralPath (Join-Path $inputRoot $file.path) -Force
+            if ($source -isnot [IO.FileInfo] -or
+                ($source.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+                (Get-FileHash -LiteralPath $source.FullName -Algorithm SHA256).Hash -ine $file.sha256) {
+                throw "WinDivert 本地输入未通过依赖锁校验：$($file.path)"
             }
-            $stream.Position = 0
-            $archive = [IO.Compression.ZipArchive]::new($stream, [IO.Compression.ZipArchiveMode]::Read, $true)
+            $null = Get-RegularDirectory $source.DirectoryName
+            $target = Join-Path $output $file.path
+            $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($target))
+            [IO.File]::Copy($source.FullName, $target)
+            if ((Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash -ine $file.sha256) {
+                throw "WinDivert 本地暂存文件的 SHA-256 与依赖锁不符：$($file.path)"
+            }
+            $files.Add($file.path, $target)
+        }
+    } else {
+        try {
+            $null = New-Item -ItemType Directory -Path $download
+            $createdDownload = $true
+            $archivePath = Join-Path $download $lock.archive.name
+            # 保留官方 ZIP 文件名；下载或安全防护失败时直接终止。
+            Invoke-WebRequest -Uri $uri -OutFile $archivePath -MaximumRedirection 4 -TimeoutSec 60
+            $stream = [IO.File]::Open($archivePath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
             try {
-                $null = New-Item -ItemType Directory -Path $output
-                $createdOutput = $true
-                $files = [ordered]@{}
-                foreach ($file in $lock.dll, $lock.driver, $lock.license) {
-                    $entry = $archive.GetEntry($file.entry)
-                    if ($null -eq $entry) { throw "WinDivert ZIP 缺少已锁定文件：$($file.entry)" }
-                    $target = Join-Path $output $file.path
-                    $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($target))
-                    [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $target)
-                    if ((Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash -ine $file.sha256) {
-                        throw "WinDivert 暂存文件的 SHA-256 与依赖锁不符：$($file.path)"
+                if ((Get-FileHash -InputStream $stream -Algorithm SHA256).Hash -ine $lock.archive.sha256) {
+                    throw 'WinDivert 官方 ZIP 的 SHA-256 与依赖锁不符。'
+                }
+                $stream.Position = 0
+                $archive = [IO.Compression.ZipArchive]::new($stream, [IO.Compression.ZipArchiveMode]::Read, $true)
+                try {
+                    $null = New-Item -ItemType Directory -Path $output
+                    $createdOutput = $true
+                    $files = [ordered]@{}
+                    foreach ($file in $lock.dll, $lock.driver, $lock.license) {
+                        $entry = $archive.GetEntry($file.entry)
+                        if ($null -eq $entry) { throw "WinDivert ZIP 缺少已锁定文件：$($file.entry)" }
+                        $target = Join-Path $output $file.path
+                        $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($target))
+                        [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $target)
+                        if ((Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash -ine $file.sha256) {
+                            throw "WinDivert 暂存文件的 SHA-256 与依赖锁不符：$($file.path)"
+                        }
+                        $files.Add($file.path, $target)
                     }
-                    $files.Add($file.path, $target)
+                } finally {
+                    $archive.Dispose()
                 }
             } finally {
-                $archive.Dispose()
+                $stream.Dispose()
             }
         } finally {
-            $stream.Dispose()
+            if ($createdDownload) { & $recycleStage -Path $download }
         }
+    }
 
-        # 只核验驱动的签名，不在暂存过程中载入驱动。
-        $signature = Get-AuthenticodeSignature -LiteralPath $files[$lock.driver.path]
-        if ($signature.Status -ne 'Valid' -or $signature.SignatureType -ne 'Authenticode' -or
-            $signature.SignerCertificate.Thumbprint -notin $lock.driver.signerThumbprints) {
-            throw "WinDivert 驱动未通过锁定的 Authenticode 签名验证（状态：$($signature.Status)）。"
-        }
-    } finally {
-        if ($createdDownload) { & $recycleStage -Path $download }
+    # 只核验驱动的签名，不在暂存过程中载入驱动。
+    $signature = Get-AuthenticodeSignature -LiteralPath $files[$lock.driver.path]
+    if ($signature.Status -ne 'Valid' -or $signature.SignatureType -ne 'Authenticode' -or
+        $signature.SignerCertificate.Thumbprint -notin $lock.driver.signerThumbprints) {
+        throw "WinDivert 驱动未通过锁定的 Authenticode 签名验证（状态：$($signature.Status)）。"
     }
 
     $completed = $true

@@ -71,6 +71,12 @@ internal sealed class NativeDivertPacket(
 // 单包未通过或不能注入；捕获循环可丢弃该包，句柄并未整体失效。
 internal sealed class NativeDivertPacketException(string message, Exception inner = null) : IOException(message, inner);
 
+internal sealed class NativeDivertStartupException(NativeDivertDevice device, Exception startup, Exception cleanup)
+    : AggregateException("WinDivert 启动失败且物理接管尚未确认恢复。", startup, cleanup)
+{
+    internal NativeDivertDevice Device { get; } = device;
+}
+
 internal readonly record struct NativeDivertDecodeCount(string Stage, string Status, int IpVersion,
     string Transport, int ChecksumBits, long Count);
 
@@ -79,7 +85,7 @@ internal sealed record NativeDivertReceiveSnapshot(long RecvSuccess, long Recv12
     long TunIfIdx, long DecodeRejected, long AddressFamilyMismatch, long QueueFull,
     NativeDivertDecodeCount[] DecodeCounts);
 
-internal sealed class NativeDivertDevice : IAsyncDisposable
+internal sealed partial class NativeDivertDevice : IAsyncDisposable
 {
     // 2.2.2 的 dll/windivert.c 使用 WINDIVERT_DEVICE_NAME，其值在 include/windivert_device.h 中定义。
     private const string ServiceName = "WinDivert";
@@ -98,7 +104,8 @@ internal sealed class NativeDivertDevice : IAsyncDisposable
     private static readonly DecodeStage[] DecodeStages = Enum.GetValues<DecodeStage>();
     private static readonly NativeIpPacketStatus[] DecodeStatuses = Enum.GetValues<NativeIpPacketStatus>();
     private static readonly object OpenGate = new();
-    private static bool activeFilter;
+    // 未确认关闭的设备必须继续持有 DLL、驱动文件与原始句柄，供恢复重试。
+    private static NativeDivertDevice activeDevice;
     private static long nextGeneration;
     private readonly long _generation = Interlocked.Increment(ref nextGeneration);
     private readonly uint _tunInterfaceIndex;
@@ -115,6 +122,7 @@ internal sealed class NativeDivertDevice : IAsyncDisposable
     private readonly object _closeGate = new();
     private Task _closingTask;
     private volatile bool _closing;
+    private volatile bool _resourcesReleased;
     private Exception _receiveFailure;
     private long _dropped;
     private long _recvSuccess, _recv122, _recvError, _invalidLength, _invalidNetworkEvent;
@@ -202,7 +210,8 @@ internal sealed class NativeDivertDevice : IAsyncDisposable
     {
         VerifiedModule files = LoadVerifiedModule(dllPath, dllHash, driverHash);
         DivertHandle handle = null;
-        bool started = false, openedFilter = false;
+        NativeDivertDevice device = null;
+        bool readerStarted = false;
         try
         {
             var library = files.Library;
@@ -214,39 +223,48 @@ internal sealed class NativeDivertDevice : IAsyncDisposable
             lock (OpenGate)
             {
                 cancellation.ThrowIfCancellationRequested();
-                if (activeFilter)
+                if (activeDevice != null)
                     throw new InvalidOperationException("RoutingStudio 已有 WinDivert 物理接管句柄。");
                 bool existing = NativeDivertService.VerifyExistingOrAbsent(files.Driver, driverHash, out var existingSys);
                 files.ExistingDriver = existingSys;
                 handle.Open(GetExport<OpenDelegate>(library, "WinDivertOpen"), BuildFilter(tunInterfaceIndex),
                     existing ? NoInstall : 0);
-                activeFilter = openedFilter = true;
+                device = new NativeDivertDevice(files, handle, tunInterfaceIndex, receive, send, shutdown);
+                activeDevice = device;
                 NativeDivertService.VerifyVersion(handle.GetParam(getParam, VersionMajor),
                     handle.GetParam(getParam, VersionMinor));
             }
             cancellation.ThrowIfCancellationRequested();
-            var device = new NativeDivertDevice(files, handle, tunInterfaceIndex, receive, send, shutdown);
             new Thread(device.ReadLoop) { IsBackground = true, Name = "RoutingStudio WinDivert receive" }.Start();
-            started = true;
+            readerStarted = true;
             return device;
         }
-        finally
+        catch (Exception failure)
         {
-            if (!started)
+            if (device == null)
             {
-                try
-                {
-                    handle?.Dispose();
-                    if (openedFilter && handle.CloseError == null)
-                        ReleaseFilter();
-                }
+                try { handle?.Dispose(); }
                 finally { files.Dispose(); }
             }
+            else RollbackStartup(device, failure, readerStarted);
+            throw;
+        }
+    }
+
+    private static void RollbackStartup(NativeDivertDevice device, Exception failure, bool readerStarted)
+    {
+        if (!readerStarted) device._readerEnded.TrySetResult();
+        try { device.DisposeAsync().AsTask().GetAwaiter().GetResult(); }
+        catch (Exception cleanup)
+        {
+            if (!device.RecoveryConfirmed)
+                throw new NativeDivertStartupException(device, failure, cleanup);
+            throw new AggregateException("WinDivert 启动及收尾报告失败。", failure, cleanup);
         }
     }
 
     // https://reqrypt.org/windivert-doc.html#filter_language
-    // IPv4/IPv6 DHCP 在单播续租时仍须通过；组播和 IPv4 有限广播不进入应用分流。
+    // IPv4/IPv6 DHCP 在单播续租时仍须通过。组播和有限广播留给 Windows；定向广播按捕获接口的实时前缀判断。
     // 2.2.2 的 DSL 只允许否定单个测试，DHCP 端口对须用等价的逐项不等式。
     internal static string BuildFilter(uint tunInterfaceIndex)
     {
@@ -254,8 +272,9 @@ internal sealed class NativeDivertDevice : IAsyncDisposable
         string index = tunInterfaceIndex.ToString(CultureInfo.InvariantCulture);
         return $"outbound and !loopback and ifIdx != {index} and (tcp or udp) and " +
             "(not ip or (ip.DstAddr != 255.255.255.255 and " +
+            "(ip.DstAddr < 127.0.0.0 or ip.DstAddr > 127.255.255.255) and " +
             "(ip.DstAddr < 224.0.0.0 or ip.DstAddr > 239.255.255.255))) and " +
-            "(not ipv6 or ipv6.DstAddr < ff00::) and " +
+            "(not ipv6 or (ipv6.DstAddr != ::1 and ipv6.DstAddr < ff00::)) and " +
             "(not udp or ((udp.SrcPort != 68 or udp.DstPort != 67) and " +
             "(udp.SrcPort != 67 or udp.DstPort != 68) and " +
             "(udp.SrcPort != 546 or udp.DstPort != 547) and (udp.SrcPort != 547 or udp.DstPort != 546)))";
@@ -286,17 +305,31 @@ internal sealed class NativeDivertDevice : IAsyncDisposable
     {
         ArgumentNullException.ThrowIfNull(packet);
         cancellation.ThrowIfCancellationRequested();
+        if (!NativeEgress.MatchesOwnedOutbound(packet))
+            throw new NativeDivertPacketException("原包已没有有效的自有物理套接字登记。");
+        ReinjectCaptured(packet, cancellation);
+        return ValueTask.CompletedTask;
+    }
+
+    internal bool TryReinjectDirectedBroadcast(NativeDivertPacket packet, CancellationToken cancellation)
+    {
+        if (packet.Info.Protocol != ProtocolType.Udp ||
+            !NativeEgress.IsDirectedBroadcast(packet.Metadata.IfIdx, packet.Info.DestinationAddress))
+            return false;
+        // 保留源地址、端口与负载，由 Windows 现有的本地 /32 路由选网卡。
+        ReinjectCaptured(packet, cancellation);
+        return true;
+    }
+
+    private void ReinjectCaptured(NativeDivertPacket packet, CancellationToken cancellation)
+    {
+        cancellation.ThrowIfCancellationRequested();
         if (packet.Metadata.Generation != _generation)
             throw new ArgumentException("物理原包不属于本次 WinDivert 接管。", nameof(packet));
-        if (!NativeEgress.MatchesOwnedOutbound(packet.Metadata.OriginalFlow, packet.Metadata.InterfaceIndex,
-            packet.Metadata.Timestamp))
-            throw new NativeDivertPacketException("原包已没有有效的自有物理套接字登记。");
         if (!packet.ClaimOriginal())
             throw new InvalidOperationException("同一个 WinDivert 原包不能重复回送。");
-
-        // 同一优先级不会再次截获；回送使用与 Bytes 相同的已校验字节，只修正了必要的校验和。
+        // 同一优先级不会再次截获；回送原报文，只修正了必要的校验和。
         SendPacket(packet.Normalized, packet.ReinjectAddress, cancellation);
-        return ValueTask.CompletedTask;
     }
 
     internal ValueTask InjectInboundAsync(ReadOnlyMemory<byte> reply, NativeDivertMetadata metadata,
@@ -382,6 +415,7 @@ internal sealed class NativeDivertDevice : IAsyncDisposable
             Volatile.Write(ref _receiveFailure, failure);
             _packets.Writer.TryComplete(failure);
             _readerEnded.TrySetResult();
+            CompleteRecovery();
             if (failure != null) _ = BeginClose();
         }
     }
@@ -503,13 +537,18 @@ internal sealed class NativeDivertDevice : IAsyncDisposable
     }
 
     public ValueTask DisposeAsync() => new(BeginClose());
+    internal bool RecoveryConfirmed => _resourcesReleased;
+    internal Task ClosingTask => _closingTask ?? Task.CompletedTask;
 
     private Task BeginClose()
     {
         lock (_closeGate)
         {
             _closing = true;
-            return _closingTask ??= CloseCoreAsync();
+            if (RecoveryConfirmed) return Task.CompletedTask;
+            if (_closingTask == null || _closingTask.IsCompleted)
+                _closingTask = CloseCoreAsync();
+            return _closingTask;
         }
     }
 
@@ -518,13 +557,14 @@ internal sealed class NativeDivertDevice : IAsyncDisposable
         int? shutdownError = null;
         try
         {
-            if (_shutdown(_nativeHandle, ShutdownBoth) == 0)
+            if (!_handle.IsClosed && _shutdown(_nativeHandle, ShutdownBoth) == 0)
             {
                 shutdownError = Marshal.GetLastPInvokeError();
                 // 正常情况下 Shutdown 唤醒接收线程；失败时关闭句柄以撤下过滤器并中断接收。
-                lock (_sendGate) _handle.Dispose();
+                lock (_sendGate) _handle.TryClose();
             }
-            await _readerEnded.Task.ConfigureAwait(false);
+            // 关闭句柄后接收线程通常立即退出；驱动异常时不能让停止永久等待。
+            await _readerEnded.Task.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
             _packets.Writer.TryComplete();
             while (_packets.Reader.TryRead(out _)) { }
         }
@@ -532,11 +572,9 @@ internal sealed class NativeDivertDevice : IAsyncDisposable
         {
             try
             {
-                lock (_sendGate) _handle.Dispose();
-                if (_handle.CloseError == null)
-                    ReleaseFilter();
+                lock (_sendGate) _handle.TryClose();
             }
-            finally { _files.Dispose(); }
+            finally { CompleteRecovery(); }
         }
         if (_handle.CloseError is int closeError)
             throw Win32Failure("WinDivertClose 关闭物理接管句柄", closeError);
@@ -544,9 +582,18 @@ internal sealed class NativeDivertDevice : IAsyncDisposable
             throw Win32Failure("WinDivertShutdown 停止物理接管", error);
     }
 
-    private static void ReleaseFilter()
+    private void CompleteRecovery()
     {
-        lock (OpenGate) activeFilter = false;
+        lock (_closeGate)
+        {
+            if (_resourcesReleased || !_readerEnded.Task.IsCompleted ||
+                !_handle.IsClosed || _handle.CloseError != null) return;
+            // 接收线程已离开原生调用且句柄确实关闭后，才能卸载 DLL 和解除独占。
+            _files.Dispose();
+            lock (OpenGate)
+                if (ReferenceEquals(activeDevice, this)) activeDevice = null;
+            _resourcesReleased = true;
+        }
     }
 
     private static VerifiedModule LoadVerifiedModule(string dllPath, string expectedDllSha256, string expectedDriverSha256)
@@ -679,6 +726,20 @@ internal sealed class NativeDivertDevice : IAsyncDisposable
     private sealed class DivertHandle(CloseDelegate close) : SafeHandleZeroOrMinusOneIsInvalid(true)
     {
         internal int? CloseError { get; private set; }
+
+        internal bool TryClose()
+        {
+            if (IsClosed || IsInvalid) return CloseError == null;
+            if (close(handle) == 0)
+            {
+                CloseError = Marshal.GetLastPInvokeError();
+                return false;
+            }
+            CloseError = null;
+            SetHandleAsInvalid();
+            Dispose();
+            return true;
+        }
 
         internal void Open(OpenDelegate open, string filter, ulong flags)
         {

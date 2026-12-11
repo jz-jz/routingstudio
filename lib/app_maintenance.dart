@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
 
+import 'routing_design.dart';
+
 typedef MaintenanceCommand =
     Future<void> Function(String, [Map<String, Object?>]);
 
@@ -9,6 +11,7 @@ class AppMaintenance extends StatelessWidget {
     required this.update,
     required this.command,
     required this.enabled,
+    this.canRecheckRecovery = false,
     this.startup,
     this.android = false,
   });
@@ -17,6 +20,7 @@ class AppMaintenance extends StatelessWidget {
   final Map<String, dynamic>? startup;
   final MaintenanceCommand command;
   final bool enabled;
+  final bool canRecheckRecovery;
   final bool android;
 
   @override
@@ -34,6 +38,7 @@ class AppMaintenance extends StatelessWidget {
           'checking' => '正在检查最新版本…',
           'downloading' => '正在下载更新…',
           'preparing' => '正在校验和准备更新…',
+          'applying' => '正在切换新版界面与核心，已有连接继续保持…',
           'ready' => android ? '更新已校验，等待系统确认安装。' : '更新已准备好。',
           'available' => '发现新版本 $latest',
           'current' => '已是最新版本',
@@ -74,11 +79,13 @@ class AppMaintenance extends StatelessWidget {
                   children: [
                     OutlinedButton.icon(
                       key: const ValueKey('check-app-update'),
-                      onPressed: enabled && !busy
+                      onPressed: canRecheckRecovery
+                          ? () => command('recheckUpdateRecovery')
+                          : enabled && !busy
                           ? () => command('checkUpdate')
                           : null,
                       icon: const Icon(Icons.refresh_rounded, size: 18),
-                      label: const Text('检查最新版本'),
+                      label: Text(canRecheckRecovery ? '重新核验恢复' : '检查最新版本'),
                     ),
                     if (latest != null && !ready && !busy && phase != 'current')
                       FilledButton.icon(
@@ -96,26 +103,24 @@ class AppMaintenance extends StatelessWidget {
                             ? () => command('installUpdate')
                             : null,
                         icon: const Icon(Icons.system_update_alt, size: 18),
-                        label: Text(android ? '安装更新' : '重启并更新'),
+                        label: Text(android ? '安装更新' : '立即热更新'),
                       ),
                     if (busy)
                       TextButton(
                         key: const ValueKey('cancel-app-update'),
-                        onPressed: enabled
-                            ? () => command('cancelUpdate')
-                            : null,
+                        onPressed: () => command('cancelUpdate'),
                         child: const Text('取消'),
                       ),
                   ],
                 ),
-                SwitchListTile.adaptive(
+                RoutingSwitchTile(
                   key: const ValueKey('automatic-app-update'),
                   contentPadding: EdgeInsets.zero,
                   title: const Text('自动更新'),
                   subtitle: Text(
                     android
                         ? '打开应用时检查并下载；前台且 VPN 停止时由 Android 确认安装。'
-                        : '后台检查并下载；未连接且规则已保存时更新，分流期间等待重启。',
+                        : '后台下载并校验，规则保存后自动热更新；已有连接保持，新连接使用新版核心。',
                   ),
                   value: update['automatic'] == true,
                   onChanged: enabled
@@ -131,7 +136,7 @@ class AppMaintenance extends StatelessWidget {
           const SizedBox(height: 14),
           Card(
             margin: EdgeInsets.zero,
-            child: SwitchListTile.adaptive(
+            child: RoutingSwitchTile(
               key: const ValueKey('startup-enabled'),
               contentPadding: const EdgeInsets.symmetric(
                 horizontal: 18,

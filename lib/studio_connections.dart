@@ -10,7 +10,7 @@ enum _ConnectionMode {
   final String tabKey;
 }
 
-const _connectionScope = '仅监控经过本工作台的流量，不读取 UniVPN 或 Clash 的外部连接。';
+const _connectionScope = '显示 RoutingStudio 接管的连接与实际出口。';
 
 String _trafficBytes(int bytes) {
   if (bytes >= 1024 * 1024 * 1024) {
@@ -21,6 +21,12 @@ String _trafficBytes(int bytes) {
   }
   if (bytes >= 1024) return '${(bytes / 1024).toStringAsFixed(1)} KiB';
   return '$bytes B';
+}
+
+String _connectionApplication(Json item) {
+  final process = item['process'] as String? ?? '未识别';
+  final application = item['application'] as String?;
+  return application == null ? '来源：$process' : '应用：$application';
 }
 
 class _ConnectionProbe extends StatelessWidget {
@@ -58,8 +64,11 @@ class _LiveConnections extends StatelessWidget {
     required this.stale,
     required this.issue,
     required this.running,
+    required this.manualCapture,
     required this.probe,
     required this.onRoute,
+    this.readTrace,
+    this.command,
   });
 
   final List<Json> connections;
@@ -67,8 +76,11 @@ class _LiveConnections extends StatelessWidget {
   final bool stale;
   final String? issue;
   final bool running;
+  final bool manualCapture;
   final Widget? probe;
   final Future<void> Function(int, String)? onRoute;
+  final Future<Json> Function(String flowId, int after)? readTrace;
+  final StudioCommand? command;
 
   @override
   Widget build(BuildContext context) => Column(
@@ -97,7 +109,9 @@ class _LiveConnections extends StatelessWidget {
             _ => '当前没有实时连接',
           },
           description: running
-              ? '将本机代理地址填入目标应用，再从该应用发起连接。'
+              ? manualCapture
+                    ? '将本机代理地址填入目标应用，再从该应用发起连接。'
+                    : '从目标应用发起连接，RoutingStudio 会按已保存的规则选择出口。'
               : '启动代理后，可以在这里查看正在经过本工作台的连接。',
         ),
         ?probe,
@@ -119,16 +133,41 @@ class _LiveConnections extends StatelessWidget {
                         style: const TextStyle(fontWeight: FontWeight.w700),
                       ),
                     ),
+                    if (readTrace case final read?)
+                      IconButton(
+                        tooltip: '查看连接报文',
+                        onPressed: () => _showConnectionTrace(
+                          context,
+                          flowId: item['id'] as String,
+                          target: item['target'] as String,
+                          readTrace: read,
+                          command: running && !stale ? command : null,
+                        ),
+                        icon: const Icon(Icons.data_object_rounded, size: 20),
+                      ),
                     _ConnectionActions(item: item, onRoute: onRoute),
                   ],
                 ),
                 const SizedBox(height: 3),
                 Text(
-                  '应用：${switch (item['process']) {
+                  '应用：${switch (item['application'] ?? item['process']) {
                     final String process when process.isNotEmpty => process,
                     _ => '未识别',
                   }} · ${item['network']}',
                 ),
+                if (item['application'] != null &&
+                    item['application'] != item['process'])
+                  ExpansionTile(
+                    key: PageStorageKey('process-details-${item['id']}'),
+                    tilePadding: EdgeInsets.zero,
+                    title: const Text('进程详情'),
+                    children: [
+                      Align(
+                        alignment: Alignment.centerLeft,
+                        child: Text('来源进程：${item['process'] ?? '未识别'}'),
+                      ),
+                    ],
+                  ),
                 Text('实际出口：${item['outlet']}'),
                 Text(
                   '命中规则：${_matchedRuleLabel(item['matchedRule'] as String?, missing: '未提供')}',
@@ -154,6 +193,22 @@ class _LiveConnections extends StatelessWidget {
   );
 }
 
+enum _LogLevel {
+  all('全部'),
+  info('信息'),
+  warning('警告'),
+  error('错误');
+
+  const _LogLevel(this.label);
+  final String label;
+
+  bool matches(Json item) {
+    if (this == all) return true;
+    final level = (item['level'] as String).toLowerCase();
+    return level == name || (this == warning && level == 'warn');
+  }
+}
+
 class _RuntimeLogs extends StatefulWidget {
   const _RuntimeLogs({
     required this.logs,
@@ -171,6 +226,23 @@ class _RuntimeLogs extends StatefulWidget {
 }
 
 class _RuntimeLogsState extends State<_RuntimeLogs> {
+  static const _levelStorageKey = 'runtime-log-level';
+  _LogLevel _level = _LogLevel.all;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final bucket = PageStorage.maybeOf(context);
+    final saved = bucket?.readState(context, identifier: _levelStorageKey);
+    _level = saved as _LogLevel? ?? _LogLevel.all;
+  }
+
+  void _selectLevel(_LogLevel level) {
+    final bucket = PageStorage.maybeOf(context);
+    bucket?.writeState(context, level, identifier: _levelStorageKey);
+    setState(() => _level = level);
+  }
+
   String _metadata(Json item) =>
       '${item['time']} · ${item['level']} · ${item['source']}';
 
@@ -179,9 +251,11 @@ class _RuntimeLogsState extends State<_RuntimeLogs> {
     final query = widget.search.text.trim().toLowerCase();
     final visible = widget.logs
         .where(
-          (item) => '${_metadata(item)} ${item['message']}'
-              .toLowerCase()
-              .contains(query),
+          (item) =>
+              _level.matches(item) &&
+              '${_metadata(item)} ${item['message']}'.toLowerCase().contains(
+                query,
+              ),
         )
         .toList();
     return Column(
@@ -200,6 +274,22 @@ class _RuntimeLogsState extends State<_RuntimeLogs> {
             prefixIcon: Icon(Icons.search_rounded),
           ),
           onChanged: (_) => setState(() {}),
+        ),
+        const SizedBox(height: 8),
+        Wrap(
+          spacing: 8,
+          runSpacing: 4,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            const Text('级别', style: TextStyle(color: gray)),
+            for (final level in _LogLevel.values)
+              ChoiceChip(
+                key: ValueKey('log-level-${level.name}'),
+                label: Text(level.label),
+                selected: _level == level,
+                onSelected: (_) => _selectLevel(level),
+              ),
+          ],
         ),
         const SizedBox(height: 8),
         Wrap(
@@ -231,7 +321,7 @@ class _RuntimeLogsState extends State<_RuntimeLogs> {
             title: widget.logs.isEmpty ? '暂无运行日志' : '没有匹配的运行日志',
             description: widget.logs.isEmpty
                 ? '工作台启动代理、监听端口或导入站点后，相应事件会显示在这里。'
-                : '可按时间、级别、来源或内容重新搜索。',
+                : '可调整日志级别或搜索词。',
           ),
         for (final item in visible)
           Padding(
@@ -271,7 +361,8 @@ class _ConnectionActions extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final host = item['host'] as String?;
-    final process = item['process'] as String?;
+    final process =
+        item['application'] as String? ?? item['process'] as String?;
     final domain =
         host != null &&
             host.contains('.') &&

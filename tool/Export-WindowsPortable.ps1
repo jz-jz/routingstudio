@@ -5,6 +5,7 @@ param(
     [Parameter(Mandatory)][string] $BridgePublish,
     [Parameter(Mandatory)][string] $RestoreAssets,
     [Parameter(Mandatory)][string] $OutputDirectory,
+    [string] $WinDivertInputDirectory,
     [switch] $InstallerPayload
 )
 
@@ -95,7 +96,8 @@ try {
     $wintun = $null
     try {
         $wintun = & (Join-Path $PSScriptRoot 'Stage-Wintun.ps1') -OutputDirectory $driverStage
-        $winDivert = & (Join-Path $PSScriptRoot 'Stage-WinDivert.ps1') -OutputDirectory (Join-Path $driverStage 'windivert')
+        $winDivert = & (Join-Path $PSScriptRoot 'Stage-WinDivert.ps1') -OutputDirectory (Join-Path $driverStage 'windivert') `
+            -InputDirectory $WinDivertInputDirectory
         $files = [ordered]@{}
         foreach ($relative in (& $checkPayload -Layout)) {
             $source = if ($wintun.Files.Contains($relative)) {
@@ -164,12 +166,15 @@ Windows 需要 Microsoft Visual C++ x64 运行库；缺失时请从微软官方�
 高级模式「仅本地入口」需要在目标应用中手动配置「代理地址」页提供的 HTTP/SOCKS5 地址；监听成功不表示系统分流已启用。
 「检测出口 IP」会通过所选入口和本机当前网络分别访问 ipify，失败时尝试 Cloudflare 和 Amazon 的 IP 检测服务；相应网站会看到请求的公网 IP。
 命中 DIRECT 时，两边可能相同；网络失败会显示具体原因，不会伪造 IP。
-UniVPN 站点可补填用户名后发起网关认证，密码仅供本次认证。网关认证成功只表示隧道建立；系统流量是否接入请查看独立状态。
+UniVPN 站点可补填用户名后发起网关认证。勾选「记住密码」后，密码由当前用户的 Windows 凭据管理器保存，可在账号窗口更新或忘记；验证码和票据不持久化。网关认证成功只表示隧道建立；系统流量是否接入请查看独立状态。
 UniVPN 当前覆盖 Legacy/v1 的 IPv4 通道；具体网关兼容性以真实认证结果为准。纯 IPv6 目标请使用支持 IPv6 的直连或代理出口。HTTP/SOCKS5 出口只支持 TCP，不支持的配置会明确拒绝。
 
 最小化或关闭窗口时，若托盘可用，程序会在后台继续运行。单击或双击托盘图标、再次打开程序可恢复窗口。
-完全退出可使用右上角「窗口菜单 → 退出程序」，或托盘右键菜单「退出 RoutingStudio」。未保存的规则会请求确认。
+完全退出可在「配置」点击「退出程序」，或使用托盘右键菜单「退出 RoutingStudio」。未保存的规则会请求确认。
 首次保存规则直接存入 bridge/workspace，不必额外选文件。连接日志只保存在内存中。
+自建规则与 Clash 导入规则均可单独启停，保存后保持内容与顺序；出口别名仅影响显示。日志支持级别过滤并与搜索叠加。
+连接报文默认不记录；在连接详情中手动开始后，仅采集后续数据且有内存上限。HTTPS 展示 TLS 密文，不解密，不自动保存到磁盘。
+常规界面和路由核心更新可在连接期间应用，新连接使用新版，已有连接自然结束。升级网络宿主接口或驱动仍需一次维护重启；首次迁入常驻宿主也需正常退出并重新打开。
 SHA256SUMS 校验发布文件，不包含清单自身、运行后生成的工作区和核心缓存。移动时请一起保留个人工作区。
 "@
         [IO.File]::WriteAllText((Join-Path $output '使用说明.txt'), $instructions + [char]10, $utf8)

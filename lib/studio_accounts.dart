@@ -25,7 +25,7 @@ class _UniVpnSettings extends StatelessWidget {
   final VoidCallback onImport;
   final VoidCallback onView;
   final VoidCallback onDetect;
-  final ValueChanged<bool> onAutoImport;
+  final Future<void> Function(bool) onAutoImport;
 
   @override
   Widget build(BuildContext context) {
@@ -54,7 +54,7 @@ class _UniVpnSettings extends StatelessWidget {
                     ),
                     Text('已保存 $saved 个站点'),
                     const Text(
-                      '导入只增加可选出口，请在规则中指定应用或域名使用它。认证不会自动全局接管。',
+                      '导入后可在分流规则和默认出口中选择账号。认证只影响使用该账号的连接。',
                       style: TextStyle(color: gray),
                     ),
                   ],
@@ -97,13 +97,11 @@ class _UniVpnSettings extends StatelessWidget {
               ),
             ],
           ),
-          CheckboxListTile(
+          RoutingSwitchTile(
             key: const ValueKey('auto-import-univpn'),
-            contentPadding: EdgeInsets.zero,
-            controlAffinity: ListTileControlAffinity.leading,
             title: const Text('启动时自动导入'),
             value: data['autoImport'] as bool,
-            onChanged: canChange ? (enabled) => onAutoImport(enabled!) : null,
+            onChanged: canChange ? onAutoImport : null,
           ),
         ],
       ),
@@ -119,6 +117,7 @@ class _SavedUniVpnSites extends StatefulWidget {
     this.inspect,
     this.trust,
     this.connect,
+    this.credentialCommand,
     this.disconnect,
     this.submitOtp,
     this.systemCaptureActive = false,
@@ -128,6 +127,7 @@ class _SavedUniVpnSites extends StatefulWidget {
   final Future<String?> Function(int index)? inspect;
   final Future<String?> Function(int index, String sha256)? trust;
   final _UniVpnConnect? connect;
+  final StudioCommand? credentialCommand;
   final Future<String?> Function(int index)? disconnect;
   final Future<String?> Function(int index, String code)? submitOtp;
   final bool systemCaptureActive;
@@ -206,7 +206,6 @@ class _SavedUniVpnSitesState extends State<_SavedUniVpnSites> {
                   : '系统流量接入：未启用。认证成功只表示网关隧道已建立。',
             ),
             const SizedBox(height: 6),
-            const Text('连接需要用户名。密码不保存，只在本次手动或按需连接中使用。'),
             for (final (index, gateway) in _gateways.indexed) ...[
               const Divider(),
               _SavedUniVpnGateway(
@@ -226,6 +225,7 @@ class _SavedUniVpnSitesState extends State<_SavedUniVpnSites> {
                 inspect: widget.inspect,
                 trust: widget.trust,
                 connect: widget.connect,
+                credentialCommand: widget.credentialCommand,
                 disconnect: widget.disconnect,
                 submitOtp: widget.submitOtp,
               ),
@@ -254,6 +254,7 @@ class _SavedUniVpnGateway extends StatefulWidget {
     this.inspect,
     this.trust,
     this.connect,
+    this.credentialCommand,
     this.disconnect,
     this.submitOtp,
   });
@@ -266,6 +267,7 @@ class _SavedUniVpnGateway extends StatefulWidget {
   final Future<String?> Function(int index)? inspect;
   final Future<String?> Function(int index, String sha256)? trust;
   final _UniVpnConnect? connect;
+  final StudioCommand? credentialCommand;
   final Future<String?> Function(int)? disconnect;
   final Future<String?> Function(int, String)? submitOtp;
 
@@ -280,6 +282,8 @@ class _SavedUniVpnGatewayState extends State<_SavedUniVpnGateway> {
   final _otp = TextEditingController();
   bool _showCredentials = false;
   bool _onDemand = false;
+  bool _rememberPassword = true;
+  bool _replacePassword = false;
   bool _showIdentity = false;
   bool _confirmingTrust = false;
   String? _pendingStatus;
@@ -287,6 +291,22 @@ class _SavedUniVpnGatewayState extends State<_SavedUniVpnGateway> {
   String? _error;
 
   Json? get _connection => widget.gateway['connection'] as Json?;
+  Json? get _credential => widget.gateway['credential'] as Json?;
+  List<Json> get _savedPasswords =>
+      (_credential?['saved'] as List? ?? const []).cast<Json>();
+  String? get _gatewayId => widget.credentialCommand == null
+      ? null
+      : _credential?['gatewayId'] as String?;
+  bool get _scopeHasPassword => _savedPasswords.any(
+    (scope) =>
+        scope['domain'] == _domain.text.trim() &&
+        scope['tlsName'] == _tlsName.text.trim().toLowerCase(),
+  );
+  bool get _useSavedPassword =>
+      _gatewayId != null &&
+      _scopeHasPassword &&
+      !_replacePassword &&
+      _secret.text.isEmpty;
   String? get _status => _connection?['status'] as String?;
   bool get _authenticated => _connection?['authenticated'] == true;
   bool get _needsOtp => _connection?['needsOtp'] == true;
@@ -296,6 +316,9 @@ class _SavedUniVpnGatewayState extends State<_SavedUniVpnGateway> {
   Json? get _identity => widget.gateway['serverIdentity'] as Json?;
   String? get _fingerprint => _identity?['certificateSha256'] as String?;
   String? get _pin => widget.gateway['certificateSha256'] as String?;
+  bool get _certificateFailure => _connection?['certificateIssue'] != null;
+  bool get _canCorrectTlsName =>
+      _connection?['certificateIssue'] == 'NameMismatch';
   bool get _certificateNeedsTrust {
     final fingerprint = _fingerprint;
     final pin = _pin;
@@ -327,7 +350,9 @@ class _SavedUniVpnGatewayState extends State<_SavedUniVpnGateway> {
       _awaitingSnapshot = false;
     }
     if (!_needsOtp && _otp.text.isNotEmpty) _otp.clear();
-    if ((!_canStart || _checkingServer || _certificateNeedsTrust) &&
+    if ((!_canStart ||
+            _checkingServer ||
+            (_certificateNeedsTrust && !_canCorrectTlsName)) &&
         _showCredentials) {
       _secret.clear();
       _showCredentials = false;
@@ -349,9 +374,16 @@ class _SavedUniVpnGatewayState extends State<_SavedUniVpnGateway> {
     final host = widget.gateway['host'] as String;
     _domain.text = host;
     _tlsName.text = host;
+    if (_savedPasswords.length == 1 && !_scopeHasPassword) {
+      final scope = _savedPasswords.single;
+      _domain.text = scope['domain'] as String;
+      _tlsName.text = scope['tlsName'] as String;
+    }
     setState(() {
       _showCredentials = true;
       _onDemand = false;
+      _rememberPassword = true;
+      _replacePassword = false;
       _error = null;
     });
   }
@@ -369,16 +401,19 @@ class _SavedUniVpnGatewayState extends State<_SavedUniVpnGateway> {
         !_canStart ||
         !_showCredentials ||
         _checkingServer ||
-        _certificateNeedsTrust) {
+        (_certificateNeedsTrust && !_canCorrectTlsName)) {
       return;
     }
     final domain = _domain.text.trim();
     final tlsName = _tlsName.text.trim();
-    if (_secret.text.isEmpty || domain.isEmpty || tlsName.isEmpty) {
+    final useSaved = _useSavedPassword;
+    if (domain.isEmpty ||
+        tlsName.isEmpty ||
+        (!useSaved && _secret.text.isEmpty)) {
       setState(
-        () => _error = _secret.text.isEmpty
-            ? '请输入 UniVPN 密码。'
-            : '请填写 UniVPN 认证域和 TLS 服务名。',
+        () => _error = domain.isEmpty || tlsName.isEmpty
+            ? '请填写 UniVPN 认证域和 TLS 服务名。'
+            : '请输入网关登录密码。',
       );
       return;
     }
@@ -386,9 +421,46 @@ class _SavedUniVpnGatewayState extends State<_SavedUniVpnGateway> {
     final onDemand = _onDemand;
     _secret.clear();
     _showCredentials = false;
+    final gatewayId = _gatewayId;
     _run(
       onDemand ? 'arming' : 'connecting',
-      () => widget.connect!(widget.index, secret, domain, tlsName, onDemand),
+      () => gatewayId != null
+          ? widget.credentialCommand!('connectUniVpn', {
+              'expectedGateway': gatewayId,
+              'domain': domain,
+              'tlsName': tlsName,
+              'onDemand': onDemand,
+              'remember': !useSaved && _rememberPassword,
+              'useSaved': useSaved,
+              if (!useSaved) 'secret': secret,
+            })
+          : widget.connect!(widget.index, secret, domain, tlsName, onDemand),
+    );
+  }
+
+  String _passwordScopeLabel(Json scope) =>
+      '${scope['domain']} · ${scope['tlsName']}';
+
+  void _selectPasswordScope(Json scope) {
+    _secret.clear();
+    setState(() {
+      _domain.text = scope['domain'] as String;
+      _tlsName.text = scope['tlsName'] as String;
+      _replacePassword = false;
+      _error = null;
+    });
+  }
+
+  void _forgetPassword(Json scope) {
+    final gatewayId = _gatewayId;
+    if (gatewayId == null || _pendingStatus != null) return;
+    _run(
+      'forgettingPassword',
+      () => widget.credentialCommand!('forgetUniVpnPassword', {
+        'expectedGateway': gatewayId,
+        'domain': scope['domain'],
+        'tlsName': scope['tlsName'],
+      }),
     );
   }
 
@@ -582,6 +654,7 @@ class _SavedUniVpnGatewayState extends State<_SavedUniVpnGateway> {
       'failed' => '网关连接失败',
       'inspectingCertificate' => '正在检查服务器证书…',
       'trustingCertificate' => '正在保存证书指纹…',
+      'forgettingPassword' => '正在清除已保存密码…',
       _ => '正在等待网关状态…',
     };
     final error =
@@ -597,11 +670,21 @@ class _SavedUniVpnGatewayState extends State<_SavedUniVpnGateway> {
         _field('用户名', hasUsername ? username : null),
         if (widget.gateway['policy'] case final String policy)
           _field('规则出口', policy),
+        if (hasUsername && _credential != null)
+          Text(switch (_credential?['error']) {
+            final String error => error,
+            _ when _savedPasswords.isNotEmpty => '网关密码已保存',
+            _ => '网关密码未保存',
+          }),
         Semantics(liveRegion: true, child: Text(status)),
         if (_authenticated && !pending && address != null)
           Text('隧道虚拟地址：$address'),
         if (_status == 'failed' && !pending && !_showCredentials)
-          const Text('失败后不会自动重试，可手动重新连接或启用按需。'),
+          Text(
+            _certificateFailure
+                ? '请先检查并核对网关证书，确认身份后再重新连接。'
+                : '失败后不会自动重试，可手动重新连接或启用按需。',
+          ),
         if (!_showCredentials && !pending) ...[
           if (_certificateNeedsTrust)
             Text(
@@ -612,7 +695,8 @@ class _SavedUniVpnGatewayState extends State<_SavedUniVpnGateway> {
             const Text('已固定此站点的证书指纹。')
           else if (_identity?['certificateTrusted'] == true)
             const Text('服务器证书受系统信任。'),
-          if (_identity case final Json identity when _showIdentity) ...[
+          if (_identity case final Json identity
+              when _showIdentity || _certificateFailure) ...[
             const SizedBox(height: 8),
             _certificateDetails(identity),
           ],
@@ -637,19 +721,73 @@ class _SavedUniVpnGatewayState extends State<_SavedUniVpnGateway> {
           if (_onDemand)
             const Text(
               '命中此出口时才连接。5 分钟无实际流量会断开并继续待命。'
-              '关闭按需、停止代理或退出程序会清除本次凭据。',
+              '关闭按需、停止代理或退出程序会结束本次待命。',
               style: TextStyle(color: gray),
             ),
           const SizedBox(height: 8),
-          _privateField(
-            key: ValueKey('univpn-secret-${widget.index}'),
-            label: '本次密码',
-            controller: _secret,
-            submit: _connect,
-            autofocus: true,
-          ),
+          if (_useSavedPassword) ...[
+            const Text('将使用已保存的网关密码。'),
+            if (_domain.text != host || _tlsName.text != host.toLowerCase())
+              Text('认证域 ${_domain.text} · TLS ${_tlsName.text}'),
+          ] else ...[
+            _privateField(
+              key: ValueKey('univpn-secret-${widget.index}'),
+              label: '网关登录密码',
+              controller: _secret,
+              submit: _connect,
+              autofocus: true,
+            ),
+            if (_gatewayId != null)
+              CheckboxListTile(
+                key: const ValueKey('remember-univpn-password'),
+                contentPadding: EdgeInsets.zero,
+                controlAffinity: ListTileControlAffinity.leading,
+                title: const Text('记住密码'),
+                subtitle: const Text('确认操作时保存到 Windows 凭据管理器'),
+                value: _rememberPassword,
+                onChanged: (value) =>
+                    setState(() => _rememberPassword = value!),
+              ),
+          ],
+          if (_gatewayId != null && _scopeHasPassword)
+            Align(
+              alignment: Alignment.centerLeft,
+              child: TextButton(
+                onPressed: () {
+                  final replace = _useSavedPassword;
+                  _secret.clear();
+                  setState(() {
+                    _replacePassword = replace;
+                    _rememberPassword = true;
+                    _error = null;
+                  });
+                },
+                child: Text(_useSavedPassword ? '更新密码' : '使用已保存密码'),
+              ),
+            ),
+          if (_gatewayId != null &&
+              (_savedPasswords.length > 1 ||
+                  (_savedPasswords.isNotEmpty && !_scopeHasPassword)))
+            Align(
+              alignment: Alignment.centerLeft,
+              child: PopupMenuButton<Json>(
+                onSelected: _selectPasswordScope,
+                itemBuilder: (_) => [
+                  for (final scope in _savedPasswords)
+                    PopupMenuItem(
+                      value: scope,
+                      child: Text(_passwordScopeLabel(scope)),
+                    ),
+                ],
+                child: const Padding(
+                  padding: EdgeInsets.symmetric(vertical: 8),
+                  child: Text('选择已保存的认证配置'),
+                ),
+              ),
+            ),
           ExpansionTile(
             tilePadding: EdgeInsets.zero,
+            initiallyExpanded: _canCorrectTlsName,
             expandedCrossAxisAlignment: CrossAxisAlignment.stretch,
             title: const Text('高级设置'),
             children: [
@@ -657,11 +795,13 @@ class _SavedUniVpnGatewayState extends State<_SavedUniVpnGateway> {
               const SizedBox(height: 8),
               TextField(
                 controller: _domain,
+                onChanged: (_) => setState(() {}),
                 decoration: const InputDecoration(labelText: '认证域'),
               ),
               const SizedBox(height: 8),
               TextField(
                 controller: _tlsName,
+                onChanged: (_) => setState(() {}),
                 decoration: const InputDecoration(labelText: 'TLS 服务名'),
               ),
             ],
@@ -700,14 +840,51 @@ class _SavedUniVpnGatewayState extends State<_SavedUniVpnGateway> {
                 onPressed: _canStart && !pending ? widget.edit : null,
                 child: Text(hasUsername ? '编辑用户名' : '补充用户名'),
               ),
-              if (_canStart && !pending && widget.connect != null)
+              if (_canStart &&
+                  !pending &&
+                  (_gatewayId != null || widget.connect != null))
                 FilledButton(
-                  onPressed: hasUsername && !_certificateNeedsTrust
+                  onPressed: _certificateFailure
+                      ? widget.inspect == null
+                            ? null
+                            : _inspectCertificate
+                      : hasUsername && !_certificateNeedsTrust
                       ? _openCredentials
                       : null,
-                  child: const Text('连接网关'),
+                  child: Text(_certificateFailure ? '检查并核对证书' : '连接网关'),
                 ),
-              if (_canStart && widget.inspect != null)
+              if (_canStart &&
+                  !pending &&
+                  _canCorrectTlsName &&
+                  (_gatewayId != null || widget.connect != null))
+                OutlinedButton(
+                  onPressed: hasUsername ? _openCredentials : null,
+                  child: const Text('修改 TLS 服务名'),
+                ),
+              if (_gatewayId != null && _savedPasswords.length == 1)
+                TextButton(
+                  onPressed: pending
+                      ? null
+                      : () => _forgetPassword(_savedPasswords.single),
+                  child: const Text('忘记密码'),
+                ),
+              if (_gatewayId != null && _savedPasswords.length > 1)
+                PopupMenuButton<Json>(
+                  enabled: !pending,
+                  onSelected: _forgetPassword,
+                  itemBuilder: (_) => [
+                    for (final scope in _savedPasswords)
+                      PopupMenuItem(
+                        value: scope,
+                        child: Text(_passwordScopeLabel(scope)),
+                      ),
+                  ],
+                  child: const Padding(
+                    padding: EdgeInsets.symmetric(horizontal: 12, vertical: 12),
+                    child: Text('忘记密码'),
+                  ),
+                ),
+              if (_canStart && widget.inspect != null && !_certificateFailure)
                 OutlinedButton.icon(
                   onPressed: pending ? null : _inspectCertificate,
                   icon: const Icon(Icons.verified_user_outlined, size: 17),

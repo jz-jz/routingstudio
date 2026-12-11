@@ -5,8 +5,15 @@ using System.Security.Authentication;
 
 namespace RoutingStudio;
 
+internal sealed class UniVpnOutletUnavailableException(bool certificatePending) : IOException(certificatePending
+    ? "证书待确认，本次未发起认证" : "UniVPN 账号未认证，本次未发起连接")
+{
+    internal bool CertificatePending { get; } = certificatePending;
+}
+
 internal sealed class ConnectionRecord
 {
+    internal readonly Guid Id;
     internal readonly DateTime Time = DateTime.Now;
     internal readonly string Target;
     internal readonly string Outlet;
@@ -14,21 +21,31 @@ internal sealed class ConnectionRecord
     internal readonly string MatchedRule;
     internal readonly string Network;
     internal readonly string Host;
+    internal readonly string OriginalAddress;
     internal readonly int Port;
     internal readonly string Process;
+    internal readonly string Application;
+    internal readonly string[] ProcessAncestors;
+    internal bool CertificatePending;
 
-    internal ConnectionRecord(string target, string outlet, string problem, string matchedRule, string network, ProxyRequest request = null)
+    internal ConnectionRecord(string target, string outlet, string problem, string matchedRule, string network,
+        ProxyRequest request = null, string application = null)
     {
         Target = target; Outlet = outlet; Problem = problem; MatchedRule = matchedRule; Network = network;
         Host = request?.Host; Port = request?.Port ?? 0; Process = request?.Process;
+        Id = request?.FlowId ?? Guid.Empty;
+        OriginalAddress = request?.OriginalAddress?.ToString();
+        Application = application;
+        ProcessAncestors = request?.ProcessAncestors ?? [];
     }
 }
 
 internal sealed class ProxyEngine : IDisposable
 {
-    private sealed class Runtime(NativeRoutingPlan plan, ProxyEndpoints endpoints)
+    private sealed class Runtime(HotCorePlan plan, ProxyEndpoints endpoints, string configuration)
     {
-        internal readonly NativeRoutingPlan Plan = plan;
+        internal readonly HotCorePlan Plan = plan;
+        internal readonly string Configuration = configuration;
         internal readonly ProxyEndpoints Endpoints = endpoints;
         internal readonly Dictionary<int, string> Applications = endpoints.Applications
             .ToDictionary(entry => entry.Value, entry => entry.Key);
@@ -53,6 +70,13 @@ internal sealed class ProxyEngine : IDisposable
         internal readonly string StartedAt = DateTime.Now.ToString("HH:mm:ss");
     }
 
+    private sealed class RawFlow(ProxyRequest request, NativeRouteDecision decision)
+    {
+        internal readonly ProxyRequest Request = request;
+        internal readonly RouteInfo Info = new(request.FlowId, "udp") { Decision = decision, Connected = true };
+        internal long Uploaded, Downloaded;
+    }
+
     private sealed class TransparentFlow(ProxyEngine owner, Runtime current, CancellationTokenSource linked) : IDisposable
     {
         private readonly TaskCompletionSource done = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -75,6 +99,7 @@ internal sealed class ProxyEngine : IDisposable
     private readonly Dictionary<int, Ingress> listeners = new();
     private readonly ConcurrentDictionary<ProxyRequest, RouteInfo> routes = new(ReferenceEqualityComparer.Instance);
     private readonly ConcurrentDictionary<Guid, ActiveConnection> active = new();
+    private readonly ConcurrentDictionary<Guid, RawFlow> rawFlows = new();
     private readonly ConcurrentQueue<ConnectionRecord> events = new();
     private readonly ConcurrentQueue<RuntimeLog> logs = new();
     private readonly HashSet<Ingress> retired = new();
@@ -86,7 +111,7 @@ internal sealed class ProxyEngine : IDisposable
     private ListenerIssue listenerIssue;
     private Task stopping;
     private Func<NativeRouteDecision, ProxyRequest, CancellationToken, Task<Stream>> uniVpnConnect;
-    private int eventCount, logCount;
+    private int eventCount, logCount, stopRequested;
 
     internal ProxyEndpoints Endpoints => Volatile.Read(ref runtime)?.Endpoints ?? initialEndpoints;
     internal bool EndpointsKnown => true;
@@ -94,6 +119,9 @@ internal sealed class ProxyEngine : IDisposable
     internal bool AllowIpv6 => Volatile.Read(ref runtime)?.Plan.AllowIpv6 ?? false;
     internal bool HasExited => Volatile.Read(ref disposed) || Volatile.Read(ref stopped) || Failure != null;
     internal string Failure => Volatile.Read(ref listenerIssue)?.Message;
+    internal string CoreVersion => Volatile.Read(ref runtime)?.Plan.Version;
+    internal bool IsStopping => Volatile.Read(ref stopRequested) != 0;
+    private string coreAssembly;
     internal Exception ListenerFault => Volatile.Read(ref listenerIssue)?.Cause;
 
     internal Func<NativeRouteDecision, ProxyRequest, CancellationToken, Task<Stream>> UniVpnConnect
@@ -145,10 +173,9 @@ internal sealed class ProxyEngine : IDisposable
     internal async Task<bool> SubmitAsync(string configuration, bool validate, CancellationToken cancellation)
     {
         cancellation.ThrowIfCancellationRequested();
-        NativeRoutingPlan candidate = NativeRoutingPlan.Parse(configuration);
-        candidate.ValidateEndpoints(initialEndpoints);
+        HotCorePlan candidate = HotCorePlan.Parse(configuration, initialEndpoints, coreAssembly);
         if (validate) return true;
-        await ApplyAsync(new Runtime(candidate, initialEndpoints), start: true, cancellation, default).ConfigureAwait(false);
+        await ApplyAsync(new Runtime(candidate, initialEndpoints, configuration), start: true, cancellation, default).ConfigureAwait(false);
         AddLog("info", "自研 HTTP/SOCKS5 入口已监听；本地监听状态不代表系统流量已接入。");
         return true;
     }
@@ -158,13 +185,43 @@ internal sealed class ProxyEngine : IDisposable
     {
         shutdown.ThrowIfCancellationRequested();
         cancellation.ThrowIfCancellationRequested();
-        NativeRoutingPlan candidate = NativeRoutingPlan.Parse(configuration);
         ProxyEndpoints snapshot = CopyEndpoints(endpoints);
-        candidate.ValidateEndpoints(snapshot);
-        await ApplyAsync(new Runtime(candidate, snapshot), start: false, cancellation, shutdown)
+        HotCorePlan candidate = HotCorePlan.Parse(configuration, snapshot, coreAssembly);
+        await ApplyAsync(new Runtime(candidate, snapshot, configuration), start: false, cancellation, shutdown)
             .ConfigureAwait(false);
         AddLog("info", "路由计划已热更新，已有连接保持原出口，新连接使用新规则。");
     }
+
+    internal sealed class PreparedCore
+    {
+        private readonly Runtime previous, candidate;
+        private PreparedCore(Runtime previous, Runtime candidate) { this.previous = previous; this.candidate = candidate; }
+        internal string Version => candidate.Plan.Version;
+        internal bool IsIsolated => candidate.Plan.IsIsolated;
+        internal static PreparedCore Create(ProxyEngine owner, string path)
+        {
+            Runtime current;
+            lock (owner.lifecycle) current = owner.runtime ?? throw new InvalidOperationException("代理核心尚未启动。");
+            return new(current, new(HotCorePlan.Parse(current.Configuration, current.Endpoints, path),
+                current.Endpoints, current.Configuration));
+        }
+        internal void Commit(ProxyEngine owner)
+        {
+            lock (owner.lifecycle)
+            {
+                ObjectDisposedException.ThrowIf(owner.disposed || owner.stopping != null, owner);
+                if (owner.runtime != previous) throw new InvalidOperationException("运行配置已变化，请重新应用更新。");
+                owner.coreAssembly = candidate.Plan.AssemblyPath;
+                Volatile.Write(ref owner.runtime, candidate);
+            }
+            owner.AddLog("info", $"核心 {Version} 已热更新；新连接使用新版，已有连接保持原出口。");
+        }
+    }
+
+    internal Task<PreparedCore> PrepareCoreAsync(string path, CancellationToken cancellation) =>
+        Task.Run(() => PreparedCore.Create(this, path), cancellation);
+
+    internal void UseCoreAssembly(string path) => coreAssembly = path;
 
     private async Task ApplyAsync(Runtime candidate, bool start, CancellationToken cancellation, CancellationToken shutdown)
     {
@@ -299,7 +356,7 @@ internal sealed class ProxyEngine : IDisposable
         NativeRouteDecision selected = null, bool explicitProxy = false) => TrackTransparentAsync(async (current, token) =>
     {
         var plan = PlanForPacket(current, request, selected, udp: false);
-        var info = new RouteInfo(Guid.NewGuid()) { Decision = selected };
+        var info = new RouteInfo(request.FlowId == Guid.Empty ? Guid.NewGuid() : request.FlowId) { Decision = selected };
         var target = request;
         try
         {
@@ -337,10 +394,12 @@ internal sealed class ProxyEngine : IDisposable
         }
         catch (Exception error) when (IsFlowFailure(error))
         {
-            if (!info.FailureRecorded) Record(target, info.Decision, Describe(error), info.Network);
+            if (!info.FailureRecorded && !(error is OperationCanceledException && token.IsCancellationRequested &&
+                IsStopping))
+                Record(target, info.Decision, Describe(error), info.Network);
             throw;
         }
-        finally { active.TryRemove(info.Id, out _); }
+        finally { active.TryRemove(info.Id, out _); ConnectionTraceStore.Shared.Complete(info.Id); }
     }, cancellation);
 
     // 只收选定目标的首个 UDP 回包。回包可能为空；拒绝、超时和取消以异常区分。
@@ -348,7 +407,7 @@ internal sealed class ProxyEngine : IDisposable
         NativeRouteDecision selected = null) => TrackTransparentAsync(async (current, token) =>
     {
         var plan = PlanForPacket(current, request, selected, udp: true);
-        var info = new RouteInfo(Guid.NewGuid(), "udp") { Decision = selected };
+        var info = new RouteInfo(request.FlowId == Guid.Empty ? Guid.NewGuid() : request.FlowId, "udp") { Decision = selected };
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
         deadline.CancelAfter(TimeSpan.FromSeconds(5));
         try
@@ -374,7 +433,9 @@ internal sealed class ProxyEngine : IDisposable
         }
         catch (Exception error) when (IsFlowFailure(error))
         {
-            Record(request, info.Decision, Describe(error), info.Network);
+            if (!(error is OperationCanceledException && token.IsCancellationRequested &&
+                IsStopping))
+                Record(request, info.Decision, Describe(error), info.Network);
             throw;
         }
         finally { active.TryRemove(info.Id, out _); }
@@ -387,7 +448,7 @@ internal sealed class ProxyEngine : IDisposable
     {
         ArgumentNullException.ThrowIfNull(onReply);
         var flow = BeginTransparent(cancellation);
-        var info = new RouteInfo(Guid.NewGuid(), "udp") { Decision = selected };
+        var info = new RouteInfo(request.FlowId == Guid.Empty ? Guid.NewGuid() : request.FlowId, "udp") { Decision = selected };
         Socket socket = null;
         bool transferred = false;
         try
@@ -423,6 +484,7 @@ internal sealed class ProxyEngine : IDisposable
             }, problem =>
             {
                 active.TryRemove(info.Id, out _);
+                ConnectionTraceStore.Shared.Complete(info.Id);
                 if (problem != null)
                     Record(request, info.Decision, problem is InvalidOperationException
                         ? "UDP 回包回调失败" : Describe(problem), info.Network);
@@ -440,7 +502,9 @@ internal sealed class ProxyEngine : IDisposable
         }
         catch (Exception error) when (IsFlowFailure(error))
         {
-            Record(request, info.Decision, Describe(error), info.Network);
+            if (!(error is OperationCanceledException && cancellation.IsCancellationRequested &&
+                IsStopping))
+                Record(request, info.Decision, Describe(error), info.Network);
             throw;
         }
         finally
@@ -454,7 +518,7 @@ internal sealed class ProxyEngine : IDisposable
         }
     }
 
-    private static NativeRoutingPlan PlanForPacket(Runtime current, ProxyRequest request, NativeRouteDecision selected, bool udp)
+    private static HotCorePlan PlanForPacket(Runtime current, ProxyRequest request, NativeRouteDecision selected, bool udp)
     {
         if (selected == null) return current.Plan;
         if (selected.PacketSelection is not { } snapshot || snapshot.Request != request || snapshot.Udp != udp)
@@ -462,7 +526,7 @@ internal sealed class ProxyEngine : IDisposable
         return snapshot.Plan;
     }
 
-    private static async Task<Socket> ConnectDirectUdpAsync(Runtime current, NativeRoutingPlan plan, ProxyRequest request,
+    private static async Task<Socket> ConnectDirectUdpAsync(Runtime current, HotCorePlan plan, ProxyRequest request,
         RouteInfo info, CancellationToken cancellation)
     {
         cancellation.ThrowIfCancellationRequested();
@@ -484,6 +548,8 @@ internal sealed class ProxyEngine : IDisposable
     {
         lock (lifecycle)
         {
+            // 捕获层先取消接入。关闭时迟到的已接收连接应按取消收尾。
+            cancellation.ThrowIfCancellationRequested();
             ObjectDisposedException.ThrowIf(disposed || stopping != null, this);
             var current = runtime ?? throw new InvalidOperationException("自研路由引擎尚未启动。");
             var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellation, transparentStop.Token);
@@ -494,7 +560,7 @@ internal sealed class ProxyEngine : IDisposable
     }
 
     private async Task<Stream> ConnectTcpAsync(Runtime current, ProxyRequest request, RouteInfo info,
-        CancellationToken cancellation, NativeRoutingPlan plan = null)
+        CancellationToken cancellation, HotCorePlan plan = null)
     {
         plan ??= current.Plan;
         Stream stream = null;
@@ -516,11 +582,14 @@ internal sealed class ProxyEngine : IDisposable
             PublishActive(request, info, 0, 0);
             var connected = stream;
             stream = null;
-            return connected;
+            return request.HasRawPackets ? connected : new ConnectionTraceStream(connected, request);
         }
         catch (Exception error) when (IsFlowFailure(error))
         {
-            Record(request, info.Decision, Describe(error), info.Network);
+            if (!(error is OperationCanceledException && cancellation.IsCancellationRequested &&
+                IsStopping))
+                Record(request, info.Decision, Describe(error), info.Network,
+                    error as UniVpnOutletUnavailableException);
             info.FailureRecorded = true;
             throw;
         }
@@ -533,16 +602,32 @@ internal sealed class ProxyEngine : IDisposable
     private static bool IsFlowFailure(Exception error) => error is IOException or SocketException or AuthenticationException
         or InvalidDataException or OperationCanceledException or UnauthorizedAccessException or TimeoutException;
 
+    internal static bool IsNormalClientCloseCode(string code) =>
+        code is "client_read_reset" or "client_read_eof" or "client_write_reset";
+
+    internal static bool IsNormalClientCloseProblem(string problem) =>
+        problem?.StartsWith("来源应用已关闭连接", StringComparison.Ordinal) == true ||
+        problem?.StartsWith("来源应用已断开", StringComparison.Ordinal) == true ||
+        problem?.StartsWith("来源侧 TCP 连接已重置", StringComparison.Ordinal) == true;
+
+    internal static bool IsNormalPreHandshakeCloseCode(string code) =>
+        code is "handshake_eof" or "handshake_reset" or "handshake_cancelled";
+
+    internal static bool IsNormalShutdownProblem(string problem, bool stopping) =>
+        stopping && problem == "连接超时或已取消";
+
     private static string Describe(Exception error) => error switch
     {
         OperationCanceledException => "连接超时或已取消",
         TimeoutException => "出口连接超时",
+        UniVpnOutletUnavailableException unavailable => unavailable.Message,
         UniVpnIpv4TargetException known => known.Message,
         DirectIpv6UnavailableException known => known.Message,
         SocketException socket => socket.SocketErrorCode switch
         {
             SocketError.HostNotFound or SocketError.NoData => "目标域名解析失败",
             SocketError.ConnectionRefused => "目标拒绝连接",
+            SocketError.ConnectionAborted => "Windows 已中止 TCP 连接 [transport_aborted]",
             SocketError.NetworkUnreachable or SocketError.HostUnreachable => "网络不可达",
             SocketError.TimedOut => "出口连接超时",
             SocketError.AddressFamilyNotSupported => "所选出口不支持目标地址族 [socket_address_family_unsupported]",
@@ -553,25 +638,65 @@ internal sealed class ProxyEngine : IDisposable
         InvalidDataException invalid => invalid.Message,
         _ => NativeProxyListener.FailureCode(error) switch
         {
-            "client_read_reset" => "来源应用重置连接 [client_read_reset]",
-            "client_write_reset" => "来源应用已断开，无法回传数据 [client_write_reset]",
-            "upstream_read_reset" or "upstream_write_reset" =>
-                "上游重置连接 [" + NativeProxyListener.FailureCode(error) + "]",
+            "client_read_eof" => "来源应用已关闭连接",
+            ("client_read_reset" or "client_write_reset") and var code =>
+                "来源侧 TCP 连接已重置 [" + code + "]",
+            "upstream_eof_then_client_reset" =>
+                "上游先结束发送，随后来源侧 TCP 连接重置 [upstream_eof_then_client_reset]",
+            ("upstream_read_reset" or "upstream_write_reset") and var code =>
+                "上游重置连接 [" + code + "]",
+            string code when code.EndsWith("_aborted", StringComparison.Ordinal) =>
+                "Windows 已中止 TCP 连接 [" + code + "]",
             string code => "出口连接中断（" + code + "）"
         }
     };
 
-    private void Record(ProxyRequest request, NativeRouteDecision decision, string problem, string network)
+    internal void RecordRawUniVpnUnavailable(ProxyRequest request, NativeRouteDecision decision,
+        UniVpnOutletUnavailableException unavailable) =>
+        Record(request, decision, unavailable.Message, "udp", unavailable);
+
+    private void Record(ProxyRequest request, NativeRouteDecision decision, string problem, string network,
+        UniVpnOutletUnavailableException unavailable = null)
     {
+        bool normalShutdown = IsNormalShutdownProblem(problem, IsStopping);
+        if (IsNormalClientCloseProblem(problem) || normalShutdown)
+        {
+            // 正常关闭只进连接记录；停止代理导致的取消也不产生运行日志告警。
+            events.Enqueue(new ConnectionRecord(
+                (request.Host.Contains(':') ? "[" + request.Host + "]" : request.Host) + ":" + request.Port,
+                decision == null ? "未选定出口" : decision.Policy == decision.Outlet
+                    ? decision.Outlet : decision.Policy + "[" + decision.Outlet + "]",
+                normalShutdown ? "代理停止，连接已关闭" : problem,
+                decision?.MatchedRule ?? "尚未完成规则匹配", network, request, decision?.Application));
+            if (Interlocked.Increment(ref eventCount) > 256 && events.TryDequeue(out _)) Interlocked.Decrement(ref eventCount);
+            return;
+        }
         string target = (request.Host.Contains(':') ? "[" + request.Host + "]" : request.Host) + ":" + request.Port;
         string outlet = decision == null ? "未选定出口" : decision.Policy == decision.Outlet
             ? decision.Outlet : decision.Policy + "[" + decision.Outlet + "]";
         string rule = decision?.MatchedRule ?? "尚未完成规则匹配";
-        events.Enqueue(new ConnectionRecord(target, outlet, problem, rule, network, request));
+        events.Enqueue(new ConnectionRecord(target, outlet, problem, rule, network, request, decision?.Application)
+            { CertificatePending = unavailable?.CertificatePending == true });
         if (Interlocked.Increment(ref eventCount) > 256 && events.TryDequeue(out _)) Interlocked.Decrement(ref eventCount);
-        AddLog(problem == null ? "info" : "warning", network + " " + target + " → " + outlet + " · " +
-            (problem ?? "已建立出口") + " · " + rule + " · 来源 " + (request.Process ?? "未识别"), request);
+        if (unavailable == null)
+            AddLog(problem == null ? "info" : "warning", network + " " + target + " → " + outlet + " · " +
+            (problem ?? "已建立出口") + " · " + rule + " · 来源 " + (request.Process ?? "未识别") +
+            (decision?.Application is { } application ? " · 应用 " + application : ""),
+            request, decision?.Application);
+        else
+        {
+            // 各协议和策略组走同一个出口时，共享该出口的状态提示。
+            lock (unavailableOutlets)
+            {
+                if (unavailableOutlets.Add((decision.Outlet, unavailable.CertificatePending)))
+                    AddLog("warning", decision.Outlet + (unavailable.CertificatePending
+                        ? " · 证书待确认，此出口的新连接不会发起认证。请在配置或规则出口中核对证书。"
+                        : " · UniVPN 账号未认证，此出口的新连接不会发起连接。请先在账号窗口完成认证。"));
+            }
+        }
     }
+
+    private readonly HashSet<(string Outlet, bool CertificatePending)> unavailableOutlets = new();
 
     private void Observe(int port, ProxyStreamEvent entry)
     {
@@ -580,14 +705,27 @@ internal sealed class ProxyEngine : IDisposable
             if (entry.Problem?.StartsWith("listener_accept_", StringComparison.Ordinal) == true)
                 MarkIngressFailure(port, entry.Problem);
             else if (entry.Problem != null)
-                AddLog("warning", "握手未建立：" + entry.Problem);
+            {
+                bool normal = entry.Problem == "listener_stopped" ||
+                    IsNormalPreHandshakeCloseCode(entry.Problem);
+                AddLog(normal ? "debug" : "warning",
+                    entry.Problem == "listener_stopped" ? "停止代理，已取消待建立连接。" :
+                    normal ? "来源应用在握手前关闭连接。" : "握手未建立：" + entry.Problem);
+            }
             return;
         }
         if (entry.Closed)
         {
+            ConnectionTraceStore.Shared.Complete(entry.Id);
             active.TryRemove(entry.Id, out _);
             routes.TryRemove(entry.Request, out _);
-            if (entry.Problem != null) AddLog("warning", "连接已结束：" + entry.Problem, entry.Request);
+            if (IsNormalClientCloseCode(entry.Problem))
+            {
+                // 客户端正常关闭连接；核心已在建立时记录规则命中，不再写故障日志。
+            }
+            else if (entry.Problem != null && !NativeProxyListener.IsUniVpnOutletUnavailableCode(entry.Problem))
+                AddLog(entry.Problem == "listener_stopped" ? "debug" : "warning",
+                    entry.Problem == "listener_stopped" ? "停止代理，连接已关闭。" : "连接已结束：" + entry.Problem, entry.Request);
             return;
         }
         if (!routes.TryGetValue(entry.Request, out RouteInfo info))
@@ -607,7 +745,8 @@ internal sealed class ProxyEngine : IDisposable
         string outlet = info.Decision.Policy == info.Decision.Outlet ? info.Decision.Outlet :
             info.Decision.Policy + "[" + info.Decision.Outlet + "]";
         active[info.Id] = new ActiveConnection(info.Id.ToString("N"), request.Process, info.Network, target, outlet,
-            info.Decision.MatchedRule, uploaded, downloaded, info.StartedAt, request.Host, request.Port);
+            info.Decision.MatchedRule, uploaded, downloaded, info.StartedAt, request.Host, request.Port,
+            request.OriginalAddress?.ToString(), info.Decision.Application, request.ProcessAncestors);
     }
 
     internal Task<ActiveConnection[]> ReadConnectionsAsync(CancellationToken cancellation)
@@ -616,10 +755,35 @@ internal sealed class ProxyEngine : IDisposable
         return Task.FromResult(active.Values.OrderByDescending(entry => entry.startedAt).Take(200).ToArray());
     }
 
-    private void AddLog(string level, string message, ProxyRequest request = null)
+    internal bool HasConnection(Guid id) => active.ContainsKey(id);
+
+    internal void ObserveRawPacket(ProxyRequest request, NativeRouteDecision decision, int bytes, bool inbound = false)
+    {
+        if (!rawFlows.TryGetValue(request.FlowId, out var flow))
+        {
+            // 强制接入 UniVPN 的内部 TCP socket 由原应用连接计数，不能重复暴露控制流。
+            if (decision == null) return;
+            flow = rawFlows.GetOrAdd(request.FlowId, _ => new(request, decision));
+            Record(request, decision, null, "udp");
+        }
+        lock (flow)
+        {
+            if (inbound) flow.Downloaded += bytes;
+            else flow.Uploaded += bytes;
+            PublishActive(flow.Request, flow.Info, flow.Uploaded, flow.Downloaded);
+        }
+    }
+
+    internal void EndRawFlow(Guid id)
+    {
+        if (rawFlows.TryRemove(id, out _)) active.TryRemove(id, out _);
+        ConnectionTraceStore.Shared.Complete(id);
+    }
+
+    private void AddLog(string level, string message, ProxyRequest request = null, string application = null)
     {
         logs.Enqueue(new RuntimeLog(DateTime.Now.ToString("HH:mm:ss"), level, "自研路由核心", message,
-            request?.Host, request?.Port ?? 0, request?.Process));
+            request?.Host, request?.Port ?? 0, request?.Process, request?.OriginalAddress?.ToString(), application));
         if (Interlocked.Increment(ref logCount) > 256 && logs.TryDequeue(out _)) Interlocked.Decrement(ref logCount);
     }
 
@@ -637,7 +801,12 @@ internal sealed class ProxyEngine : IDisposable
 
     internal Task StopProcessAsync()
     {
-        lock (lifecycle) return stopping ??= StopListeners();
+        lock (lifecycle)
+        {
+            // 在异步停止方法首次同步执行前立标记，避免取消中的连接把正常收尾误判为故障。
+            Volatile.Write(ref stopRequested, 1);
+            return stopping ??= StopListeners();
+        }
     }
 
     private async Task StopListeners()
@@ -656,6 +825,8 @@ internal sealed class ProxyEngine : IDisposable
         {
             transparentStop.Dispose();
             active.Clear();
+            foreach (var id in rawFlows.Keys) ConnectionTraceStore.Shared.Complete(id);
+            rawFlows.Clear();
             routes.Clear();
             Volatile.Write(ref stopped, true);
         }
@@ -669,6 +840,7 @@ internal sealed class ProxyEngine : IDisposable
         {
             if (disposed) return;
             disposed = true;
+            Volatile.Write(ref stopRequested, 1);
             stop = stopping ??= StopListeners();
         }
         stop.GetAwaiter().GetResult();

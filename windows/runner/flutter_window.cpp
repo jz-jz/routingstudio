@@ -1,14 +1,16 @@
 #include "flutter_window.h"
 
 #include <flutter/standard_method_codec.h>
+#include <flutter/method_result_functions.h>
 
 #include <optional>
 #include <variant>
 
 #include "flutter/generated_plugin_registrant.h"
 
-FlutterWindow::FlutterWindow(const flutter::DartProject& project)
-    : project_(project) {}
+FlutterWindow::FlutterWindow(const flutter::DartProject& project,
+                             bool update_candidate)
+    : project_(project), update_candidate_(update_candidate) {}
 
 FlutterWindow::~FlutterWindow() {
   Destroy();
@@ -34,10 +36,13 @@ bool FlutterWindow::OnCreate() {
     return false;
   }
   RegisterWindowChromeChannel();
-  tray_.Attach(GetHandle());
+  lifecycle_channel_ = std::make_unique<flutter::MethodChannel<>>(
+      flutter_controller_->engine()->messenger(), "routingstudio/lifecycle",
+      &flutter::StandardMethodCodec::GetInstance());
+  if (!update_candidate_) tray_.Attach(GetHandle());
 
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
-    this->Show();
+    if (!update_candidate_) this->Show();
   });
 
   // Flutter can complete the first frame before the "show window" callback is
@@ -54,6 +59,7 @@ void FlutterWindow::OnDestroy() {
     window_chrome_channel_->SetMethodCallHandler(nullptr);
     window_chrome_channel_.reset();
   }
+  lifecycle_channel_.reset();
   flutter_controller_.reset();
 
   Win32Window::OnDestroy();
@@ -61,6 +67,26 @@ void FlutterWindow::OnDestroy() {
 
 void FlutterWindow::RestoreWorkspace() {
   tray_.RestoreWindow();
+}
+
+void FlutterWindow::RequestExit() {
+  if (exit_request_pending_) return;
+  exit_request_pending_ = true;
+  lifecycle_channel_->InvokeMethod(
+      "requestExit", nullptr,
+      std::make_unique<flutter::MethodResultFunctions<>>(
+          [this](const flutter::EncodableValue* response) {
+            exit_request_pending_ = false;
+            if (response) {
+              const auto* confirmed = std::get_if<bool>(response);
+              if (confirmed && *confirmed) PostQuitMessage(0);
+            }
+          },
+          [this](const std::string&, const std::string&,
+                 const flutter::EncodableValue*) {
+            exit_request_pending_ = false;
+          },
+          [this]() { exit_request_pending_ = false; }));
 }
 
 void FlutterWindow::RegisterWindowChromeChannel() {
@@ -73,6 +99,19 @@ void FlutterWindow::RegisterWindowChromeChannel() {
              std::unique_ptr<flutter::MethodResult<>> result) {
         const HWND hwnd = GetHandle();
         const auto& method = call.method_name();
+        if (method == "prepareHotUi") {
+          result->Success(flutter::EncodableValue(1));
+          return;
+        }
+        if (method == "showAfterUpdate") {
+          if (update_candidate_) {
+            update_candidate_ = false;
+            tray_.Attach(hwnd);
+          }
+          Show();
+          result->Success();
+          return;
+        }
         if (method == "isMaximized") {
           result->Success(flutter::EncodableValue(IsZoomed(hwnd) != FALSE));
           return;
@@ -117,6 +156,11 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               WPARAM const wparam,
                               LPARAM const lparam) noexcept {
   if (tray_.HandleMessage(message, wparam, lparam)) {
+    return 0;
+  }
+  if (message == WM_CLOSE) {
+    // 辅助窗口不能影响退出确认，先让 Dart 完成保存和宿主收尾。
+    RequestExit();
     return 0;
   }
 

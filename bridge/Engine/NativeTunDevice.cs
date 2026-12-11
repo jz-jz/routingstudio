@@ -13,7 +13,8 @@ namespace RoutingStudio;
 
 internal sealed class NativeTunDevice : IAsyncDisposable
 {
-    private const string Alias = "RoutingStudio";
+    internal const string TunnelType = "RoutingStudio";
+    internal const int InterfaceType = 53;
     private const string MutexName = @"Global\RoutingStudio.NativeTunDevice";
     private const uint RingCapacity = 4 * 1024 * 1024;
     private const int MaxPacketSize = 65535;
@@ -33,6 +34,7 @@ internal sealed class NativeTunDevice : IAsyncDisposable
     internal int InterfaceIndex { get; private set; }
     internal ulong InterfaceLuid => luid;
     internal Guid InterfaceGuid => adapterGuid;
+    internal static string AdapterAlias(Guid id) => $"{TunnelType}-{id:N}";
 
     private readonly object gate = new();
     private readonly ManualResetEvent stop = new(false);
@@ -45,6 +47,7 @@ internal sealed class NativeTunDevice : IAsyncDisposable
     private IntPtr library;
     private TunApi api;
     private IntPtr adapter;
+    private Guid requestedGuid;
     private Guid adapterGuid;
     private ulong luid;
     private IntPtr session;
@@ -112,7 +115,7 @@ internal sealed class NativeTunDevice : IAsyncDisposable
             {
                 BeginClose();
                 reader.Wait();
-                try { Cleanup(ref failure); }
+                try { Cleanup(ref failure, guardian); }
                 finally { exclusive.ReleaseMutex(); }
             }
         }
@@ -137,9 +140,12 @@ internal sealed class NativeTunDevice : IAsyncDisposable
     private void Configure(string dllPath, CancellationToken cancellation, SystemProxyLease guardian)
     {
         cancellation.ThrowIfCancellationRequested();
+        Guid requested = Guid.NewGuid();
+        string alias = AdapterAlias(requested);
+        // 独立别名避免退役接口占名，也避免 Wintun 在创建时重命名现有设备。
         if (NetworkInterface.GetAllNetworkInterfaces().Any(nic =>
-            string.Equals(nic.Name, Alias, StringComparison.OrdinalIgnoreCase)))
-            throw new InvalidOperationException("已存在名为 RoutingStudio 的网卡；为避免改动现有网卡，已停止启动 TUN。");
+            string.Equals(nic.Name, alias, StringComparison.OrdinalIgnoreCase)))
+            throw new InvalidOperationException("本次 TUN 网卡名称已占用，未创建或重命名设备。");
 
         // 只从指定的已验证路径加载；依赖搜索限于 DLL 目录与 Windows 系统目录。
         using (var dll = new FileStream(dllPath, FileMode.Open, FileAccess.Read, FileShare.Read))
@@ -153,18 +159,18 @@ internal sealed class NativeTunDevice : IAsyncDisposable
         }
         api = new TunApi(library);
         cancellation.ThrowIfCancellationRequested();
-        Guid requested = Guid.NewGuid();
         // 先落盘本次随机 GUID；原进程在 WintunCreateAdapter 内退出，守护器也有精确的清理依据。
         guardian?.RecordTunAdapterIntent(requested);
         cancellation.ThrowIfCancellationRequested();
-        adapter = api.Create(Alias, Alias, in requested);
+        requestedGuid = requested;
+        adapter = api.Create(alias, TunnelType, in requested);
         if (adapter == IntPtr.Zero) throw LastError("创建 RoutingStudio 网卡");
 
         api.GetLuid(adapter, out luid);
         Check(ConvertInterfaceLuidToGuid(in luid, out adapterGuid), "读取新网卡 GUID");
         Check(ConvertInterfaceLuidToIndex(in luid, out uint index), "读取新网卡索引");
         Check(ConvertInterfaceIndexToLuid(index, out ulong indexLuid), "核对新网卡索引");
-        Check(ConvertInterfaceAliasToLuid(Alias, out ulong aliasLuid), "核对新网卡名称");
+        Check(ConvertInterfaceAliasToLuid(alias, out ulong aliasLuid), "核对新网卡名称");
         if (adapterGuid != requested || index == 0 || indexLuid != luid || aliasLuid != luid)
             throw new InvalidOperationException("无法确认 RoutingStudio 网卡为本次创建，未配置网络。");
         InterfaceIndex = checked((int)index);
@@ -178,8 +184,9 @@ internal sealed class NativeTunDevice : IAsyncDisposable
             throw new IOException("Wintun 未提供有效的收包事件。");
         readEvent = new BorrowedWaitHandle(signal);
 
-        AddAddress(Address4, 29, cancellation);
-        AddAddress(Address6, 125, cancellation);
+        var ipv4 = AddAddress(Address4, 29, cancellation);
+        var ipv6 = AddAddress(Address6, 125, cancellation);
+        WaitForAddresses(ipv4, ipv6, cancellation);
         AddRoute(IPAddress.Any, cancellation);
         AddRoute(IPAddress.Parse("128.0.0.0"), cancellation);
         AddRoute(IPAddress.IPv6Any, cancellation);
@@ -189,7 +196,7 @@ internal sealed class NativeTunDevice : IAsyncDisposable
         Check(SetInterfaceDnsSettings(adapterGuid, in dns), "设置 RoutingStudio 网卡 DNS");
     }
 
-    private void AddAddress(IPAddress address, byte prefix, CancellationToken cancellation)
+    private UnicastRow AddAddress(IPAddress address, byte prefix, CancellationToken cancellation)
     {
         cancellation.ThrowIfCancellationRequested();
         InitializeUnicastIpAddressEntry(out var row);
@@ -200,19 +207,31 @@ internal sealed class NativeTunDevice : IAsyncDisposable
         row.SkipAsSource = 0;
         Check(CreateUnicastIpAddressEntry(in row), $"配置 TUN 地址 {address}");
         addresses.Add(row);
+        return row;
+    }
 
-        // Windows 地址重复检测是异步的；地址未就绪时不能接管默认路由。
+    private void WaitForAddresses(UnicastRow ipv4, UnicastRow ipv6, CancellationToken cancellation)
+    {
+        // 两个地址同时进行重复检测，均就绪后再接管默认路由。
         long start = Stopwatch.GetTimestamp();
+        bool ready4, ready6;
         do
         {
             cancellation.ThrowIfCancellationRequested();
-            Check(GetUnicastIpAddressEntry(ref row), $"查询 TUN 地址 {address}");
-            if (row.DadState == 4) return; // Preferred
-            if (row.DadState is 0 or 2 or 3)
-                throw new IOException($"TUN 地址 {address} 无效、冲突或不可用。");
+            ready4 = AddressReady(ref ipv4, Address4);
+            ready6 = AddressReady(ref ipv6, Address6);
+            if (ready4 && ready6) return;
         } while (Stopwatch.GetElapsedTime(start) < TimeSpan.FromSeconds(8) && !cancellation.WaitHandle.WaitOne(80));
         cancellation.ThrowIfCancellationRequested();
-        throw new IOException($"TUN 地址 {address} 未在等待时间内就绪。");
+        throw new IOException($"TUN 地址 {(ready4 ? Address6 : Address4)} 未在等待时间内就绪。");
+    }
+
+    private static bool AddressReady(ref UnicastRow row, IPAddress address)
+    {
+        Check(GetUnicastIpAddressEntry(ref row), $"查询 TUN 地址 {address}");
+        if (row.DadState is 0 or 2 or 3)
+            throw new IOException($"TUN 地址 {address} 无效、冲突或不可用。");
+        return row.DadState == 4; // Preferred
     }
 
     private void AddRoute(IPAddress prefix, CancellationToken cancellation)
@@ -306,7 +325,7 @@ internal sealed class NativeTunDevice : IAsyncDisposable
         if (closing) throw new ObjectDisposedException(nameof(NativeTunDevice));
     }
 
-    private void Cleanup(ref Exception failure)
+    private void Cleanup(ref Exception failure, SystemProxyLease guardian)
     {
         if (routes.Count != 0 || addresses.Count != 0)
         {
@@ -334,24 +353,24 @@ internal sealed class NativeTunDevice : IAsyncDisposable
         {
             // Wintun 删除本次创建的设备，设备的 DNS 配置随之失效；不删除共享驱动。
             api.Close(adapter);
-            if (adapterGuid != Guid.Empty)
-            {
-                uint status = ConvertInterfaceGuidToLuid(in adapterGuid, out _);
-                long start = Stopwatch.GetTimestamp();
-                // PnP 移除通知可能晚于 WintunCloseAdapter 返回。
-                while (status == 0 && Stopwatch.GetElapsedTime(start) < TimeSpan.FromSeconds(2))
-                {
-                    Thread.Sleep(50);
-                    status = ConvertInterfaceGuidToLuid(in adapterGuid, out _);
-                }
-                if (!InterfaceAbsent(status))
-                    AddFailure(ref failure, status == 0
-                        ? new IOException("RoutingStudio 网卡仍存在，无法确认其 DNS 配置已清理。")
-                        : NativeError((int)status, "确认 RoutingStudio 网卡已移除"));
-            }
         }
         if (library != IntPtr.Zero && !FreeLibrary(library))
             AddFailure(ref failure, LastError("卸载本进程的 wintun.dll"));
+
+        if (guardian != null)
+        {
+            // 生产租约在句柄关闭后核验设备实例；迟到的 PnP 移除可由同一租约重试。
+            guardian.MarkTunHandlesClosed();
+        }
+        else if (requestedGuid != Guid.Empty)
+        {
+            // 无守护器时也要核验并移除关闭句柄后仍存在的本次设备。
+            try { SystemProxyLease.RecoverClosedTunAdapter(requestedGuid, luid); }
+            catch (Exception error)
+            {
+                AddFailure(ref failure, error);
+            }
+        }
     }
 
     private static bool InterfaceAbsent(uint result) => result is FileNotFound or ErrorNotFound or InvalidParameter;
@@ -365,7 +384,7 @@ internal sealed class NativeTunDevice : IAsyncDisposable
     private static void AddFailure(ref Exception failure, Exception error)
     {
         failure = failure == null ? error :
-            new AggregateException($"{failure.Message}；{error.Message}", failure, error);
+            new AggregateException("TUN 运行或关闭阶段发生多项故障。", failure, error);
     }
 
     private static void Check(uint result, string action)

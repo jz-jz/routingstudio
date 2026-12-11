@@ -9,5 +9,6 @@
     <DefineConstants>$(DefineConstants);ROUTING_BRIDGE</DefineConstants>
     <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
     <DebugType Condition="'$(Configuration)' == 'Release'">none</DebugType>
+    <PublishReadyToRun Condition="'$(Configuration)' == 'Release' and '$(RuntimeIdentifier)' == 'win-x64' and '$(SelfContained)' == 'true'">true</PublishReadyToRun>
   </PropertyGroup>
 </Project>

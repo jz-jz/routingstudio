@@ -16,6 +16,7 @@ struct ShellCalls {
   int adds = 0;
   int deletes = 0;
   int focus_returns = 0;
+  int hide_hints = 0;
   int selected_position = -1;
   UINT version = 0;
   UINT menu_flags = 0;
@@ -46,6 +47,9 @@ BOOL WINAPI Notify(DWORD action, NOTIFYICONDATAW* data) {
     case NIM_MODIFY:
       if (!shell.available || !shell.present) {
         return FALSE;
+      }
+      if ((data->uFlags & NIF_INFO) && data->szInfo[0]) {
+        ++shell.hide_hints;
       }
       shell.icon = *data;
       return TRUE;
@@ -166,12 +170,13 @@ bool TestTrayLifecycle() {
   }
 
   SendMessageW(window.hwnd, WM_SYSCOMMAND, SC_MINIMIZE, 0);
-  if (!Check(!IsWindowVisible(window.hwnd) && !IsIconic(window.hwnd),
-             "minimize hides a window with an available tray icon")) {
+  if (!Check(IsWindowVisible(window.hwnd) && IsIconic(window.hwnd),
+             "system minimize uses the normal minimized state")) {
     return false;
   }
   window.TrayEvent(NIN_KEYSELECT);
-  if (!Check(IsWindowVisible(window.hwnd), "keyboard selection restores it")) {
+  if (!Check(IsWindowVisible(window.hwnd) && !IsIconic(window.hwnd),
+             "keyboard selection restores it")) {
     return false;
   }
 
@@ -185,8 +190,15 @@ bool TestTrayLifecycle() {
   ShowWindow(window.hwnd, SW_MAXIMIZE);
   SendMessageW(window.hwnd, WM_SYSCOMMAND, SC_CLOSE | 2, 0);
   SendMessageW(window.hwnd, WM_CLOSE, 0, 0);
-  if (!Check(!IsWindowVisible(window.hwnd) && window.close_requests == 1,
-             "system close hides but plain WM_CLOSE reaches the close handler")) {
+  if (!Check(!IsWindowVisible(window.hwnd) && window.close_requests == 1 &&
+                 shell.hide_hints == 1 &&
+                 (shell.icon.uFlags & NIF_INFO) &&
+                 std::wstring(shell.icon.szInfoTitle).find(L"仍在后台运行") !=
+                     std::wstring::npos &&
+                 std::wstring(shell.icon.szInfo).find(L"右键图标") !=
+                     std::wstring::npos,
+             "system close hides with one tray explanation, while plain "
+             "WM_CLOSE reaches the close handler")) {
     return false;
   }
   window.TrayEvent(WM_LBUTTONDBLCLK);
@@ -217,7 +229,11 @@ bool TestTrayLifecycle() {
   }
 
   window.tray.SetRunning(false);
-  SendMessageW(window.hwnd, WM_SYSCOMMAND, SC_MINIMIZE, 0);
+  SendMessageW(window.hwnd, WM_SYSCOMMAND, SC_CLOSE, 0);
+  if (!Check(shell.hide_hints == 1,
+             "the tray explanation is shown only once per attach")) {
+    return false;
+  }
   shell.present = false;
   shell.version = 0;
   window.TaskbarCreated();

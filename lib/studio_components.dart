@@ -1,74 +1,516 @@
 part of 'studio.dart';
 
-class _ImportedClashRulesDialog extends StatefulWidget {
-  const _ImportedClashRulesDialog({
+class _ImportedClashRules extends StatefulWidget {
+  const _ImportedClashRules({
+    super.key,
     required this.ruleCount,
+    required this.disabledCount,
+    required this.preview,
     required this.readPage,
+    required this.aliases,
+    required this.canEdit,
+    required this.running,
+    this.setEnabled,
   });
 
   final int ruleCount;
-  final Future<List<String>> Function(int) readPage;
+  final int disabledCount;
+  final List<Json> preview;
+  final Future<List<Json>> Function(int)? readPage;
+  final Map<String, String> aliases;
+  final bool canEdit;
+  final bool running;
+  final Future<String?> Function(int, bool)? setEnabled;
 
   @override
-  State<_ImportedClashRulesDialog> createState() =>
-      _ImportedClashRulesDialogState();
+  State<_ImportedClashRules> createState() => _ImportedClashRulesState();
 }
 
-class _ImportedClashRulesDialogState extends State<_ImportedClashRulesDialog> {
+class _ImportedClashRulesState extends State<_ImportedClashRules> {
   static const _pageSize = 50;
   int _offset = 0;
-  late Future<List<String>> _page = widget.readPage(_offset);
+  late Future<List<Json>>? _page = widget.readPage?.call(_offset);
+  final _changes = <int, bool>{};
+  int? _updating;
+  String? _issue;
 
   void _navigate(int offset) {
     setState(() {
       _offset = offset;
-      _page = widget.readPage(offset);
+      _page = widget.readPage?.call(offset);
+      _issue = null;
+    });
+  }
+
+  Future<void> _setEnabled(int index, bool enabled) async {
+    if (_updating != null) return;
+    setState(() {
+      _updating = index;
+      _issue = null;
+    });
+    final issue = await widget.setEnabled!(index, enabled);
+    if (!mounted) return;
+    setState(() {
+      _updating = null;
+      _issue = issue;
+      if (issue == null) _changes[index] = enabled;
     });
   }
 
   @override
+  Widget build(BuildContext context) {
+    final end = math.min(_offset + _pageSize, widget.ruleCount);
+    return _Panel(
+      padding: const EdgeInsets.fromLTRB(14, 12, 14, 10),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Text(
+            'Clash 原规则 · ${widget.ruleCount} 条 · ${widget.disabledCount} 条停用',
+            style: Theme.of(context).textTheme.titleSmall,
+          ),
+          const SizedBox(height: 4),
+          Text(
+            widget.setEnabled == null
+                ? '按导入顺序显示。'
+                : widget.running
+                ? '自定义规则优先。切换后保存并应用，对新连接生效。'
+                : '自定义规则优先。切换后保存，下次启动生效。',
+            style: Theme.of(context).textTheme.bodySmall?.copyWith(color: gray),
+          ),
+          if (widget.readPage != null && widget.ruleCount > _pageSize)
+            Align(
+              alignment: Alignment.centerRight,
+              child: Wrap(
+                crossAxisAlignment: WrapCrossAlignment.center,
+                spacing: 2,
+                children: [
+                  Text('${_offset + 1}–$end / ${widget.ruleCount}'),
+                  IconButton(
+                    tooltip: '上一页',
+                    onPressed: _updating == null && _offset > 0
+                        ? () => _navigate(_offset - _pageSize)
+                        : null,
+                    icon: const Icon(Icons.chevron_left_rounded),
+                  ),
+                  IconButton(
+                    tooltip: '下一页',
+                    onPressed: _updating == null && end < widget.ruleCount
+                        ? () => _navigate(_offset + _pageSize)
+                        : null,
+                    icon: const Icon(Icons.chevron_right_rounded),
+                  ),
+                ],
+              ),
+            ),
+          const SizedBox(height: 6),
+          if (_issue case final issue?) _Notice(issue, warning: true),
+          if (_page == null)
+            _rows(widget.preview)
+          else
+            FutureBuilder<List<Json>>(
+              future: _page,
+              builder: (context, snapshot) {
+                if (snapshot.connectionState != ConnectionState.done) {
+                  return const Padding(
+                    padding: EdgeInsets.symmetric(vertical: 14),
+                    child: LinearProgressIndicator(semanticsLabel: '正在读取导入规则'),
+                  );
+                }
+                if (snapshot.hasError) {
+                  return Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      _Notice(switch (snapshot.error) {
+                        BridgeFailure(:final message) => message,
+                        _ => '无法读取这一页导入规则。',
+                      }, warning: true),
+                      TextButton(
+                        onPressed: () => _navigate(_offset),
+                        child: const Text('重试读取'),
+                      ),
+                    ],
+                  );
+                }
+                return _rows(snapshot.requireData);
+              },
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _rows(List<Json> rules) => Column(
+    crossAxisAlignment: CrossAxisAlignment.stretch,
+    children: [
+      for (final rule in rules) ...[
+        const Divider(height: 1, thickness: 1),
+        Padding(
+          padding: const EdgeInsets.symmetric(vertical: 3),
+          child: _row(rule),
+        ),
+      ],
+    ],
+  );
+
+  Widget _row(Json rule) {
+    final index = rule['index'] as int;
+    final enabled = _changes[index] ?? rule['enabled'] != false;
+    final alias = widget.aliases[rule['policy']];
+    return Row(
+      children: [
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              SelectableText(
+                '${index + 1}. ${rule['text']}',
+                style: TextStyle(color: enabled ? ink : gray),
+              ),
+              if (alias != null)
+                Text(
+                  '出口：$alias（原名：${rule['policy']}）',
+                  style: const TextStyle(color: gray),
+                ),
+              if (!enabled) const Text('已停用', style: TextStyle(color: gray)),
+            ],
+          ),
+        ),
+        if (widget.setEnabled != null)
+          RoutingSwitch(
+            key: ValueKey('imported-rule-enabled-$index'),
+            label: '第 ${index + 1} 条 Clash 规则',
+            tooltip: enabled ? '停用规则' : '启用规则',
+            value: enabled,
+            updating: _updating == index,
+            onChanged: widget.canEdit && _updating == null
+                ? (value) => _setEnabled(index, value)
+                : null,
+          ),
+      ],
+    );
+  }
+}
+
+String _builtInOutlet(String policy) => switch (policy) {
+  'DIRECT' => '直连 · DIRECT',
+  'REJECT' => '拒绝 · REJECT',
+  _ => policy,
+};
+
+String _uniVpnAddress(Json gateway) => '${gateway['host']}:${gateway['port']}';
+
+String _uniVpnOutletName(Json gateway) =>
+    'UniVPN · ${gateway['username'] ?? _uniVpnAddress(gateway)}';
+
+String _uniVpnOutletStatus(Json gateway) =>
+    switch ((gateway['connection'] as Json?)?['status']) {
+      'armed' => '按需待命',
+      'connecting' => '正在认证',
+      'waitingOtp' => '等待验证码',
+      'authenticated' => '已认证',
+      'disconnecting' => '正在断开',
+      'failed' => '认证失败',
+      _ => gateway['username'] == null ? '待填写用户名' : '未认证',
+    };
+
+bool _uniVpnCertificatePending(Json gateway) => switch (gateway['connection']) {
+  {'status': 'failed', 'certificateIssue': final String _} => true,
+  _ => false,
+};
+
+String _uniVpnCertificateIssue(Json gateway) =>
+    switch (gateway['connection']?['certificateIssue']) {
+      'TimeInvalid' => '证书已过期或尚未生效，请核对系统时间并联系网关管理员。',
+      'PinMismatch' => '证书与已固定的指纹不同，请重新核对网关身份。',
+      'NameMismatch' => 'TLS 服务名与证书不匹配，请检查认证设置。',
+      _ => '网关证书尚未确认，请核对完整 SHA-256 指纹。',
+    };
+
+class _OutletLabel extends StatelessWidget {
+  const _OutletLabel(
+    this.policy, {
+    this.alias,
+    this.builtInLabel,
+    this.isDefault = false,
+    this.uniVpn,
+  });
+
+  final String policy;
+  final String? alias;
+  final String? builtInLabel;
+  final bool isDefault;
+  final Json? uniVpn;
+
+  @override
+  Widget build(BuildContext context) {
+    final gateway = uniVpn;
+    final name =
+        alias ??
+        (gateway == null ? builtInLabel ?? policy : _uniVpnOutletName(gateway));
+    return Tooltip(
+      message: gateway == null
+          ? (name == policy ? policy : '$name\n原名：$policy')
+          : '$name\n${_uniVpnOutletStatus(gateway)} · ${_uniVpnAddress(gateway)}',
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            isDefault ? '默认：首项（$name）' : name,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+          ),
+          if (gateway != null)
+            Text(
+              '${_uniVpnOutletStatus(gateway)} · ${_uniVpnAddress(gateway)}',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: Theme.of(
+                context,
+              ).textTheme.bodySmall?.copyWith(color: gray),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+class _UniVpnOutletNotice extends StatelessWidget {
+  const _UniVpnOutletNotice({
+    required this.gateway,
+    required this.manualCapture,
+    required this.onAccounts,
+  });
+
+  final Json gateway;
+  final bool manualCapture;
+  final VoidCallback onAccounts;
+
+  @override
+  Widget build(BuildContext context) {
+    final status = _uniVpnOutletStatus(gateway);
+    final certificatePending = _uniVpnCertificatePending(gateway);
+    final detail = switch (status) {
+      _ when manualCapture => '切换到系统分流（TUN）后才能使用此出口。仅本地入口下命中会失败。',
+      '已认证' when !certificatePending => null,
+      '按需待命' => '命中后发起认证，认证成功才转发。',
+      '待填写用户名' => '可以先保存出口，使用前请填写用户名并完成认证。',
+      '认证失败' when certificatePending =>
+        '此出口的连接已暂停。${_uniVpnCertificateIssue(gateway)}',
+      _ => '命中此出口需要认证。认证失败时连接会报错。',
+    };
+    if (detail == null) return const SizedBox.shrink();
+    return Padding(
+      padding: const EdgeInsets.only(top: 8),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text('$status · $detail', style: const TextStyle(color: gray)),
+          TextButton(
+            onPressed: onAccounts,
+            child: Text(certificatePending ? '核对网关证书' : '管理 UniVPN 认证'),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _PolicyAliasesDialog extends StatefulWidget {
+  const _PolicyAliasesDialog({
+    required this.policies,
+    required this.aliases,
+    required this.uniVpnOutlets,
+    required this.submit,
+  });
+
+  final List<String> policies;
+  final Map<String, String> aliases;
+  final Map<String, Json> uniVpnOutlets;
+  final Future<String?> Function(String, String) submit;
+
+  @override
+  State<_PolicyAliasesDialog> createState() => _PolicyAliasesDialogState();
+}
+
+class _PolicyAliasesDialogState extends State<_PolicyAliasesDialog> {
+  late final _aliases = Map<String, String>.of(widget.aliases);
+  String _query = '';
+
+  Future<void> _edit(String policy) async {
+    final alias = await showDialog<String>(
+      context: context,
+      builder: (_) => _PolicyAliasEditor(
+        policy: policy,
+        alias: _aliases[policy],
+        submit: (value) => widget.submit(policy, value),
+      ),
+    );
+    if (alias == null || !mounted) return;
+    setState(() {
+      if (alias.isEmpty) {
+        _aliases.remove(policy);
+      } else {
+        _aliases[policy] = alias;
+      }
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final shown = widget.policies
+        .where(
+          (policy) =>
+              policy.toLowerCase().contains(_query) ||
+              (_aliases[policy]?.toLowerCase().contains(_query) ?? false),
+        )
+        .toList();
+    return AlertDialog(
+      title: const Text('出口名称'),
+      content: SizedBox(
+        width: 540,
+        height: 365,
+        child: Column(
+          children: [
+            TextField(
+              decoration: const InputDecoration(
+                labelText: '搜索原名或别名',
+                prefixIcon: Icon(Icons.search_rounded),
+              ),
+              onChanged: (value) =>
+                  setState(() => _query = value.trim().toLowerCase()),
+            ),
+            const SizedBox(height: 8),
+            Expanded(
+              child: shown.isEmpty
+                  ? const Center(child: Text('没有符合搜索条件的出口。'))
+                  : ListView.builder(
+                      itemCount: shown.length,
+                      itemBuilder: (_, index) {
+                        final policy = shown[index];
+                        final alias = _aliases[policy];
+                        return ListTile(
+                          key: ValueKey('rename-policy-$policy'),
+                          title: _OutletLabel(
+                            policy,
+                            alias: alias,
+                            uniVpn: widget.uniVpnOutlets[policy],
+                          ),
+                          subtitle: alias == null
+                              ? null
+                              : Text(
+                                  '原名：$policy',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                          trailing: const Icon(Icons.edit_outlined, size: 19),
+                          onTap: () => _edit(policy),
+                        );
+                      },
+                    ),
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('关闭'),
+        ),
+      ],
+    );
+  }
+}
+
+class _PolicyAliasEditor extends StatefulWidget {
+  const _PolicyAliasEditor({
+    required this.policy,
+    required this.alias,
+    required this.submit,
+  });
+
+  final String policy;
+  final String? alias;
+  final Future<String?> Function(String) submit;
+
+  @override
+  State<_PolicyAliasEditor> createState() => _PolicyAliasEditorState();
+}
+
+class _PolicyAliasEditorState extends State<_PolicyAliasEditor> {
+  late final _name = TextEditingController(text: widget.alias ?? '');
+  bool _saving = false;
+  String? _issue;
+
+  @override
+  void dispose() {
+    _name.dispose();
+    super.dispose();
+  }
+
+  Future<void> _save(String input) async {
+    final name = input.trim();
+    final alias = name == widget.policy ? '' : name;
+    setState(() {
+      _saving = true;
+      _issue = null;
+    });
+    final issue = await widget.submit(alias);
+    if (!mounted) return;
+    if (issue == null) {
+      Navigator.of(context).pop(alias);
+    } else {
+      setState(() {
+        _saving = false;
+        _issue = issue;
+      });
+    }
+  }
+
+  @override
   Widget build(BuildContext context) => AlertDialog(
-    title: const Text('Clash 原规则'),
+    title: const Text('编辑出口别名'),
     content: SizedBox(
-      width: 640,
-      height: 360,
-      child: FutureBuilder<List<String>>(
-        future: _page,
-        builder: (context, snapshot) {
-          if (snapshot.connectionState != ConnectionState.done) {
-            return const Center(child: CircularProgressIndicator());
-          }
-          if (snapshot.error case final BridgeFailure error) {
-            return Center(child: Text(error.message));
-          }
-          final rules = snapshot.requireData;
-          return ListView.separated(
-            key: ValueKey(_offset),
-            itemCount: rules.length,
-            separatorBuilder: (_, _) => const Divider(height: 16),
-            itemBuilder: (_, index) =>
-                SelectableText('${_offset + index + 1}. ${rules[index]}'),
-          );
-        },
+      width: 400,
+      child: SingleChildScrollView(
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            SelectableText('原名：${widget.policy}'),
+            const SizedBox(height: 10),
+            TextField(
+              key: const ValueKey('policy-alias'),
+              controller: _name,
+              autofocus: true,
+              enabled: !_saving,
+              maxLength: 128,
+              decoration: InputDecoration(
+                labelText: '显示别名',
+                helperText: '留空显示原名。保存后立即更新显示。',
+                errorText: _issue,
+                errorMaxLines: 2,
+              ),
+              onSubmitted: _save,
+            ),
+          ],
+        ),
       ),
     ),
     actions: [
-      Text(
-        '${_offset + 1}–${math.min(_offset + _pageSize, widget.ruleCount)} / ${widget.ruleCount}',
-      ),
+      if (widget.alias != null)
+        TextButton(
+          onPressed: _saving ? null : () => _save(''),
+          child: const Text('恢复原名'),
+        ),
       TextButton(
-        onPressed: _offset == 0 ? null : () => _navigate(_offset - _pageSize),
-        child: const Text('上一页'),
+        onPressed: _saving ? null : () => Navigator.of(context).pop(),
+        child: const Text('取消'),
       ),
-      TextButton(
-        onPressed: _offset + _pageSize >= widget.ruleCount
-            ? null
-            : () => _navigate(_offset + _pageSize),
-        child: const Text('下一页'),
-      ),
-      TextButton(
-        onPressed: () => Navigator.of(context).pop(),
-        child: const Text('关闭'),
+      FilledButton(
+        onPressed: _saving ? null : () => _save(_name.text),
+        child: const Text('保存别名'),
       ),
     ],
   );
@@ -78,13 +520,11 @@ class _Header extends StatelessWidget {
   const _Header({
     required this.page,
     required this.narrow,
-    required this.showWorkspaceLabel,
     required this.navigate,
     required this.running,
   });
   final int page;
   final bool narrow;
-  final bool showWorkspaceLabel;
   final ValueChanged<int> navigate;
   final bool? running;
 
@@ -137,7 +577,6 @@ class _Header extends StatelessWidget {
                   ),
                 ),
               const Expanded(child: WindowDragRegion(child: SizedBox.expand())),
-              if (showWorkspaceLabel) const _Chip('本机工作区'),
             ],
             WindowCaptionButtons(running: running),
           ],
@@ -294,6 +733,14 @@ class _RuleList extends StatelessWidget {
                   width: narrow ? 80 : 132,
                   child: const Text('出口', style: _columnLabel),
                 ),
+                const SizedBox(
+                  width: 56,
+                  child: Text(
+                    '启用',
+                    textAlign: TextAlign.center,
+                    style: _columnLabel,
+                  ),
+                ),
                 const SizedBox(width: 17),
               ],
             ),
@@ -380,22 +827,34 @@ class _RuleTile extends StatelessWidget {
   const _RuleTile({
     super.key,
     required this.rule,
+    required this.alias,
+    required this.uniVpn,
     required this.index,
     required this.narrow,
     required this.selected,
+    required this.updating,
     required this.onTap,
+    required this.onEnabled,
   });
   final Json rule;
+  final String? alias;
+  final Json? uniVpn;
   final int index;
   final bool narrow;
   final bool selected;
+  final bool updating;
   final VoidCallback onTap;
+  final ValueChanged<bool>? onEnabled;
   @override
   Widget build(BuildContext context) {
     final target = rule['target'] as String;
     final policy = rule['policy'] as String;
     final port = rule['port'] as String;
     final kind = rule['kind'] as int;
+    final enabled = rule['enabled'] != false;
+    final gateway = uniVpn;
+    final label =
+        alias ?? (gateway == null ? policy : _uniVpnOutletName(gateway));
     return Ink(
       decoration: BoxDecoration(
         color: selected ? accentWash : surface,
@@ -412,7 +871,7 @@ class _RuleTile extends StatelessWidget {
           onTap: onTap,
           focusColor: const Color(0xffdce1fc),
           child: Padding(
-            padding: const EdgeInsets.fromLTRB(11, 12, 14, 12),
+            padding: const EdgeInsets.fromLTRB(11, 4, 14, 4),
             child: Row(
               children: [
                 SizedBox(
@@ -446,13 +905,14 @@ class _RuleTile extends StatelessWidget {
                       Text(
                         target,
                         overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
+                        style: TextStyle(
+                          color: enabled ? ink : gray,
                           fontWeight: FontWeight.w700,
                           fontSize: 15,
                         ),
                       ),
                       Text(
-                        '${routeKinds[kind]}${port.isEmpty ? '' : ' · 端口 $port'}',
+                        '${kind == 2 ? 'IP 地址' : routeKinds[kind]}${port.isEmpty ? '' : ' · 端口 $port'}${enabled ? '' : ' · 已停用'}',
                         overflow: TextOverflow.ellipsis,
                         style: const TextStyle(color: gray, fontSize: 12),
                       ),
@@ -463,8 +923,23 @@ class _RuleTile extends StatelessWidget {
                   width: narrow ? 80 : 132,
                   child: Align(
                     alignment: Alignment.centerLeft,
-                    child: Tooltip(message: policy, child: _Chip(policy)),
+                    child: Tooltip(
+                      message: gateway != null
+                          ? '$label\n${_uniVpnOutletStatus(gateway)} · ${_uniVpnAddress(gateway)}'
+                          : label == policy
+                          ? policy
+                          : '$label\n原名：$policy',
+                      child: _Chip(label),
+                    ),
                   ),
+                ),
+                RoutingSwitch(
+                  key: ValueKey('rule-enabled-$index'),
+                  tooltip: enabled ? '停用规则' : '启用规则',
+                  label: '$target 规则',
+                  value: enabled,
+                  updating: updating,
+                  onChanged: onEnabled,
                 ),
                 Icon(
                   Icons.chevron_right_rounded,
@@ -524,10 +999,16 @@ class _TileIcon extends StatelessWidget {
 }
 
 class _PathNode extends StatelessWidget {
-  const _PathNode(this.label, this.detail, {this.endpoint = false});
+  const _PathNode(
+    this.label,
+    this.detail, {
+    this.endpoint = false,
+    this.original,
+  });
   final String label;
   final String detail;
   final bool endpoint;
+  final String? original;
   @override
   Widget build(BuildContext context) => Row(
     children: [
@@ -546,6 +1027,11 @@ class _PathNode extends StatelessWidget {
               detail,
               style: const TextStyle(fontWeight: FontWeight.w700),
             ),
+            if (original case final name?)
+              SelectableText(
+                '原名：$name',
+                style: const TextStyle(color: gray, fontSize: 12),
+              ),
           ],
         ),
       ),
@@ -657,7 +1143,10 @@ class _Empty extends StatelessWidget {
 class _Editor extends StatefulWidget {
   const _Editor({
     this.rule,
-    required this.options,
+    required this.readOutlets,
+    required this.aliases,
+    required this.manualCapture,
+    required this.onAccounts,
     required this.submit,
     this.initialKind = 1,
     this.readApplications,
@@ -665,7 +1154,11 @@ class _Editor extends StatefulWidget {
     this.quick = false,
   });
   final Json? rule;
-  final List<String> options;
+  final ({List<String> policies, Map<String, Json> gateways}) Function()
+  readOutlets;
+  final Map<String, String> aliases;
+  final bool manualCapture;
+  final Future<void> Function() onAccounts;
   final Future<String?> Function(Json) submit;
   final int initialKind;
   final Future<List<Json>> Function()? readApplications;
@@ -686,6 +1179,24 @@ class _EditorState extends State<_Editor> {
   );
   bool busy = false;
   String? error;
+  late var _outlets = widget.readOutlets();
+  List<String> get options => [
+    ..._outlets.policies,
+    if (policy case final String selected
+        when !_outlets.policies.contains(selected))
+      selected,
+  ];
+
+  Future<void> _manageAccounts() async {
+    await widget.onAccounts();
+    if (!mounted) return;
+    setState(() {
+      _outlets = widget.readOutlets();
+      if (policy != null && !_outlets.policies.contains(policy)) {
+        error = '所选账号已变化，请重新选择出口。';
+      }
+    });
+  }
 
   @override
   void dispose() {
@@ -770,16 +1281,21 @@ class _EditorState extends State<_Editor> {
             ],
             const SizedBox(height: 12),
             DropdownButtonFormField<String>(
+              key: const ValueKey('rule-outlet'),
               initialValue: policy,
               isExpanded: true,
+              isDense: false,
+              itemHeight: null,
               decoration: const InputDecoration(labelText: '出口'),
               items: [
-                for (final option in widget.options)
+                for (final option in options)
                   DropdownMenuItem(
                     value: option,
-                    child: Text(
-                      option == 'DIRECT' ? '直连 · DIRECT' : option,
-                      overflow: TextOverflow.ellipsis,
+                    child: _OutletLabel(
+                      option,
+                      alias: widget.aliases[option],
+                      builtInLabel: _builtInOutlet(option),
+                      uniVpn: _outlets.gateways[option],
                     ),
                   ),
               ],
@@ -790,6 +1306,17 @@ class _EditorState extends State<_Editor> {
                       error = null;
                     }),
             ),
+            if (_outlets.gateways[policy] case final Json gateway)
+              _UniVpnOutletNotice(
+                gateway: gateway,
+                manualCapture: widget.manualCapture,
+                onAccounts: _manageAccounts,
+              ),
+            if (widget.rule?['enabled'] == false)
+              const Padding(
+                padding: EdgeInsets.only(top: 10),
+                child: Text('此规则已停用，保存修改后仍保持停用。'),
+              ),
             if (error != null) ...[
               const SizedBox(height: 10),
               _Notice(error!, warning: true),

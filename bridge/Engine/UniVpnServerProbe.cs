@@ -26,13 +26,16 @@ internal static class UniVpnServerProbe
                     using var leaf = X509CertificateLoader.LoadCertificate(certificate.GetRawCertData());
                     identity = new(leaf.GetCertHashString(HashAlgorithmName.SHA256), leaf.Subject, leaf.Issuer,
                         leaf.NotBefore.ToUniversalTime().ToString("O"), leaf.NotAfter.ToUniversalTime().ToString("O"),
-                        leaf.GetNameInfo(X509NameType.DnsName, false), errors == SslPolicyErrors.None, null, null);
+                        leaf.GetNameInfo(X509NameType.DnsName, false), errors == SslPolicyErrors.None, null,
+                        DateTime.UtcNow < leaf.NotBefore.ToUniversalTime() || DateTime.UtcNow > leaf.NotAfter.ToUniversalTime()
+                            ? "网关证书已过期或尚未生效，不能确认信任。" : null);
                     // 探测连接没有任何凭据入口，只允许读取证书和无账号的版本握手。
                     return true;
                 });
             await stream.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
             {
-                TargetHost = gateway.Host, EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13
+                TargetHost = gateway.Host, EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
+                CertificateRevocationCheckMode = X509RevocationMode.Online
             }, deadline.Token).ConfigureAwait(false);
             var generation = await UniVpnProtocol.CheckHelloAsync(stream, gateway.Host, deadline.Token).ConfigureAwait(false);
             return identity with { protocol = generation == UniVpnProtocol.Generation.V1 ? "v1" : "legacy" };
