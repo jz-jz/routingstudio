@@ -995,6 +995,8 @@ internal sealed class NativeTestEntry
                     code = "MissingResult";
                     throw new IOException("SSH 验收服务未返回连续性结果。");
                 }
+                phase = "Result";
+                code = "InvalidResult";
                 using var document = JsonDocument.Parse(line[prefix.Length..]);
                 var result = document.RootElement;
                 bool clientVerified = result.GetProperty("ProbeSuccess").GetBoolean();

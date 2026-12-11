@@ -382,6 +382,13 @@ public sealed class SshCaptureFixtureRelay : IDisposable
                     [Console]::Out.WriteLine('SSH_FIXTURE_IDLE')
                     [Console]::Out.Flush()
                 }
+            if ($result -isnot [pscustomobject]) {
+                $result = [pscustomobject]@{
+                    Success = $false
+                    Phase = 'FixtureProbe'
+                    ErrorCode = 'UnexpectedPowerShellOutput'
+                }
+            }
         } catch {
             $result = [pscustomobject]@{
                 Success = $false

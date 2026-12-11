@@ -263,7 +263,7 @@ try {
         try {
             $dial = $outside.ConnectAsync([Net.IPAddress]::Loopback, $observed.ReversePort)
             $null = Wait-SshOperation $dial -Seconds 5
-            $dial.GetAwaiter().GetResult()
+            $null = $dial.GetAwaiter().GetResult()
             $accept = $reverseListener.AcceptTcpClientAsync()
             $null = Wait-SshOperation $accept -Seconds 5
             $inside = $accept.GetAwaiter().GetResult()
@@ -271,12 +271,12 @@ try {
                 $nonce = [Security.Cryptography.RandomNumberGenerator]::GetBytes(32)
                 $sent = $path[0].GetStream().WriteAsync($nonce, 0, $nonce.Length)
                 $null = Wait-SshOperation $sent -Seconds 5
-                $sent.GetAwaiter().GetResult()
+                $null = $sent.GetAwaiter().GetResult()
                 $received = [byte[]]::new($nonce.Length)
                 $receive = $path[1].GetStream().ReadExactlyAsync(
                     $received, 0, $received.Length, [Threading.CancellationToken]::None).AsTask()
                 $null = Wait-SshOperation $receive -Seconds 5
-                $receive.GetAwaiter().GetResult()
+                $null = $receive.GetAwaiter().GetResult()
                 if ([Convert]::ToHexString($nonce) -cne [Convert]::ToHexString($received)) {
                     $result.ErrorCode = 'ReverseForwardChallengeMismatch'
                     return $result
