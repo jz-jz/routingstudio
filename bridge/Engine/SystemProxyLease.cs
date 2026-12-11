@@ -30,7 +30,6 @@ internal sealed partial class SystemProxyLease : IDisposable
     const int InvalidParameter = 87, InvalidInternetOption = 12009;
     const int NoSuchDeviceInstance = unchecked((int)0xE000020B);
     const uint RemoveDeviceFunction = 5;
-    const int WintunInterfaceType = 53; // Wintun 0.14.1 INF 的 IF_TYPE_PROP_VIRTUAL。
     static readonly Guid NetworkDeviceClass = new("4d36e972-e325-11ce-bfc1-08002be10318");
     static readonly TimeSpan WatchdogStartTimeout = TimeSpan.FromSeconds(8);
     static readonly TimeSpan MutexTimeout = TimeSpan.FromSeconds(15);
@@ -600,7 +599,7 @@ internal sealed partial class SystemProxyLease : IDisposable
 
     static bool MatchesTunIdentity(TunAdapterFingerprint expected, Guid actual, int index, int type, ulong? active)
     {
-        if (actual != expected.InterfaceGuid || index is <= 0 or > 0xFFFFFF || type != WintunInterfaceType)
+        if (actual != expected.InterfaceGuid || index is <= 0 or > 0xFFFFFF || type != NativeTunDevice.InterfaceType)
             return false;
         ulong luid = ((ulong)(uint)type << 48) | ((ulong)(uint)index << 24);
         return (expected.Luid == 0 || expected.Luid == luid) && (active == null || active == luid);

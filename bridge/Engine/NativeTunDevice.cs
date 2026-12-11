@@ -13,7 +13,8 @@ namespace RoutingStudio;
 
 internal sealed class NativeTunDevice : IAsyncDisposable
 {
-    private const string Alias = "RoutingStudio";
+    internal const string TunnelType = "RoutingStudio";
+    internal const int InterfaceType = 53;
     private const string MutexName = @"Global\RoutingStudio.NativeTunDevice";
     private const uint RingCapacity = 4 * 1024 * 1024;
     private const int MaxPacketSize = 65535;
@@ -33,6 +34,7 @@ internal sealed class NativeTunDevice : IAsyncDisposable
     internal int InterfaceIndex { get; private set; }
     internal ulong InterfaceLuid => luid;
     internal Guid InterfaceGuid => adapterGuid;
+    internal static string AdapterAlias(Guid id) => $"{TunnelType}-{id:N}";
 
     private readonly object gate = new();
     private readonly ManualResetEvent stop = new(false);
@@ -138,9 +140,12 @@ internal sealed class NativeTunDevice : IAsyncDisposable
     private void Configure(string dllPath, CancellationToken cancellation, SystemProxyLease guardian)
     {
         cancellation.ThrowIfCancellationRequested();
+        Guid requested = Guid.NewGuid();
+        string alias = AdapterAlias(requested);
+        // 独立别名避免退役接口占名，也避免 Wintun 在创建时重命名现有设备。
         if (NetworkInterface.GetAllNetworkInterfaces().Any(nic =>
-            string.Equals(nic.Name, Alias, StringComparison.OrdinalIgnoreCase)))
-            throw new InvalidOperationException("已存在名为 RoutingStudio 的网卡；为避免改动现有网卡，已停止启动 TUN。");
+            string.Equals(nic.Name, alias, StringComparison.OrdinalIgnoreCase)))
+            throw new InvalidOperationException("本次 TUN 网卡名称已占用，未创建或重命名设备。");
 
         // 只从指定的已验证路径加载；依赖搜索限于 DLL 目录与 Windows 系统目录。
         using (var dll = new FileStream(dllPath, FileMode.Open, FileAccess.Read, FileShare.Read))
@@ -154,19 +159,18 @@ internal sealed class NativeTunDevice : IAsyncDisposable
         }
         api = new TunApi(library);
         cancellation.ThrowIfCancellationRequested();
-        Guid requested = Guid.NewGuid();
         // 先落盘本次随机 GUID；原进程在 WintunCreateAdapter 内退出，守护器也有精确的清理依据。
         guardian?.RecordTunAdapterIntent(requested);
         cancellation.ThrowIfCancellationRequested();
         requestedGuid = requested;
-        adapter = api.Create(Alias, Alias, in requested);
+        adapter = api.Create(alias, TunnelType, in requested);
         if (adapter == IntPtr.Zero) throw LastError("创建 RoutingStudio 网卡");
 
         api.GetLuid(adapter, out luid);
         Check(ConvertInterfaceLuidToGuid(in luid, out adapterGuid), "读取新网卡 GUID");
         Check(ConvertInterfaceLuidToIndex(in luid, out uint index), "读取新网卡索引");
         Check(ConvertInterfaceIndexToLuid(index, out ulong indexLuid), "核对新网卡索引");
-        Check(ConvertInterfaceAliasToLuid(Alias, out ulong aliasLuid), "核对新网卡名称");
+        Check(ConvertInterfaceAliasToLuid(alias, out ulong aliasLuid), "核对新网卡名称");
         if (adapterGuid != requested || index == 0 || indexLuid != luid || aliasLuid != luid)
             throw new InvalidOperationException("无法确认 RoutingStudio 网卡为本次创建，未配置网络。");
         InterfaceIndex = checked((int)index);

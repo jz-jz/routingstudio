@@ -258,10 +258,19 @@ internal static partial class NativeEgress
         finally { FreeMibTable(table); }
     }
 
-    internal static bool TestCaptureAdapterPresent(Guid id = default) =>
-        (id != Guid.Empty && SystemProxyLease.IsTunAdapterPresent(id)) || IsInterfacePresent("RoutingStudio");
-
-    internal static string TestDescribeCaptureAdapter(Guid id) => DescribeInterfaceState(id);
+    internal static string TestDescribeCaptureAdapter(Guid id)
+    {
+        uint guidStatus = ConvertInterfaceGuidToLuid(in id, out ulong luid);
+        if (guidStatus != 0) return $"guidStatus={guidStatus}";
+        var row = new InterfaceRow { Luid = luid };
+        uint layerStatus = GetIfEntry2(ref row);
+        var v4 = new IpInterfaceRow { Luid = luid, Family = (ushort)AddressFamily.InterNetwork };
+        uint v4Status = GetIpInterfaceEntry(ref v4);
+        var v6 = new IpInterfaceRow { Luid = luid, Family = (ushort)AddressFamily.InterNetworkV6 };
+        uint v6Status = GetIpInterfaceEntry(ref v6);
+        return $"luid={luid} layerStatus={layerStatus} layerIndex={row.Index} layerType={row.Type} " +
+            $"operStatus={row.OperStatus} v4Status={v4Status} v6Status={v6Status}";
+    }
 }
 
 internal sealed partial class NativeTunCapture
@@ -346,17 +355,9 @@ internal sealed class NativeTestEntry
         try { await VerifyCaptureRestartAsync(dll, divertDll, divertDllSha256, divertDriverSha256); }
         catch (Exception error) { failures.Add(error); }
         try { await new NativeTestEntry().RunAsync(dll, divertDll, divertDllSha256, divertDriverSha256, sshFixture, powershell); }
-        catch (Exception error)
-        {
-            failures.Add(error);
-            ReportCaptureResources("Capture 正常停止失败现场");
-        }
+        catch (Exception error) { failures.Add(error); }
         try { await VerifyCaptureCrashAsync(dll, divertDll, divertDllSha256, divertDriverSha256); }
-        catch (Exception error)
-        {
-            failures.Add(error);
-            ReportCaptureResources("Capture 崩溃恢复失败现场");
-        }
+        catch (Exception error) { failures.Add(error); }
         if (failures.Count != 0) throw new AggregateException("Windows Capture CI 验收失败。", failures);
         Console.WriteLine("PASS Windows Capture 全部验收");
         return 0;
@@ -457,7 +458,7 @@ internal sealed class NativeTestEntry
         string divertDriverSha256)
     {
         Console.WriteLine("RUN 带 guardian 的真实 Capture 崩溃回收");
-        if (NativeEgress.TestCaptureAdapterPresent() || CaptureAdapter() != null || ProductFirewallRules() != 0)
+        if (CaptureAdapter() != null || ProductFirewallRules() != 0)
             throw new IOException("已有产品网卡或规则，拒绝启动新的崩溃测试。");
         string before = SystemProxyLease.CaptureTestFingerprint();
         var start = Self("--capture-child", dll, divertDll, divertDllSha256, divertDriverSha256, "--allow-network-changes");
@@ -486,7 +487,7 @@ internal sealed class NativeTestEntry
             AssertLeaseApplied(CaptureCrashLease, before, child.Id);
             registered = SystemProxyLease.TestRegisteredFirewallRules(CaptureCrashLease, child.Id);
             names = registered.Select(rule => rule.Name).ToArray();
-            if (!NativeEgress.TestCaptureAdapterPresent(adapter) || !NativeEgress.TestHasRoutes(index) ||
+            if (!SystemProxyLease.IsTunAdapterPresent(adapter) || !NativeEgress.TestHasRoutes(index) ||
                 ProductFirewallRules() != 4 || names.Distinct(StringComparer.OrdinalIgnoreCase).Count() != 4 ||
                 names.Any(name => ObserveFirewall(name)?.Fingerprint.Enabled != true))
                 throw new IOException("崩溃前未观测到本次 adapter、routes 和四条已登记的活动规则。");
@@ -575,7 +576,7 @@ internal sealed class NativeTestEntry
         long start = Stopwatch.GetTimestamp();
         do
         {
-            bool adapterRemains = NativeEgress.TestCaptureAdapterPresent(adapter) || CaptureAdapter() != null;
+            bool adapterRemains = SystemProxyLease.IsTunAdapterPresent(adapter) || CaptureAdapter() != null;
             bool routesRemain = NativeEgress.TestHasRoutes(index);
             if (!adapterRemains && !routesRemain) return;
             if (Stopwatch.GetElapsedTime(start) >= TimeSpan.FromSeconds(20))
@@ -843,7 +844,7 @@ internal sealed class NativeTestEntry
                     catch (Exception cleanup)
                     {
                         errors.Add(cleanup);
-                        ReportAdapter("正常停止失败", index);
+                        ReportAdapter("正常停止失败", index, adapterIdentity);
                     }
                 }
             }
@@ -1494,8 +1495,10 @@ internal sealed class NativeTestEntry
     }
 
     private static NetworkInterface CaptureAdapter() => NetworkInterface.GetAllNetworkInterfaces()
-        .SingleOrDefault(nic => nic.Name.Equals("RoutingStudio", StringComparison.OrdinalIgnoreCase) &&
-            SystemProxyLease.IsTunAdapterPresent(Guid.Parse(nic.Id)));
+        .SingleOrDefault(nic => Guid.TryParse(nic.Id, out Guid id) &&
+            (nic.Name.Equals(NativeTunDevice.AdapterAlias(id), StringComparison.OrdinalIgnoreCase) ||
+             nic.Name.Equals(NativeTunDevice.TunnelType, StringComparison.OrdinalIgnoreCase)) &&
+            SystemProxyLease.IsTunAdapterPresent(id));
 
     private static void Diagnose(string stage, Action write)
     {
@@ -1519,19 +1522,12 @@ internal sealed class NativeTestEntry
     private static void ReportAdapter(string stage, int index, Guid identity = default) =>
         Diagnose("读取本次 TUN 网卡", () => Console.Error.WriteLine($"[DIAG adapter {stage}] {DescribeAdapter(index, identity)}"));
 
-    private static void ReportCaptureResources(string stage) => Diagnose(stage, () =>
-    {
-        var adapter = CaptureAdapter();
-        Console.Error.WriteLine($"[DIAG resources {stage}] adapter={(adapter == null ? "absent" : adapter.Id)} " +
-            $"aliasPresent={NativeEgress.IsInterfacePresent("RoutingStudio")} " +
-            $"state={NativeEgress.TestDescribeCaptureAdapter(adapter == null ? Guid.Empty : Guid.Parse(adapter.Id))}");
-    });
-
     private static string DescribeAdapter(int index, Guid identity)
     {
         var adapter = CaptureAdapter();
+        if (identity == Guid.Empty && adapter != null) identity = Guid.Parse(adapter.Id);
         string presence = $"expectedGuid={identity:D} expectedIndex={index} " +
-            $"aliasOrGuidPresent={NativeEgress.TestCaptureAdapterPresent(identity)} routesPresent={NativeEgress.TestHasRoutes(index)}";
+            $"routesPresent={NativeEgress.TestHasRoutes(index)} state={NativeEgress.TestDescribeCaptureAdapter(identity)}";
         if (adapter == null) return presence + " adapter=absent";
         var properties = adapter.GetIPProperties();
         var v4 = properties.GetIPv4Properties();

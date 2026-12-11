@@ -907,32 +907,6 @@ internal static partial class NativeEgress
         return ReadInterfaceMapping(status, luid);
     }
 
-    internal static bool IsInterfacePresent(string alias)
-    {
-        uint status = ConvertInterfaceAliasToLuid(alias, out ulong luid);
-        return ReadInterfaceMapping(status, luid) is ulong mapped && HasInterfaceRow(mapped);
-    }
-
-    internal static string DescribeInterfaceState(Guid id, ulong knownLuid = 0)
-    {
-        uint guidStatus = ConvertInterfaceGuidToLuid(in id, out ulong mapped);
-        ulong? target = ReadInterfaceMapping(guidStatus, mapped) ??
-            (knownLuid != 0 ? knownLuid : null);
-        if (target is not ulong luid) return $"guidStatus={guidStatus} mapped=none knownLuid={knownLuid}";
-
-        var row = new InterfaceRow { Luid = luid };
-        uint layerStatus = GetIfEntry2(ref row);
-        var v4 = new IpInterfaceRow { Luid = luid, Family = (ushort)AddressFamily.InterNetwork };
-        uint v4Status = GetIpInterfaceEntry(ref v4);
-        var v6 = new IpInterfaceRow { Luid = luid, Family = (ushort)AddressFamily.InterNetworkV6 };
-        uint v6Status = GetIpInterfaceEntry(ref v6);
-        return $"guidStatus={guidStatus} mappedLuid={mapped} knownLuid={knownLuid} targetLuid={luid} " +
-            $"layerStatus={layerStatus} layerIndex={row.Index} layerType={row.Type} " +
-            $"layerFlags={row.Flags} operStatus={row.OperStatus} " +
-            $"v4Status={v4Status} v4Connected={v4.Connected} v4Metric={v4.Metric} " +
-            $"v6Status={v6Status} v6Connected={v6.Connected} v6Metric={v6.Metric}";
-    }
-
     static ulong? ReadInterfaceMapping(uint status, ulong luid)
     {
         // 标识转换可能仍命中已删除网卡，只用结果定位真实的接口记录。
@@ -948,9 +922,11 @@ internal static partial class NativeEgress
         if (status != 2)
         {
             CheckInterfaceQuery(status);
-            if (row.OperStatus != (uint)OperationalStatus.NotPresent) return true;
+            if (row.Type != NativeTunDevice.InterfaceType ||
+                row.OperStatus is not ((uint)OperationalStatus.Down or (uint)OperationalStatus.NotPresent))
+                return true;
         }
-        // 只有二层接口缺失或明确不在位，且两族 IP 接口也均不存在，才确认网络接口已移除。
+        // Wintun 的二层记录可能在设备移除后仍显示 Down。两族 IP 接口与 PnP 设备均须不存在。
         return HasIpInterfaceRow(luid, AddressFamily.InterNetwork) || HasIpInterfaceRow(luid, AddressFamily.InterNetworkV6);
     }
 
@@ -1083,6 +1059,4 @@ internal static partial class NativeEgress
     static extern uint ConvertInterfaceIndexToLuid(uint index, out ulong luid);
     [DllImport("iphlpapi.dll", ExactSpelling = true)]
     static extern uint ConvertInterfaceGuidToLuid(in Guid id, out ulong luid);
-    [DllImport("iphlpapi.dll", ExactSpelling = true, CharSet = CharSet.Unicode)]
-    static extern uint ConvertInterfaceAliasToLuid(string alias, out ulong luid);
 }
