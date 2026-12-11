@@ -59,6 +59,7 @@ namespace RoutingStudio
 
         internal string ProfilePath { get { return data.ProfilePath; } set { data.ProfilePath = value; } }
         internal string ProfileFingerprint { get => data.ProfileFingerprint; set => data.ProfileFingerprint = value; }
+        internal string ProfileRoutingFingerprint { get => data.ProfileRoutingFingerprint; set => data.ProfileRoutingFingerprint = value; }
         internal string ClashSubscriptionName { get => data.ClashSubscriptionName; set => data.ClashSubscriptionName = value; }
         internal string ClashSubscriptionUid { get => data.ClashSubscriptionUid; set => data.ClashSubscriptionUid = value; }
         internal string RulesPath { get { return data.RulesPath; } set { data.RulesPath = value; } }
@@ -330,6 +331,7 @@ namespace RoutingStudio
     {
         public string ProfilePath { get; set; }
         public string ProfileFingerprint { get; set; }
+        public string ProfileRoutingFingerprint { get; set; }
         public string RulesPath { get; set; }
         public int DefaultPort { get; set; }
         public Dictionary<string, int> Applications { get; set; }

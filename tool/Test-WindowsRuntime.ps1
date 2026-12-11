@@ -10,6 +10,7 @@ $ui = (Get-Item -LiteralPath $Application).FullName
 $stage = Join-Path $repo ('build/.tmp/runtime-ipc-' + [guid]::NewGuid().ToString('N'))
 $null = [IO.Directory]::CreateDirectory($stage)
 $state = Join-Path $stage 'workspace.json'
+$appData = Join-Path $stage 'roaming'
 $utf8 = [Text.UTF8Encoding]::new($false)
 $clients = [Collections.Generic.List[Diagnostics.Process]]::new()
 $hostProcess = $null
@@ -21,6 +22,7 @@ function Open-Client([string] $Executable = $exe) {
     $start.CreateNoWindow = $true
     $start.RedirectStandardInput = $start.RedirectStandardOutput = $start.RedirectStandardError = $true
     $start.StandardInputEncoding = $start.StandardOutputEncoding = $utf8
+    $start.Environment['APPDATA'] = $appData
     $start.ArgumentList.Add('--attach')
     $start.ArgumentList.Add($state)
     $process = [Diagnostics.Process]::Start($start)
@@ -48,15 +50,24 @@ function Wait-State($Client, [scriptblock] $Condition) {
     throw '隔离 manual 工作区没有完成预期状态转换。'
 }
 try {
-    $profile = Join-Path $stage 'profile.yaml'
+    $clash = [IO.Directory]::CreateDirectory((Join-Path $appData 'io.github.clash-verge-rev.clash-verge-rev')).FullName
+    $profile = Join-Path $clash 'clash-verge.yaml'
     $rules = Join-Path $stage 'rules.json'
     [IO.File]::WriteAllText($profile, "rules:`n  - MATCH,DIRECT`n", $utf8)
-    [IO.File]::WriteAllText($rules,
-        '[{"Kind":0,"Target":"curl.exe","Port":"","Policy":"DIRECT","Enabled":true},{"Kind":0,"Target":"pwsh.exe","Port":"","Policy":"REJECT","Enabled":true}]', $utf8)
+    $oldHash = [Convert]::ToBase64String([Convert]::FromHexString((Get-FileHash -LiteralPath $profile).Hash))
+    [IO.File]::AppendAllText($profile, "log-level: warning`n", $utf8)
+    [IO.File]::WriteAllText((Join-Path $clash 'profiles.yaml'), "current: runtime-check`nitems:`n  - uid: runtime-check`n    type: local`n", $utf8)
+    $vpnPolicy = 'UniVPN · gateway.example:443 · 0123456789AB'
+    [IO.File]::WriteAllText($rules, (@(
+        @{Kind=0; Target='curl.exe'; Port=''; Policy='DIRECT'; Enabled=$true}
+        @{Kind=0; Target='pwsh.exe'; Port=''; Policy='REJECT'; Enabled=$true}
+        @{Kind=1; Target='office.example'; Port=''; Policy=$vpnPolicy; Enabled=$true}
+    ) | ConvertTo-Json -Compress), $utf8)
     [IO.File]::WriteAllText($state, (@{
         Applications=@{}; CaptureMode='manual'; AutomaticUpdate=$false; UniVpnAutoImport=$false
-        ProfilePath=$profile; RulesPath=$rules
-    } | ConvertTo-Json -Compress), $utf8)
+        ProfilePath=$profile; ProfileFingerprint=$oldHash; RulesPath=$rules
+        UniVpnGateways=@(@{Host='gateway.example'; Port=443; PolicyId='0123456789AB'})
+    } | ConvertTo-Json -Depth 4 -Compress), $utf8)
     $clock = [Diagnostics.Stopwatch]::StartNew()
     $first = Open-Client
     $initial = Send-Command $first 'state'
@@ -70,7 +81,19 @@ try {
     $reattached = Send-Command $second 'state'
     if ($reattached.runtime.hostProcessId -ne $hostProcess.Id) { throw '重新接入未复用原宿主。' }
     $null = Send-Command $second 'completeUpdateStartup'
-    $null = Wait-State $second { param($s) !$s.busy }
+    $blocked = Wait-State $second { param($s) !$s.busy -and !$s.discovering }
+    if ($blocked.canStart -or !$blocked.issue -or !$blocked.detectedClash) {
+        throw '旧版指纹不匹配时应等待确认，并可预览检测到的配置。'
+    }
+    $preview = Send-Command $second 'importClash'
+    if (!$preview.clashImportPreview -or $preview.clashImportPreview.outlets -ne 0) {
+        throw '自动预览应保留工作区的 UniVPN 规则，出口数量只统计 Clash 配置。'
+    }
+    [IO.File]::AppendAllText($profile, "# 预览期间仅重写了文件注释。`n", $utf8)
+    $confirmed = Send-Command $second 'confirmClashImport'
+    if (!$confirmed.canStart -or @($confirmed.rules | Where-Object policy -CEQ $vpnPolicy).Count -ne 1) {
+        throw '确认导入后应保留原 UniVPN 规则并恢复启动。'
+    }
     $null = Send-Command $second 'start'
     $null = Wait-State $second { param($s) $s.running -and !$s.busy }
     $null = Send-Command $second 'checkApplicationRoutes'
@@ -100,6 +123,7 @@ try {
     }
     Write-Output "PASS 常驻 IPC：首个状态 ${elapsed}ms；界面分离、原宿主重接和确认停止均通过；manual 模式，未修改系统网络。"
     Write-Output 'PASS 最终自包含宿主：启动、全部应用检查、各自活动入口、单条诊断和停止后可重启；未启用 TUN。'
+    Write-Output 'PASS Clash 自动预览及重新确认：保留 UniVPN 规则，预览期间仅改注释仍可确认，并能启动 manual 入口。'
 
     # 使用真实构建二进制的两套受管运行目录，核验重开后宿主的实际模块路径。
     $hostProcess.Dispose()
@@ -119,6 +143,7 @@ try {
     [IO.File]::WriteAllText((Join-Path $runtimeRoot '.runtime/current-ui.txt'),
         '3.8.1-0123456789ABCDEF', $utf8)
     $hostExpectedPath = Join-Path $candidate 'bridge/RoutingBridge.exe'
+    [IO.File]::AppendAllText($profile, "mixed-port: 7899`n", $utf8)
     $restarted = Open-Client (Join-Path $stableBridge 'RoutingBridge.exe')
     $snapshot = Send-Command $restarted 'state'
     $hostProcess = [Diagnostics.Process]::GetProcessById([int]$snapshot.runtime.hostProcessId)
@@ -128,7 +153,8 @@ try {
         throw '维护重开未启动指针目录的真正新版宿主。'
     }
     $null = Send-Command $restarted 'completeUpdateStartup'
-    $null = Wait-State $restarted { param($s) !$s.busy }
+    $confirmed = Wait-State $restarted { param($s) !$s.busy }
+    if (!$confirmed.canStart) { throw '仅 Clash 监听端口变化后，重开应保留已确认的配置。' }
     $null = Send-Command $restarted 'closeRuntime'
     $restarted.StandardInput.Close()
     if (!$restarted.WaitForExit(15000) -or $restarted.ExitCode -ne 0 -or

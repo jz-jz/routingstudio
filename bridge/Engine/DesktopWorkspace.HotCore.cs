@@ -16,7 +16,7 @@ internal sealed partial class DesktopWorkspace
             var endpoints = settings.GetEndpoints(Rules.ToArray());
             var profile = Profile ?? RoutingStudio.Profile.ForUniVpn([]);
             string configuration = await profile.RuntimeConfigAsync(Rules.ToArray(), endpoints, cancellation,
-                settings.PolicyChoices(profile.ContentFingerprint), settings.EnableIpv6, DisabledImportedRules);
+                settings.PolicyChoices(PolicyFingerprint), settings.EnableIpv6, DisabledImportedRules);
             await Task.Run(() => HotCorePlan.Parse(configuration, endpoints, path), cancellation);
             return () =>
             {

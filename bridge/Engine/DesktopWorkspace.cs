@@ -59,7 +59,9 @@ internal sealed partial class DesktopWorkspace
 
     internal Profile Profile { get; private set; }
     internal string ProfileIssue => profileNeedsConfirmation
-        ? "原 Clash 配置在上次确认后已变化。请重新预览并确认导入。" : ProfileIssueWithOverrides;
+        ? "Clash 分流配置待确认。请在「配置」重新预览，并确认导入。" : ProfileIssueWithOverrides;
+    private string PolicyFingerprint => profileNeedsConfirmation
+        ? Profile?.ContentFingerprint : settings.ProfileFingerprint ?? Profile?.ContentFingerprint;
     internal string ClashSubscriptionName => Profile == null ? null : settings.ClashSubscriptionName;
     internal string CoreName => "RoutingStudio 自研核心";
     internal string CaptureMode => settings.CaptureMode;
@@ -93,7 +95,7 @@ internal sealed partial class DesktopWorkspace
         {
             var profile = Profile;
             if (profile == null) return [];
-            var choices = settings.PolicyChoices(profile.ContentFingerprint);
+            var choices = settings.PolicyChoices(PolicyFingerprint);
             foreach (var pair in pendingPolicyChoices) choices[pair.Key] = pair.Value;
             return profile.PolicyGroups(choices);
         }
@@ -236,8 +238,10 @@ internal sealed partial class DesktopWorkspace
         if (settings.ProfilePath != null)
         {
             Profile = ReadProfile(settings.ProfilePath);
-            profileNeedsConfirmation = Profile != null && settings.ProfileFingerprint != null &&
-                settings.ProfileFingerprint != Profile.ContentFingerprint;
+            profileNeedsConfirmation = Profile != null &&
+                (settings.ProfileRoutingFingerprint is { } routing
+                    ? routing != Profile.RoutingFingerprint
+                    : settings.ProfileFingerprint is { } content && content != Profile.ContentFingerprint);
             if (ProfileIssue != null)
                 Report(ProfileIssue, true);
         }
@@ -245,7 +249,7 @@ internal sealed partial class DesktopWorkspace
             Profile = RoutingStudio.Profile.ForUniVpn(UniVpnGateways);
         if (settings.RulesPath != null)
         {
-            RouteRule[] restored = Profile == null ? null : ReadRules(settings.RulesPath);
+            RouteRule[] restored = Profile == null ? null : ReadRules(settings.RulesPath, restoring: true);
             if (restored != null)
                 ReplaceRules(restored, settings.RulesPath);
             else
@@ -406,17 +410,20 @@ internal sealed partial class DesktopWorkspace
     {
         // Clash 导入结果只包含原配置出口；当前工作区的 UniVPN 账号仍需作为可选出口参与规则校验。
         profile.SetUniVpn(UniVpnGateways);
+        string fingerprint = !profileNeedsConfirmation && Profile?.HasSameRouting(profile) == true
+            ? PolicyFingerprint : profile.ContentFingerprint;
         InvalidateApplicationRoutes();
         runtimePending = Running;
         Profile = profile;
         pendingPolicyChoices.Clear();
         pendingDisabledImportedRules = null;
         importedRulesRevision = Guid.NewGuid().ToString("N");
-        settings.ImportPolicyChoices(profile.ContentFingerprint, importedChoices);
+        settings.ImportPolicyChoices(fingerprint, importedChoices);
         profileNeedsConfirmation = false;
         Validated = false;
         settings.ProfilePath = profile.FilePath;
-        settings.ProfileFingerprint = profile.ContentFingerprint;
+        settings.ProfileFingerprint = fingerprint;
+        settings.ProfileRoutingFingerprint = profile.RoutingFingerprint;
         settings.ClashSubscriptionName = subscriptionName;
         settings.ClashSubscriptionUid = subscriptionUid;
         if (reset)
@@ -435,7 +442,7 @@ internal sealed partial class DesktopWorkspace
             throw new InvalidDataException("当前配置中没有这个 select 策略组。");
         if (!Profile.HasPolicyOption(group, policy))
             throw new InvalidDataException("所选出口不属于当前策略组；订阅组请先校验配置以加载成员。");
-        var saved = settings.PolicyChoices(Profile.ContentFingerprint);
+        var saved = settings.PolicyChoices(PolicyFingerprint);
         if (saved.GetValueOrDefault(group) == policy) pendingPolicyChoices.Remove(group);
         else pendingPolicyChoices[group] = policy;
         Validated = false;
@@ -447,7 +454,7 @@ internal sealed partial class DesktopWorkspace
         if (!PolicySelectionDirty) return true;
         try
         {
-            settings.SavePolicyChoices(Profile.ContentFingerprint, pendingPolicyChoices);
+            settings.SavePolicyChoices(PolicyFingerprint, pendingPolicyChoices);
             pendingPolicyChoices.Clear();
             runtimePending = Running;
             return true;
@@ -460,13 +467,13 @@ internal sealed partial class DesktopWorkspace
     }
 
 
-    internal RouteRule[] ReadRules(string path)
+    internal RouteRule[] ReadRules(string path, bool restoring = false)
     {
         try
         {
             RuleEntry[] entries = WorkspaceSettings.Read<RuleEntry[]>(path);
             if (entries == null || entries.Any(entry => entry == null || entry.Target == null ||
-                entry.Port == null || (entry.Enabled && !Profile.Policies.Contains(entry.Policy))))
+                entry.Port == null || (!restoring && entry.Enabled && !Profile.Policies.Contains(entry.Policy))))
                 throw new InvalidDataException("规则文件无效，或引用了当前配置缺少的出口。");
             return entries.Select(entry => new RouteRule(entry.Kind, entry.Target, entry.Port, entry.Policy, entry.Enabled)).ToArray();
         }
@@ -624,7 +631,7 @@ internal sealed partial class DesktopWorkspace
                 ProxyEngine.CheckPort(port);
             var profile = Profile;
             string configuration = await profile.RuntimeConfigAsync(rules, endpoints, cancellation.Token,
-                settings.PolicyChoices(profile.ContentFingerprint), settings.EnableIpv6, DisabledImportedRules);
+                settings.PolicyChoices(PolicyFingerprint), settings.EnableIpv6, DisabledImportedRules);
             using (var validation = new ProxyEngine(endpoints))
             {
                 if (!await validation.SubmitAsync(configuration, true, cancellation.Token))
@@ -806,10 +813,11 @@ internal sealed partial class DesktopWorkspace
                 ? "系统流量接入已通过双向自检，新连接按当前规则分流。"
                 : "仅本地代理入口已运行；此高级模式不会接管系统流量。");
             Log("info", "代理启停", $"{(check ? "校验" : "启动")}完成，耗时 {elapsed.ElapsedMilliseconds} ms。");
-            if (!check && settings.ProfileFingerprint == null)
+            if (!check && Profile.RoutingFingerprint != null && settings.ProfileRoutingFingerprint == null)
             {
-                // 旧工作区没有指纹，以首次成功启动所使用的配置建立基线。
-                settings.ProfileFingerprint = Profile.ContentFingerprint;
+                // 旧工作区的字节指纹已通过启动校验，可安全记录新的分流指纹。
+                settings.ProfileFingerprint ??= Profile.ContentFingerprint;
+                settings.ProfileRoutingFingerprint = Profile.RoutingFingerprint;
                 Remember();
             }
         }
@@ -875,7 +883,7 @@ internal sealed partial class DesktopWorkspace
         }
         var profile = Profile;
         string configuration = await profile.RuntimeConfigAsync(rules, endpoints, cancellation,
-                settings.PolicyChoices(profile.ContentFingerprint), settings.EnableIpv6, DisabledImportedRules).ConfigureAwait(false);
+                settings.PolicyChoices(PolicyFingerprint), settings.EnableIpv6, DisabledImportedRules).ConfigureAwait(false);
         cancellation.ThrowIfCancellationRequested();
         var candidate = new ProxyEngine(endpoints);
         candidate.UseCoreAssembly(coreAssemblyPath);

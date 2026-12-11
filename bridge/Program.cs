@@ -370,7 +370,7 @@ void Reply(string line, Action<string, bool> output = null, string ownerImage = 
                     current = workspace.ReadProfile(pending.Profile.FilePath);
                 if (current == null ||
                     !string.Equals(current.FilePath, pending.Profile.FilePath, StringComparison.OrdinalIgnoreCase) ||
-                    current.ContentFingerprint != pending.Profile.ContentFingerprint)
+                    !current.HasSameRouting(pending.Profile))
                     throw new InvalidDataException("Clash 配置已变化或不可读。请重新预览后导入。");
                 CheckClashRules(current);
                 workspace.ApplyProfile(current, false, pending.SubscriptionName, pending.PolicySelections, pending.DetectedUid);
@@ -503,8 +503,9 @@ void CheckClashRules(Profile profile)
 {
     if (workspace.ImportedRuleSelectionDirty)
         throw new InvalidDataException("请先保存当前 Clash 规则的启停修改，再导入其他配置。");
+    profile.SetUniVpn(workspace.UniVpnGateways);
     if (workspace.Rules.Any(rule => rule.Enabled && !profile.Policies.Contains(rule.Policy)))
-        throw new InvalidDataException("新配置缺少现有规则使用的出口。请先保存，并移除不兼容的规则。");
+        throw new InvalidDataException("新配置缺少现有规则使用的出口。请在「规则」中调整或停用相关规则并保存。");
 }
 
 void RequireAvailable()
@@ -556,7 +557,7 @@ void Send(int id, string error, IEnumerable<string> importedRules = null, Deskto
             {
                 rules = clashPreview.Profile.RuleCount,
                 subscriptionName = clashPreview.SubscriptionName,
-                outlets = clashPreview.Profile.Policies.Count(policy => policy is not ("DIRECT" or "REJECT")),
+                outlets = clashPreview.Profile.ClashOutletCount,
                 issue = clashPreview.Profile.RuntimeIssue,
             },
             uniVpn = new

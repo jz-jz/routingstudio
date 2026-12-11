@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
@@ -120,6 +121,7 @@ namespace RoutingStudio
         internal readonly string Name;
         internal readonly string FilePath;
         internal readonly string ContentFingerprint;
+        internal readonly string RoutingFingerprint;
         internal readonly string RuntimeIssue;
         private readonly string setupIssue;
         private readonly string[] sourcePolicies;
@@ -127,6 +129,7 @@ namespace RoutingStudio
         private readonly bool nativeProfile;
         private Dictionary<string, string[]> policyOptions = new(StringComparer.Ordinal);
         internal string[] Policies => sourcePolicies.Concat(uniVpnGateways.Select(UniVpnPolicy)).ToArray();
+        internal int ClashOutletCount => sourcePolicies.Length - 2;
         internal readonly string[] ProxyProviderNames;
         internal int RuleCount => importedRules.Length;
 
@@ -205,10 +208,60 @@ namespace RoutingStudio
             try
             {
                 PrepareRuntime();
+                RoutingFingerprint = FingerprintRouting();
                 policyOptions = ReadPolicyOptions(runtimeBase);
             }
             catch (InvalidDataException error) { setupIssue = RuntimeIssue = error.Message; }
             RuntimeIssue ??= ValidateImportedRules(null);
+        }
+
+        internal bool HasSameRouting(Profile other) =>
+            ContentFingerprint == other.ContentFingerprint ||
+            (RoutingFingerprint != null && RoutingFingerprint == other.RoutingFingerprint);
+
+        private string FingerprintRouting()
+        {
+            var buffer = new ArrayBufferWriter<byte>();
+            using (var writer = new Utf8JsonWriter(buffer))
+            {
+                writer.WriteStartArray();
+                WriteRoutingNode(writer, runtimeBase);
+                writer.WriteStartArray();
+                foreach (var rule in importedRules)
+                    writer.WriteStringValue(rule.Text);
+                writer.WriteEndArray();
+                writer.WriteEndArray();
+            }
+            return Convert.ToBase64String(SHA256.HashData(buffer.WrittenSpan));
+        }
+
+        private static void WriteRoutingNode(Utf8JsonWriter writer, JsonNode node)
+        {
+            // 映射键顺序不影响分流，但规则和策略组成员的列表顺序影响优先级。
+            switch (node)
+            {
+                case JsonObject mapping:
+                    writer.WriteStartObject();
+                    foreach (var entry in mapping.OrderBy(pair => pair.Key, StringComparer.Ordinal))
+                    {
+                        writer.WritePropertyName(entry.Key);
+                        WriteRoutingNode(writer, entry.Value);
+                    }
+                    writer.WriteEndObject();
+                    break;
+                case JsonArray sequence:
+                    writer.WriteStartArray();
+                    foreach (var item in sequence)
+                        WriteRoutingNode(writer, item);
+                    writer.WriteEndArray();
+                    break;
+                case null:
+                    writer.WriteNullValue();
+                    break;
+                default:
+                    node.WriteTo(writer);
+                    break;
+            }
         }
 
         private string ValidateImportedRules(IReadOnlySet<string> disabled)

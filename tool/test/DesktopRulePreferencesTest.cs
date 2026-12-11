@@ -18,6 +18,7 @@ internal static class DesktopRulePreferencesTest
         string rulesFile = Path.Combine(directory, "rules.json");
         VerifyUniVpnOutletIdentity(directory);
         await VerifyUniVpnSurvivesProfileApplyAsync(directory);
+        await VerifyProfileConfirmationAsync(directory);
         WriteProfile(source, Duplicate, Unsupported, Duplicate, "MATCH,DIRECT");
 
         var workspace = new DesktopWorkspace(state, "rule-preferences");
@@ -293,6 +294,80 @@ internal static class DesktopRulePreferencesTest
             new ProxyRequest("accounts.feishu.cn", 443, "Feishu.exe", endpoints.DefaultPort), CancellationToken.None);
         Require(selected.Outlet == policy && selected.OutletType == "univpn",
             "导入 Clash 并重开工作区后，重新启用的应用规则必须真实选中原 UniVPN 出口。");
+    }
+
+    private static async Task VerifyProfileConfirmationAsync(string directory)
+    {
+        string folder = Directory.CreateDirectory(Path.Combine(directory, "profile-confirmation")).FullName;
+        string source = Path.Combine(folder, "clash-verge.yaml");
+        string state = Path.Combine(folder, "workspace.json");
+        const string original = """
+            mixed-port: 7890
+            log-level: info
+            proxies:
+              - {name: Office, type: direct}
+            proxy-groups:
+              - {name: Selected, type: select, proxies: [Office, DIRECT]}
+            rules:
+              - DOMAIN,office.example,Office
+              - MATCH,Selected
+            """;
+        const string rewritten = """
+            # Clash 重写了自己的监听设置和 YAML 格式。
+            log-level: warning
+            mixed-port: 7899
+            proxy-groups:
+              - {proxies: [Office, DIRECT], type: select, name: Selected}
+            proxies:
+              - {type: direct, name: Office}
+            rules:
+              - DOMAIN,office.example,Office
+              - MATCH,Selected
+            """;
+        WorkspaceSettings.WriteText(source, original);
+        var workspace = new DesktopWorkspace(state, "profile-confirmation");
+        workspace.SetCaptureMode("manual");
+        var confirmed = workspace.ReadProfile(source);
+        workspace.ApplyProfile(confirmed, false, "测试订阅", subscriptionUid: "profile-confirmation");
+        workspace.SetPolicySelection("Selected", "DIRECT");
+        workspace.SetRule(-1, RuleKind.Domain, "local.example", "", "Office");
+        Require(workspace.SavePendingRules(), "应保存选中的策略组成员及依赖原出口的分流规则。");
+
+        // 旧版本只有原始字节指纹，首次成功启动应为原配置迁移分流指纹。
+        var settings = new WorkspaceSettings(state);
+        settings.ProfileRoutingFingerprint = null;
+        settings.Save();
+        var legacy = new DesktopWorkspace(state, "profile-confirmation");
+        await legacy.Start(false);
+        Require(legacy.Running && new WorkspaceSettings(state).ProfileRoutingFingerprint == confirmed.RoutingFingerprint,
+            "确认过的旧工作区应在正常启动后补记分流指纹。");
+        Require(await legacy.CloseAsync(), "manual 宿主应正常恢复入口。");
+
+        WorkspaceSettings.WriteText(source, rewritten);
+        var reopened = new DesktopWorkspace(state, "profile-confirmation");
+        Require(reopened.Profile.ContentFingerprint != confirmed.ContentFingerprint &&
+            reopened.Profile.HasSameRouting(confirmed) && reopened.CanStart &&
+            reopened.PolicyGroups.Single().selected == "DIRECT",
+            "监听设置、注释和映射字段顺序变化后应保留确认状态和策略选择。");
+        await reopened.Start(false);
+        Require(reopened.Running, "无分流变化时应真正启动 manual 入口。");
+        Require(await reopened.CloseAsync(), "manual 宿主应正常退出。");
+
+        WorkspaceSettings.WriteText(source, rewritten.Replace("[Office, DIRECT]", "[DIRECT, Office]", StringComparison.Ordinal));
+        var changed = new DesktopWorkspace(state, "profile-confirmation");
+        Require(!changed.Profile.HasSameRouting(confirmed) && !changed.CanStart,
+            "策略成员顺序发生变化时应重新确认。");
+        Reject(() => changed.Start(false));
+
+        WorkspaceSettings.WriteText(source, "rules:\n  - MATCH,DIRECT\n");
+        var missing = new DesktopWorkspace(state, "profile-confirmation");
+        Require(!missing.CanStart && missing.RulesRestoreIssue == null && missing.CustomRules.Single().Policy == "Office",
+            "出口移除后应保留已保存的规则，方便用户修复。");
+        missing.SetRuleEnabled(0, false);
+        Require(missing.SavePendingRules(), "应允许停用指向已移除出口的规则。");
+        missing.ApplyProfile(missing.Profile, false, "测试订阅", subscriptionUid: "profile-confirmation");
+        Require(new DesktopWorkspace(state, "profile-confirmation").CanStart,
+            "确认实际变更并保留已修复的规则后应恢复启动。");
     }
 
     private static async Task<bool> ConnectsAsync(int proxyPort, int originPort)
