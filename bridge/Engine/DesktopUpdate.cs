@@ -418,10 +418,10 @@ internal sealed partial class DesktopUpdate : IAsyncDisposable
                 CopyPortableCandidate(plan, candidate);
                 plan.Phase = "replacing";
                 UpdateFiles.WritePlan(plan);
-                Directory.Move(plan.Target, plan.Backup);
+                UpdateFiles.MovePortableDirectory(plan.Target, plan.Backup);
                 renamed = true;
-                try { Directory.Move(candidate, plan.Target); }
-                catch { Directory.Move(plan.Backup, plan.Target); renamed = false; throw; }
+                try { UpdateFiles.MovePortableDirectory(candidate, plan.Target); }
+                catch { UpdateFiles.MovePortableDirectory(plan.Backup, plan.Target); renamed = false; throw; }
                 candidate = null;
             }
             if (ReadProductVersion(plan.Target) != ParseVersion(plan.Version))
@@ -481,10 +481,10 @@ internal sealed partial class DesktopUpdate : IAsyncDisposable
                     string failed = Path.Combine(Directory.GetParent(plan.Target)!.FullName,
                         ".routingstudio-update-" + plan.Nonce[..16] + ".new");
                     rollbackStep = "move-candidate";
-                    Directory.Move(plan.Target, failed);
+                    UpdateFiles.MovePortableDirectory(plan.Target, failed);
                     rollbackStep = "restore-backup";
-                    try { Directory.Move(plan.Backup, plan.Target); }
-                    catch { Directory.Move(failed, plan.Target); throw; }
+                    try { UpdateFiles.MovePortableDirectory(plan.Backup, plan.Target); }
+                    catch { UpdateFiles.MovePortableDirectory(failed, plan.Target); throw; }
                     plan.Backup = null;
                 }
                 rollbackStep = "finish-rollback";
@@ -552,7 +552,7 @@ internal sealed partial class DesktopUpdate : IAsyncDisposable
             ReadOldRuntime(plan.Backup);
             if (ReadProductVersion(plan.Backup).ToString(3) != plan.PriorVersion)
                 throw new InvalidDataException("恢复备份的版本不符。");
-            if (!Directory.Exists(plan.Target)) Directory.Move(plan.Backup, plan.Target);
+            if (!Directory.Exists(plan.Target)) UpdateFiles.MovePortableDirectory(plan.Backup, plan.Target);
             else
             {
                 if (ReadProductVersion(plan.Target).ToString(3) != plan.Version)
@@ -563,9 +563,9 @@ internal sealed partial class DesktopUpdate : IAsyncDisposable
                 }
                 string displaced = Path.Combine(Directory.GetParent(plan.Target)!.FullName,
                     ".routingstudio-update-" + plan.Nonce[..16] + ".new");
-                Directory.Move(plan.Target, displaced);
-                try { Directory.Move(plan.Backup, plan.Target); }
-                catch { Directory.Move(displaced, plan.Target); throw; }
+                UpdateFiles.MovePortableDirectory(plan.Target, displaced);
+                try { UpdateFiles.MovePortableDirectory(plan.Backup, plan.Target); }
+                catch { UpdateFiles.MovePortableDirectory(displaced, plan.Target); throw; }
             }
             plan.Backup = null;
         }
