@@ -913,6 +913,26 @@ internal static partial class NativeEgress
         return ReadInterfaceMapping(status, luid) is ulong mapped && HasInterfaceRow(mapped);
     }
 
+    internal static string DescribeInterfaceState(Guid id, ulong knownLuid = 0)
+    {
+        uint guidStatus = ConvertInterfaceGuidToLuid(in id, out ulong mapped);
+        ulong? target = ReadInterfaceMapping(guidStatus, mapped) ??
+            (knownLuid != 0 ? knownLuid : null);
+        if (target is not ulong luid) return $"guidStatus={guidStatus} mapped=none knownLuid={knownLuid}";
+
+        var row = new InterfaceRow { Luid = luid };
+        uint layerStatus = GetIfEntry2(ref row);
+        var v4 = new IpInterfaceRow { Luid = luid, Family = (ushort)AddressFamily.InterNetwork };
+        uint v4Status = GetIpInterfaceEntry(ref v4);
+        var v6 = new IpInterfaceRow { Luid = luid, Family = (ushort)AddressFamily.InterNetworkV6 };
+        uint v6Status = GetIpInterfaceEntry(ref v6);
+        return $"guidStatus={guidStatus} mappedLuid={mapped} knownLuid={knownLuid} targetLuid={luid} " +
+            $"layerStatus={layerStatus} layerIndex={row.Index} layerType={row.Type} " +
+            $"layerFlags={row.Flags} operStatus={row.OperStatus} " +
+            $"v4Status={v4Status} v4Connected={v4.Connected} v4Metric={v4.Metric} " +
+            $"v6Status={v6Status} v6Connected={v6.Connected} v6Metric={v6.Metric}";
+    }
+
     static ulong? ReadInterfaceMapping(uint status, ulong luid)
     {
         // 标识转换可能仍命中已删除网卡，只用结果定位真实的接口记录。

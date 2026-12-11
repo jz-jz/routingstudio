@@ -260,6 +260,8 @@ internal static partial class NativeEgress
 
     internal static bool TestCaptureAdapterPresent(Guid id = default) =>
         (id != Guid.Empty && SystemProxyLease.IsTunAdapterPresent(id)) || IsInterfacePresent("RoutingStudio");
+
+    internal static string TestDescribeCaptureAdapter(Guid id) => DescribeInterfaceState(id);
 }
 
 internal sealed partial class NativeTunCapture
@@ -344,9 +346,17 @@ internal sealed class NativeTestEntry
         try { await VerifyCaptureRestartAsync(dll, divertDll, divertDllSha256, divertDriverSha256); }
         catch (Exception error) { failures.Add(error); }
         try { await new NativeTestEntry().RunAsync(dll, divertDll, divertDllSha256, divertDriverSha256, sshFixture, powershell); }
-        catch (Exception error) { failures.Add(error); }
+        catch (Exception error)
+        {
+            failures.Add(error);
+            ReportCaptureResources("Capture 正常停止失败现场");
+        }
         try { await VerifyCaptureCrashAsync(dll, divertDll, divertDllSha256, divertDriverSha256); }
-        catch (Exception error) { failures.Add(error); }
+        catch (Exception error)
+        {
+            failures.Add(error);
+            ReportCaptureResources("Capture 崩溃恢复失败现场");
+        }
         if (failures.Count != 0) throw new AggregateException("Windows Capture CI 验收失败。", failures);
         Console.WriteLine("PASS Windows Capture 全部验收");
         return 0;
@@ -1508,6 +1518,14 @@ internal sealed class NativeTestEntry
 
     private static void ReportAdapter(string stage, int index, Guid identity = default) =>
         Diagnose("读取本次 TUN 网卡", () => Console.Error.WriteLine($"[DIAG adapter {stage}] {DescribeAdapter(index, identity)}"));
+
+    private static void ReportCaptureResources(string stage) => Diagnose(stage, () =>
+    {
+        var adapter = CaptureAdapter();
+        Console.Error.WriteLine($"[DIAG resources {stage}] adapter={(adapter == null ? "absent" : adapter.Id)} " +
+            $"aliasPresent={NativeEgress.IsInterfacePresent("RoutingStudio")} " +
+            $"state={NativeEgress.TestDescribeCaptureAdapter(adapter == null ? Guid.Empty : Guid.Parse(adapter.Id))}");
+    });
 
     private static string DescribeAdapter(int index, Guid identity)
     {
