@@ -124,7 +124,9 @@ try {
     Invoke-FixtureSetup $keygen @('-q', '-t', 'ed25519', '-N', '', '-C', 'fixture-client', '-f', $clientKey)
     $clientPublic = [IO.File]::ReadAllText($clientKey + '.pub').Trim()
     $hostPublic = [IO.File]::ReadAllText($hostKey + '.pub').Trim()
-    Set-Content -LiteralPath $authorized -Value "restrict $clientPublic" -Encoding ascii
+    # 本轮密钥只开放回环反向转发，其他授权限制由 restrict 和 sshd 配置保留。
+    $clientOptions = 'restrict,port-forwarding,permitlisten="127.0.0.1:*"'
+    Set-Content -LiteralPath $authorized -Value "$clientOptions $clientPublic" -Encoding ascii
     $hostName = if ($SyntheticPort -eq 22) { "$SyntheticHost" } else { "[$SyntheticHost]:$SyntheticPort" }
     Set-Content -LiteralPath $knownHosts -Value "$hostName $hostPublic" -Encoding ascii
 

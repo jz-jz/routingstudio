@@ -111,6 +111,7 @@ function Read-SshDiagnostics {
             '^Allocated port ([0-9]{1,5}) for remote forward ' {
                 if ([int]$Matches[1] -le 65535) { $observed.ReversePort = [int]$Matches[1] }
             }
+            'remote port forwarding failed' { $observed.DiagnosticCode = 'ReverseForwardDenied' }
             '^RS_SSH_PROXY_FAILURE (Proxy[A-Za-z]+)(?: ([1-5][0-9]{2}))?$' {
                 $observed.DiagnosticCode = $Matches[1]
                 if ($Matches[2]) { $result.ProxyHttpStatus = [int]$Matches[2] }
