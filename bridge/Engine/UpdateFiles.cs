@@ -160,6 +160,26 @@ internal static class UpdateFiles
     internal static void WritePlan(DesktopUpdatePlan plan) =>
         WorkspaceSettings.Write(Path.Combine(RegularDirectory(plan.Stage), "plan.json"), plan);
 
+    internal static void MovePortableDirectory(string source, string destination)
+    {
+        const int SharingViolation = unchecked((int)0x80070020);
+        var deadline = Stopwatch.StartNew();
+        while (true)
+        {
+            try
+            {
+                Directory.Move(source, destination);
+                return;
+            }
+            catch (IOException error) when (error.HResult == SharingViolation &&
+                deadline.Elapsed < TimeSpan.FromSeconds(5))
+            {
+                // 候选进程退出后仍可能有短暂共享占用，等文件系统释放后再交换目录。
+                Thread.Sleep(50);
+            }
+        }
+    }
+
     internal static DesktopUpdatePlan ReadPlan(string stage)
     {
         stage = RegularDirectory(stage);

@@ -1,7 +1,10 @@
+using System.ComponentModel;
+using System.Runtime.InteropServices;
 using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
+using Microsoft.Win32.SafeHandles;
 
 namespace RoutingStudio;
 
@@ -80,6 +83,7 @@ internal static class DesktopUpdateTest
         acknowledgment.Phase = "awaiting-startup";
         Check(!DesktopUpdate.HelperAcknowledged(acknowledgment, "owned-stage", "owned-nonce", 123, 456), "父进程退出前不接受越阶段确认");
         VerifyConcurrentPlanSnapshots(Check, Reject);
+        VerifyPortableMoveSharing(Check);
         VerifyRuntimePointerLayout(Check, Reject);
         VerifyRuntimePointerRecovery(Check);
         Check(StartupRegistration.IsOwned("\"C:\\Apps\\RoutingStudio.exe\"", "\"C:\\Apps\\RoutingStudio.exe\""), "启动项核对完整命令");
@@ -88,6 +92,31 @@ internal static class DesktopUpdateTest
         Check(StartupRegistration.ForApplication(AppContext.BaseDirectory) != null, "独立桥接和缺失主 EXE 时仍能解析所属启动项");
         return count;
     }
+
+    private static void VerifyPortableMoveSharing(Action<bool, string> check)
+    {
+        string source = Directory.CreateDirectory(Path.Combine(AppContext.BaseDirectory, "sharing-source")).FullName;
+        string destination = Path.Combine(AppContext.BaseDirectory, "sharing-destination");
+        File.WriteAllText(Path.Combine(source, "workspace.txt"), "工作区保留");
+        const uint readDirectory = 0x80000000;
+        const int openDirectory = 0x02000000;
+        using var occupied = OpenDirectory(source, readDirectory, FileShare.Read | FileShare.Write, IntPtr.Zero,
+            FileMode.Open, openDirectory, IntPtr.Zero);
+        if (occupied.IsInvalid) throw new Win32Exception(Marshal.GetLastPInvokeError());
+        bool sharingViolation = false;
+        try { Directory.Move(source, destination); }
+        catch (IOException error) when (error.HResult == unchecked((int)0x80070020)) { sharingViolation = true; }
+        check(sharingViolation, "目录仍被 Windows 句柄占用时，立即交换会失败");
+        using var release = new Timer(_ => occupied.Dispose(), null, 180, Timeout.Infinite);
+        UpdateFiles.MovePortableDirectory(source, destination);
+        check(!Directory.Exists(source) && File.ReadAllText(Path.Combine(destination, "workspace.txt")) == "工作区保留",
+            "共享占用释放后完成原目录交换并保留工作区");
+    }
+
+    [DllImport("kernel32.dll", EntryPoint = "CreateFileW", CharSet = CharSet.Unicode, ExactSpelling = true,
+        SetLastError = true)]
+    private static extern SafeFileHandle OpenDirectory(string path, uint access, FileShare share, IntPtr security,
+        FileMode mode, uint flags, IntPtr template);
 
     private static void VerifyRuntimePointerLayout(Action<bool, string> check, Action<Action, string> reject)
     {
