@@ -164,8 +164,20 @@ internal static partial class NativeEgress
             using var accepted = await listener.AcceptSocketAsync(cancellation);
             Check(MatchesOwnedOutbound(tcpFlow, index, Stopwatch.GetTimestamp()),
                 "connected TCP remains registered without a global activation");
+            var staleCapture = tcpRegistration.RegisteredAt - 1;
             tcp.Dispose();
-            Check(!MatchesOwnedOutbound(tcpFlow, index, Stopwatch.GetTimestamp()), "closed TCP is not exempt");
+            long tail = Stopwatch.GetTimestamp();
+            Check(MatchesOwnedOutbound(tcpFlow, index, tail, NativeTcpFlags.Fin | NativeTcpFlags.Ack) &&
+                MatchesOwnedOutbound(tcpFlow, index, tail, NativeTcpFlags.Rst) &&
+                MatchesOwnedOutbound(tcpFlow, index, tail, NativeTcpFlags.Ack),
+                "Windows TCP teardown is still owned after the socket handle closes");
+            Check(!MatchesOwnedOutbound(tcpFlow, index, tail, NativeTcpFlags.Ack, payloadLength: 1) &&
+                !MatchesOwnedOutbound(tcpFlow, index, staleCapture, NativeTcpFlags.Rst) &&
+                !MatchesOwnedOutbound(tcpFlow, index + 1, tail, NativeTcpFlags.Rst),
+                "closed TCP does not exempt payload, older captures or another interface");
+            Check(!MatchesOwnedOutbound(tcpFlow, index, tail, NativeTcpFlags.Syn) &&
+                !MatchesOwnedOutbound(tcpFlow, index, tail, NativeTcpFlags.Ack),
+                "a new TCP handshake and its subsequent packets are no longer owned");
         }
 
         using var datagram = OpenPeerSocket(ref endpoint, SocketType.Dgram, binding, out var registration);

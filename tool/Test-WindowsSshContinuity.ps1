@@ -23,7 +23,8 @@ param(
     [ValidateRange(0, 65535)][int] $EntryPort = 0,
     [ValidateRange(90, 3600)][int] $IdleSeconds = 90,
     [ValidateRange(1, 300)][int] $PhaseTimeoutSeconds = 30,
-    [scriptblock] $OnIdle
+    [scriptblock] $OnIdle,
+    [switch] $VerifyFixtureReverseForward
 )
 
 $ErrorActionPreference = 'Stop'
@@ -44,6 +45,17 @@ $result = [pscustomobject][ordered]@{
     EofVerified = $false
     ExitCode = $null
     ElapsedSeconds = $null
+}
+
+if ($VerifyFixtureReverseForward) {
+    if ($env:CI -cne 'true' -or $env:GITHUB_ACTIONS -cne 'true' -or
+        $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows') {
+        throw '回环反向转发验收仅在隔离 Windows runner 的 SSH fixture 中运行。'
+    }
+    $result | Add-Member -NotePropertyMembers @{
+        ReverseForwardVerified = $false
+        ReverseForwardReleased = $false
+    }
 }
 
 $ssh = Join-Path $env:SystemRoot 'System32\OpenSSH\ssh.exe'
@@ -70,6 +82,7 @@ $observed = @{
     BannerAt = $null
     AuthenticatedAt = $null
     DiagnosticCode = $null
+    ReversePort = 0
 }
 
 function Read-SshDiagnostics {
@@ -94,6 +107,9 @@ function Read-SshDiagnostics {
             }
             '^Authenticated to .+ using |^debug1: Authentication succeeded' {
                 $observed.AuthenticatedAt = $clock.Elapsed.TotalSeconds
+            }
+            '^Allocated port ([0-9]{1,5}) for remote forward ' {
+                if ([int]$Matches[1] -le 65535) { $observed.ReversePort = [int]$Matches[1] }
             }
             '^RS_SSH_PROXY_FAILURE (Proxy[A-Za-z]+)(?: ([1-5][0-9]{2}))?$' {
                 $observed.DiagnosticCode = $Matches[1]
@@ -191,9 +207,18 @@ $start.ArgumentList.Add("sh -c '$($remoteScript.Replace("`r`n", "`n"))'")
 
 $stage = Join-Path (Split-Path -Parent $PSScriptRoot) ('build/.tmp/ssh-continuity-' + [Guid]::NewGuid().ToString('N'))
 $process = $null
+$reverseListener = $null
 $clock = [Diagnostics.Stopwatch]::new()
 try {
     $null = New-Item -ItemType Directory -Path $stage
+    if ($VerifyFixtureReverseForward) {
+        $reverseListener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
+        $reverseListener.Start()
+        $start.ArgumentList.Insert(0, "127.0.0.1:0:127.0.0.1:$($reverseListener.LocalEndpoint.Port)")
+        $start.ArgumentList.Insert(0, '-R')
+        $start.ArgumentList.Insert(0, 'ExitOnForwardFailure=yes')
+        $start.ArgumentList.Insert(0, '-o')
+    }
     $result.Phase = 'Connect'
     $clock.Start()
     $process = [Diagnostics.Process]::Start($start)
@@ -225,6 +250,42 @@ try {
         $result.ErrorCode = if ($null -eq $read.GetAwaiter().GetResult()) { 'ConnectionClosed' }
                             else { 'UnexpectedRemoteOutput' }
         return $result
+    }
+    if ($VerifyFixtureReverseForward) {
+        $result.Phase = 'ReverseForward'
+        if (!$observed.ReversePort) {
+            $result.ErrorCode = 'ReverseForwardNotConfirmed'
+            return $result
+        }
+        $outside = [Net.Sockets.TcpClient]::new()
+        $inside = $null
+        try {
+            $dial = $outside.ConnectAsync([Net.IPAddress]::Loopback, $observed.ReversePort)
+            $null = Wait-SshOperation $dial -Seconds 5
+            $dial.GetAwaiter().GetResult()
+            $accept = $reverseListener.AcceptTcpClientAsync()
+            $null = Wait-SshOperation $accept -Seconds 5
+            $inside = $accept.GetAwaiter().GetResult()
+            foreach ($path in @(@($outside, $inside), @($inside, $outside))) {
+                $nonce = [Security.Cryptography.RandomNumberGenerator]::GetBytes(32)
+                $sent = $path[0].GetStream().WriteAsync($nonce, 0, $nonce.Length)
+                $null = Wait-SshOperation $sent -Seconds 5
+                $sent.GetAwaiter().GetResult()
+                $received = [byte[]]::new($nonce.Length)
+                $receive = $path[1].GetStream().ReadExactlyAsync(
+                    $received, 0, $received.Length, [Threading.CancellationToken]::None).AsTask()
+                $null = Wait-SshOperation $receive -Seconds 5
+                $receive.GetAwaiter().GetResult()
+                if ([Convert]::ToHexString($nonce) -cne [Convert]::ToHexString($received)) {
+                    $result.ErrorCode = 'ReverseForwardChallengeMismatch'
+                    return $result
+                }
+            }
+        } finally {
+            if ($inside) { $inside.Dispose() }
+            $outside.Dispose()
+        }
+        $result.ReverseForwardVerified = $true
     }
     $result.Phase = 'Challenge'
     $challenge = [Guid]::NewGuid().ToString('N')
@@ -290,6 +351,21 @@ try {
         $result.ErrorCode = 'SshExitFailure'
         return $result
     }
+    if ($VerifyFixtureReverseForward) {
+        $result.Phase = 'ReverseForwardRelease'
+        $releasedAt = $clock.Elapsed.TotalSeconds + 8
+        $network = [Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties()
+        while ($network.GetActiveTcpListeners() | Where-Object {
+                $_.Address.Equals([Net.IPAddress]::Loopback) -and $_.Port -eq $observed.ReversePort
+            }) {
+            if ($clock.Elapsed.TotalSeconds -ge $releasedAt) {
+                $result.ErrorCode = 'ReverseForwardPortStillBound'
+                return $result
+            }
+            Start-Sleep -Milliseconds 100
+        }
+        $result.ReverseForwardReleased = $true
+    }
     $result.Phase = 'Complete'
     $result.Success = $true
     return $result
@@ -304,6 +380,7 @@ try {
     return $result
 } finally {
     try {
+        if ($reverseListener) { $reverseListener.Stop() }
         if ($process) {
             # stdout 先关闭时让 ssh 写完最终诊断和退出码，再结束仍在运行的子进程。
             if (!$process.WaitForExit(1000)) {

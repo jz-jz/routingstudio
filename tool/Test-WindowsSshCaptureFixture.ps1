@@ -192,7 +192,12 @@ AuthenticationMethods publickey
 PubkeyAuthentication yes
 PasswordAuthentication no
 KbdInteractiveAuthentication no
-DisableForwarding yes
+AllowTcpForwarding remote
+PermitListen 127.0.0.1:*
+GatewayPorts no
+AllowAgentForwarding no
+AllowStreamLocalForwarding no
+X11Forwarding no
 PermitTTY no
 PermitUserRC no
 TCPKeepAlive no
@@ -371,7 +376,7 @@ public sealed class SshCaptureFixtureRelay : IDisposable
         try {
             $result = & (Join-Path $PSScriptRoot 'Test-WindowsSshContinuity.ps1') `
                 -SshHost "$SyntheticHost" -Port $SyntheticPort -User $runnerUser -IdentityFile $clientKey `
-                -KnownHostsFile $knownHosts -EntryPort 0 -IdleSeconds 90 -OnIdle {
+                -KnownHostsFile $knownHosts -EntryPort 0 -IdleSeconds 90 -VerifyFixtureReverseForward -OnIdle {
                     [Console]::Out.WriteLine('SSH_FIXTURE_IDLE')
                     [Console]::Out.Flush()
                 }

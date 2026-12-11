@@ -767,6 +767,9 @@ internal sealed class NativeTestEntry
                 NativeEgress.Activate(physical);
                 physicalActive = true;
                 var ownedHttps = new ConcurrentDictionary<NativeNatFlow, byte>();
+                var abortFlow = new TaskCompletionSource<NativeNatFlow>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var socketClosed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                var resetMatched = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
                 capture = await NativeTunCapture.StartAsync(dll, engine, (packet, request, ct) =>
                     {
                         // PROCESS-NAME 也会匹配祖先；测试子进程不得继承 runner 控制出口。
@@ -777,9 +780,15 @@ internal sealed class NativeTestEntry
                     }, token,
                     openDivert: (tunIndex, ct) => NativeDivertDevice.StartAsync(divertDll, divertDllSha256,
                         divertDriverSha256, tunIndex, ct),
-                    isOwnEgress: (flow, interfaceIndex, capturedAt) =>
+                    isOwnEgress: packet =>
                     {
-                        bool owned = NativeEgress.MatchesOwnedOutbound(flow, interfaceIndex, capturedAt);
+                        var flow = packet.Metadata.OriginalFlow;
+                        bool abort = (packet.Info.TcpFlags & NativeTcpFlags.Rst) != 0 &&
+                            abortFlow.Task.IsCompletedSuccessfully && abortFlow.Task.Result == flow;
+                        // 确保测试观察的是套接字已经关闭后才处理的物理 RST。
+                        if (abort && !socketClosed.Task.Wait(TimeSpan.FromSeconds(3))) return false;
+                        bool owned = NativeEgress.MatchesOwnedOutbound(packet);
+                        if (abort) resetMatched.TrySetResult(owned);
                         if (owned && flow.Protocol == ProtocolType.Tcp && flow.DestinationPort == 443)
                             ownedHttps.TryAdd(flow, 0);
                         return owned;
@@ -803,6 +812,25 @@ internal sealed class NativeTestEntry
                 await capture.ProbePhysicalHealthAsync(physical, token);
                 Console.WriteLine("PASS Capture 内置物理 TCP/UDP 随机挑战");
                 await VerifyOwnedHttpsAsync(ownedHttps, token);
+                using (var abort = await NativeEgress.ConnectAsync("api.ipify.org", 443, false, token))
+                {
+                    var source = (IPEndPoint)abort.LocalEndPoint;
+                    var destination = (IPEndPoint)abort.RemoteEndPoint;
+                    abortFlow.SetResult(new(ProtocolType.Tcp, source.Address, (ushort)source.Port,
+                        destination.Address, (ushort)destination.Port));
+                    var beforeAbort = capture.GetStats();
+                    abort.Close(0);
+                    socketClosed.SetResult();
+                    if (!await resetMatched.Task.WaitAsync(TimeSpan.FromSeconds(8), token))
+                        throw new IOException("已关闭自有套接字的物理 RST 丢失出口归属。");
+                    for (int i = 0; i < 40 && capture.GetStats().DivertPassedPackets == beforeAbort.DivertPassedPackets; i++)
+                        await Task.Delay(50, token);
+                    var after = capture.GetStats();
+                    if (after.DivertPassedPackets == beforeAbort.DivertPassedPackets ||
+                        after.DivertInjectionDrops != beforeAbort.DivertInjectionDrops)
+                        throw new IOException("已关闭自有套接字的物理 RST 未通过 WinDivert 回送。");
+                    Console.WriteLine("PASS WinDivert 自有 TCP 套接字关闭后的物理 RST");
+                }
                 await ExerciseAsync("IPv4", Target4, capture.Address4, v4.Mtu, token);
                 await ExerciseAsync("IPv6", Target6, capture.Address6, v6.Mtu, token);
                 await VerifyCurlAsync(engine, processRule, "ci-curl", token);
@@ -981,14 +1009,20 @@ internal sealed class NativeTestEntry
                 phase = ReadResultLabel(result, "Phase", "Unknown");
                 code = ReadResultLabel(result, "ErrorCode", "InvalidResult");
                 probeFailed = !result.GetProperty("Success").GetBoolean();
+                bool reverseVerified = result.TryGetProperty("ReverseForwardVerified", out var verified) &&
+                    verified.GetBoolean();
+                bool reverseReleased = result.TryGetProperty("ReverseForwardReleased", out var released) &&
+                    released.GetBoolean();
                 if (!idleReported || probeFailed || !clientVerified ||
                     relayClosure is not ("Complete" or "ServerResetAfterSshComplete") ||
+                    !reverseVerified || !reverseReleased ||
                     result.GetProperty("ObservedIdleSeconds").GetDouble() < 90 ||
                     !result.GetProperty("ChallengeVerified").GetBoolean() ||
                     result.GetProperty("UploadBytesVerified").GetInt32() != 1048576 ||
                     result.GetProperty("DownloadBytesVerified").GetInt32() != 1048576 ||
                     !result.GetProperty("EofVerified").GetBoolean() || result.GetProperty("ExitCode").GetInt32() != 0)
-                    throw new IOException("真实 OpenSSH 经 TUN 的空闲、数据校验或退出结果未通过：" + phase + "/" + code);
+                    throw new IOException("真实 OpenSSH 经 TUN 的空闲、数据校验、反向转发或退出结果未通过：" + phase + "/" + code);
+                Console.WriteLine("PASS SSH 反向转发：空闲后双向随机挑战，退出后原端口释放");
                 code = "None";
             }
             catch (OperationCanceledException)

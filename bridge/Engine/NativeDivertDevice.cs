@@ -305,8 +305,7 @@ internal sealed partial class NativeDivertDevice : IAsyncDisposable
     {
         ArgumentNullException.ThrowIfNull(packet);
         cancellation.ThrowIfCancellationRequested();
-        if (!NativeEgress.MatchesOwnedOutbound(packet.Metadata.OriginalFlow, packet.Metadata.InterfaceIndex,
-            packet.Metadata.Timestamp))
+        if (!NativeEgress.MatchesOwnedOutbound(packet))
             throw new NativeDivertPacketException("原包已没有有效的自有物理套接字登记。");
         ReinjectCaptured(packet, cancellation);
         return ValueTask.CompletedTask;

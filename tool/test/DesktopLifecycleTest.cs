@@ -280,7 +280,7 @@ internal static class DesktopLifecycleTest
         using var engine = new ProxyEngine(new ProxyEndpoints(18080, 0, new Dictionary<string, int>()));
         var accounts = new UniVpnCoordinator();
         var session = NewCapture(engine, accounts, []);
-        var capture = NewNativeCapture(null, engine, (_, _, _) => Task.FromResult(false), (_, _, _) => false);
+        var capture = NewNativeCapture(null, engine, (_, _, _) => Task.FromResult(false), _ => false);
         var worker = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         try
         {
@@ -507,7 +507,7 @@ internal static class DesktopLifecycleTest
     [UnsafeAccessor(UnsafeAccessorKind.Constructor)]
     private static extern NativeTunCapture NewNativeCapture(NativeTunDevice device, ProxyEngine engine,
         Func<ReadOnlyMemory<byte>, ProxyRequest, CancellationToken, Task<bool>> raw,
-        Func<NativeNatFlow, int, long, bool> owned);
+        Func<NativeDivertPacket, bool> owned);
     [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "set_Completion")]
     private static extern void SetCaptureCompletion(NativeTunCapture capture, Task completion);
     [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "set_CleanupReport")]

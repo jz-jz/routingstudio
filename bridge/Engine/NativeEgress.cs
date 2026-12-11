@@ -27,6 +27,7 @@ internal static partial class NativeEgress
     const int MaxUdpDnsQuery = 1232;
     const int DnsPort = 53;
     const int MaxOwnedSockets = 16384;
+    const int OwnedTcpCloseSeconds = 15;
     const ushort A = 1, Cname = 5, Aaaa = 28, Internet = 1;
     static readonly object dnsAttemptKey = new();
     static Binding current;
@@ -63,20 +64,37 @@ internal static partial class NativeEgress
         : IDisposable
     {
         readonly WeakReference<Socket> reference = new(socket);
+        long closedAt;
         internal long RegisteredAt => registeredAt;
-        internal bool IsOpen => reference.TryGetTarget(out var owner) &&
+        internal bool IsOpen => closedAt == 0 && reference.TryGetTarget(out var owner) &&
             owner.SafeHandle is { IsClosed: false, IsInvalid: false };
+
+        internal bool CanForget(long now)
+        {
+            if (IsOpen) return false;
+            if (key.Flow.Protocol != ProtocolType.Tcp) return true;
+            if (closedAt == 0) closedAt = now;
+            return now - closedAt >= OwnedTcpCloseSeconds * Stopwatch.Frequency;
+        }
 
         public void Dispose()
         {
             lock (ownedGate)
                 if (ownedSockets.TryGetValue(key, out var latest) && ReferenceEquals(latest, this))
-                    ownedSockets.Remove(key);
+                {
+                    if (key.Flow.Protocol != ProtocolType.Tcp) ownedSockets.Remove(key);
+                    else if (closedAt == 0) closedAt = Stopwatch.GetTimestamp();
+                }
         }
     }
 
+    internal static bool MatchesOwnedOutbound(NativeDivertPacket packet) =>
+        MatchesOwnedOutbound(packet.Metadata.OriginalFlow, packet.Metadata.InterfaceIndex, packet.Metadata.Timestamp,
+            packet.Info.TcpFlags, packet.Info.PayloadLength);
+
     // 仅查询原始出站元组；捕获时间必须是驱动记录的 QPC 时间，不是读取队列时的当前时间。
-    internal static bool MatchesOwnedOutbound(NativeNatFlow flow, int interfaceIndex, long capturedAt)
+    internal static bool MatchesOwnedOutbound(NativeNatFlow flow, int interfaceIndex, long capturedAt,
+        NativeTcpFlags tcpFlags = 0, int payloadLength = 0)
     {
         if (interfaceIndex <= 0 || flow.Protocol is not (ProtocolType.Tcp or ProtocolType.Udp) ||
             flow.SourceAddress == null || flow.DestinationAddress == null)
@@ -88,10 +106,18 @@ internal static partial class NativeEgress
         }, interfaceIndex);
         lock (ownedGate)
         {
-            if (!ownedSockets.TryGetValue(key, out var registration)) return false;
-            if (registration.IsOpen) return capturedAt >= registration.RegisteredAt;
-            ownedSockets.Remove(key);
-            return false;
+            if (!ownedSockets.TryGetValue(key, out var registration) || capturedAt < registration.RegisteredAt)
+                return false;
+            if (registration.IsOpen) return true;
+            if (registration.CanForget(Stopwatch.GetTimestamp()) || (tcpFlags & NativeTcpFlags.Syn) != 0)
+            {
+                ownedSockets.Remove(key);
+                return false;
+            }
+            // 关闭后驱动仍会交付 FIN、RST 和最后的 ACK。只放行该连接无负载的收尾报文。
+            const NativeTcpFlags closeFlags = NativeTcpFlags.Fin | NativeTcpFlags.Rst | NativeTcpFlags.Ack;
+            return payloadLength == 0 && (tcpFlags & closeFlags) != 0 &&
+                (tcpFlags & ~(closeFlags | NativeTcpFlags.Ece | NativeTcpFlags.Cwr)) == 0;
         }
     }
 
@@ -775,7 +801,7 @@ internal static partial class NativeEgress
             if (now >= pruneOwnedAt)
             {
                 foreach (var pair in ownedSockets)
-                    if (!pair.Value.IsOpen) ownedSockets.Remove(pair.Key);
+                    if (pair.Value.CanForget(now)) ownedSockets.Remove(pair.Key);
                 pruneOwnedAt = now + 5 * Stopwatch.Frequency;
             }
             if (ownedSockets.TryGetValue(key, out var previous))

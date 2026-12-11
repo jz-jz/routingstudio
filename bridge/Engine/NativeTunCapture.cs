@@ -64,7 +64,7 @@ internal sealed partial class NativeTunCapture : IAsyncDisposable
     private readonly NativeTunDevice device;
     private readonly ProxyEngine engine;
     private readonly Func<ReadOnlyMemory<byte>, ProxyRequest, CancellationToken, Task<bool>> rawPacket;
-    private readonly Func<NativeNatFlow, int, long, bool> isOwnEgress;
+    private readonly Func<NativeDivertPacket, bool> isOwnEgress;
     private readonly CancellationTokenSource stopping = new();
     private readonly CancellationToken token;
     private readonly TaskCompletionSource fatal = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -151,7 +151,7 @@ internal sealed partial class NativeTunCapture : IAsyncDisposable
 
     private NativeTunCapture(NativeTunDevice device, ProxyEngine engine,
         Func<ReadOnlyMemory<byte>, ProxyRequest, CancellationToken, Task<bool>> rawPacket,
-        Func<NativeNatFlow, int, long, bool> isOwnEgress)
+        Func<NativeDivertPacket, bool> isOwnEgress)
     {
         this.device = device;
         this.engine = engine;
@@ -172,7 +172,7 @@ internal sealed partial class NativeTunCapture : IAsyncDisposable
         Func<ReadOnlyMemory<byte>, ProxyRequest, CancellationToken, Task<bool>> rawPacket,
         CancellationToken startupCancellation, SystemProxyLease guardian = null,
         Func<int, CancellationToken, Task<NativeDivertDevice>> openDivert = null,
-        Func<NativeNatFlow, int, long, bool> isOwnEgress = null)
+        Func<NativeDivertPacket, bool> isOwnEgress = null)
     {
         ArgumentNullException.ThrowIfNull(engine);
         ArgumentNullException.ThrowIfNull(rawPacket);
@@ -569,7 +569,7 @@ internal sealed partial class NativeTunCapture : IAsyncDisposable
             { Drop(); continue; }
             try
             {
-                if (isOwnEgress(ingress.OriginalFlow, ingress.InterfaceIndex, ingress.Timestamp))
+                if (isOwnEgress(received))
                 {
                     await divert.ReinjectOriginalAsync(received, token).ConfigureAwait(false);
                     Interlocked.Increment(ref divertPassed);
