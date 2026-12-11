@@ -30,6 +30,7 @@ internal static class DesktopLifecycleTest
             VerifyFreshRecovery(context, deadline.Token);
             VerifyRecoveryKeepsMessageLoopResponsive(context, deadline.Token);
             VerifyRepeatedStartStop(context, deadline.Token);
+            Pump(context, VerifyCancelledTransparentAdmissionAsync(), deadline.Token);
             VerifyStop(context, null, deadline.Token);
             VerifyStop(context, new TimeoutException("测试注入：等待代理恢复超时。"), deadline.Token);
             VerifyStop(context, new IOException("测试注入：恢复代理失败。"), deadline.Token);
@@ -37,6 +38,17 @@ internal static class DesktopLifecycleTest
         }
         finally { SynchronizationContext.SetSynchronizationContext(previous); }
     });
+
+    private static async Task VerifyCancelledTransparentAdmissionAsync()
+    {
+        using var engine = new ProxyEngine(new ProxyEndpoints(18080, 18081, new Dictionary<string, int>()));
+        await engine.StopProcessAsync();
+        var cancelled = new CancellationToken(canceled: true);
+        var request = new ProxyRequest("127.0.0.1", 22, "ssh.exe", 0, IPAddress.Loopback);
+        try { await engine.RelayTcpAsync(Stream.Null, request, cancelled); }
+        catch (OperationCanceledException error) when (error.CancellationToken == cancelled) { return; }
+        throw new InvalidOperationException("捕获在关闭时投递的已取消 TCP 连接须按取消结束。");
+    }
 
     private static void VerifyQuickRules(LoopContext context, CancellationToken cancellation)
     {

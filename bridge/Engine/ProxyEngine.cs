@@ -548,6 +548,8 @@ internal sealed class ProxyEngine : IDisposable
     {
         lock (lifecycle)
         {
+            // 捕获层先取消接入。关闭时迟到的已接收连接应按取消收尾。
+            cancellation.ThrowIfCancellationRequested();
             ObjectDisposedException.ThrowIf(disposed || stopping != null, this);
             var current = runtime ?? throw new InvalidOperationException("自研路由引擎尚未启动。");
             var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellation, transparentStop.Token);

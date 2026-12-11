@@ -395,7 +395,9 @@ internal sealed class NativeTestEntry
                     guardian.Apply(engine.Endpoints.DefaultPort, deadline.Token, () => !owned.Completion.IsCompleted);
                     AssertLeaseApplied(NormalLease, before, Environment.ProcessId);
                     guardian.RestoreProxy();
-                    await Task.WhenAll(engine.StopProcessAsync(), owned.DisposeAsync().AsTask()).WaitAsync(deadline.Token);
+                    // 与生产关闭顺序一致，先取消接入，再并行等待接入和核心收尾。
+                    var captureStop = owned.DisposeAsync().AsTask();
+                    await Task.WhenAll(captureStop, engine.StopProcessAsync()).WaitAsync(deadline.Token);
                 }
                 guardian.Dispose();
                 await AssertLeaseRestoredAsync(NormalLease, before, watchdog);
