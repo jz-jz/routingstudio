@@ -104,9 +104,15 @@ internal static class DesktopUpdateLifecycleTest
             using var helper = Process.GetProcessById(armed.HelperPid);
             // 助手由工作进程启动，须在其退出前持有句柄，才能可靠读取退出码。
             _ = helper.SafeHandle;
-            if (!PostMessage(old.MainWindowHandle, 0x0010, IntPtr.Zero, IntPtr.Zero))
+            IntPtr oldWindow = await WaitWindow(old);
+            if (!PostMessage(oldWindow, 0x0010, IntPtr.Zero, IntPtr.Zero))
                 throw new IOException("无法请求旧窗口正常退出。");
-            await old.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(30));
+            Console.WriteLine($"UPDATE 已向旧版 Flutter 窗口发送关闭消息，基线={baselineVersion.ToString(3)}，场景={label}");
+            try { await old.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(30)); }
+            catch (TimeoutException error)
+            {
+                throw new TimeoutException($"旧版 Flutter 窗口未正常退出，基线={baselineVersion.ToString(3)}，场景={label}。", error);
+            }
             bool crashed = false;
             var deadline = Stopwatch.StartNew();
             while (!helper.HasExited && deadline.Elapsed < TimeSpan.FromSeconds(150))
@@ -165,8 +171,11 @@ internal static class DesktopUpdateLifecycleTest
             foreach (var process in TargetProcesses(target, "RoutingStudio"))
                 using (process)
                 {
-                    if (!process.HasExited && process.MainWindowHandle != IntPtr.Zero)
-                        PostMessage(process.MainWindowHandle, 0x0010, IntPtr.Zero, IntPtr.Zero);
+                    if (!process.HasExited)
+                    {
+                        IntPtr window = DesktopUpdate.ResponsiveFlutterWindow(process.Id);
+                        if (window != IntPtr.Zero) PostMessage(window, 0x0010, IntPtr.Zero, IntPtr.Zero);
+                    }
                     if (!process.WaitForExit(15000)) { process.Kill(true); process.WaitForExit(10000); }
                 }
             old?.Dispose();
@@ -225,13 +234,13 @@ internal static class DesktopUpdateLifecycleTest
         return matches.ToArray();
     }
 
-    private static async Task WaitWindow(Process process)
+    private static async Task<IntPtr> WaitWindow(Process process)
     {
         var clock = Stopwatch.StartNew();
         while (!process.HasExited && clock.Elapsed < TimeSpan.FromSeconds(30))
         {
-            process.Refresh();
-            if (process.MainWindowHandle != IntPtr.Zero) return;
+            IntPtr window = DesktopUpdate.ResponsiveFlutterWindow(process.Id);
+            if (window != IntPtr.Zero) return window;
             await Task.Delay(50);
         }
         throw new IOException("真实工作台未能打开窗口。");
@@ -243,7 +252,8 @@ internal static class DesktopUpdateLifecycleTest
         while (clock.Elapsed < TimeSpan.FromSeconds(30))
         {
             foreach (var process in TargetProcesses(target, "RoutingStudio"))
-                using (process) if (!process.HasExited && process.MainWindowHandle != IntPtr.Zero) return;
+                using (process)
+                    if (!process.HasExited && DesktopUpdate.ResponsiveFlutterWindow(process.Id) != IntPtr.Zero) return;
             await Task.Delay(50);
         }
         throw new IOException("更新后未重新打开预期版本的工作台。");

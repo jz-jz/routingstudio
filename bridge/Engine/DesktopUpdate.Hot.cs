@@ -241,7 +241,7 @@ internal sealed partial class DesktopUpdate
         lock (pending.Confirmation)
         {
             if (pending.Confirmation.Task.IsCompleted) throw new InvalidDataException("此次更新确认已超时或取消。");
-            if (!HasResponsiveFlutterWindow(processId))
+            if (ResponsiveFlutterWindow(processId) == IntPtr.Zero)
             {
                 var error = new InvalidDataException("新版窗口尚未显示或未响应，当前窗口继续运行。");
                 pending.Confirmation.TrySetException(error);
@@ -276,7 +276,7 @@ internal sealed partial class DesktopUpdate
         }
     }
 
-    private static bool HasResponsiveFlutterWindow(int processId)
+    internal static IntPtr ResponsiveFlutterWindow(int processId)
     {
         const string flutterClass = "FLUTTER_RUNNER_WIN32_WINDOW";
         var name = new StringBuilder(flutterClass.Length + 2);
@@ -293,7 +293,7 @@ internal sealed partial class DesktopUpdate
             return false;
         }, IntPtr.Zero);
         return window != IntPtr.Zero && SendMessageTimeout(window, 0, UIntPtr.Zero, IntPtr.Zero,
-            2, 500, out _) != IntPtr.Zero;
+            2, 500, out _) != IntPtr.Zero ? window : IntPtr.Zero;
     }
 
     [return: MarshalAs(UnmanagedType.Bool)]
