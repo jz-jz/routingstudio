@@ -242,7 +242,7 @@ namespace RoutingStudio
             Save(updated);
         }
 
-        internal ProxyEndpoints GetEndpoints(IEnumerable<RouteRule> rules, int probePort = 0)
+        internal ProxyEndpoints GetEndpoints(IEnumerable<RouteRule> rules, int probePort = 0, bool persist = true)
         {
             var applications = rules.Where(rule => rule.Kind == RuleKind.Application).ToArray();
             var active = applications.Where(rule => rule.Enabled)
@@ -252,17 +252,18 @@ namespace RoutingStudio
             int missingDefault = data.DefaultPort == 0 ? 1 : 0;
             var used = new HashSet<int>(data.Applications.Values) { data.DefaultPort, probePort };
             int[] ports = ProxyEngine.AvailablePorts(missing.Length + missingDefault + 1, used);
+            var resolved = data;
             if (missingDefault == 1 || missing.Length > 0)
             {
-                SettingsData updated = data.Copy();
+                resolved = data.Copy();
                 if (missingDefault == 1)
-                    updated.DefaultPort = ports[1];
+                    resolved.DefaultPort = ports[1];
                 for (int index = 0; index < missing.Length; index++)
-                    updated.Applications.Add(missing[index], ports[index + 1 + missingDefault]);
-                Save(updated);
+                    resolved.Applications.Add(missing[index], ports[index + 1 + missingDefault]);
+                if (persist) Save(resolved);
             }
-            return new ProxyEndpoints(data.DefaultPort, probePort == 0 ? ports[0] : probePort,
-                active.ToDictionary(name => name, name => data.Applications[name], StringComparer.OrdinalIgnoreCase));
+            return new ProxyEndpoints(resolved.DefaultPort, probePort == 0 ? ports[0] : probePort,
+                active.ToDictionary(name => name, name => resolved.Applications[name], StringComparer.OrdinalIgnoreCase));
         }
 
         internal void Save()
@@ -277,12 +278,17 @@ namespace RoutingStudio
             data = updated;
         }
 
+        private static void CheckJsonSize(long bytes)
+        {
+            if (bytes > 1024 * 1024)
+                throw new InvalidDataException("文件超过 1 MiB。");
+        }
+
         internal static T Read<T>(string path, FileShare share = FileShare.Read)
         {
             using (var file = new FileStream(path, FileMode.Open, FileAccess.Read, share))
             {
-                if (file.Length > 1024 * 1024)
-                    throw new InvalidDataException("文件超过 1 MiB。");
+                CheckJsonSize(file.Length);
                 using (var reader = new StreamReader(file, Utf8, true))
                 {
                     try { return JsonSerializer.Deserialize<T>(reader.ReadToEnd()); }
@@ -299,14 +305,22 @@ namespace RoutingStudio
             WriteText(path, JsonSerializer.Serialize(value));
         }
 
-        internal static void WriteText(string path, string text)
+        internal static void WriteRules(string path, RuleEntry[] rules)
+        {
+            byte[] bytes = JsonSerializer.SerializeToUtf8Bytes(rules);
+            CheckJsonSize(bytes.Length);
+            WriteBytes(path, bytes);
+        }
+
+        internal static void WriteText(string path, string text) => WriteBytes(path, Utf8.GetBytes(text));
+
+        private static void WriteBytes(string path, byte[] bytes)
         {
             string temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
             try
             {
                 using (var file = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
                 {
-                    byte[] bytes = Utf8.GetBytes(text);
                     file.Write(bytes, 0, bytes.Length);
                     file.Flush(true);
                 }

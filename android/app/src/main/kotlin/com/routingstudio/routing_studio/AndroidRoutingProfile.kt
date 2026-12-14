@@ -30,11 +30,13 @@ internal class AndroidRoutingProfile private constructor(
     private val lines: List<String>,
     val ipv6: Boolean,
 ) {
-    private class Rule(val text: String, val outlet: String, val matches: (AndroidDestination) -> Boolean)
+    private class Rule(
+        val text: String, val outlet: String, val catchAll: Boolean = false, val matches: (AndroidDestination) -> Boolean,
+    )
 
     val outlets: List<String> get() = listOf("DIRECT", "REJECT", uniVpnOutlet) + proxies.keys + groups.keys
     val ruleText: List<String> get() = rules.map { it.text }
-    val defaultOutlet: String get() = rules.firstOrNull { it.text.startsWith("MATCH,") }?.outlet ?: "REJECT"
+    val defaultOutlet: String get() = rules.firstOrNull { it.catchAll }?.outlet ?: "REJECT"
 
     fun route(destination: AndroidDestination): String =
         rules.firstOrNull { it.matches(destination) }?.outlet ?: "REJECT"
@@ -99,6 +101,7 @@ internal class AndroidRoutingProfile private constructor(
             val sections = mutableSetOf<String>()
             val dnsKeys = mutableSetOf<String>()
             var firstRule = -1
+            var ipv6 = true
             var section = ""
             var entryIndent = -1
             var propertyIndent = -1
@@ -179,6 +182,7 @@ internal class AndroidRoutingProfile private constructor(
                     require(sections.add(section)) { "Android 配置包含重复区段。" }
                     entryIndent = -1
                     propertyIndent = -1
+                    if (section == "ipv6") ipv6 = line == "ipv6: true"
                     if (line == "dns: {enable: true}") dnsKeys.add("enable")
                     if (line.contains(": ")) section = ""
                 } else when (section) {
@@ -261,7 +265,6 @@ internal class AndroidRoutingProfile private constructor(
                 verified.add(name)
             }
             groups.keys.forEach { validateGroup(it, emptySet()) }
-            val ipv6 = lines.firstOrNull { it.startsWith("ipv6:") } != "ipv6: false"
             return AndroidRoutingProfile(proxies, groups, rules, firstRule, lines, ipv6)
         }
 
@@ -289,14 +292,14 @@ internal class AndroidRoutingProfile private constructor(
             val outlet = rule.substringAfterLast(',').trim()
             val match = rule.substringBeforeLast(',').trim()
             require(match != rule)
-            if (match == "MATCH") return Rule(rule, outlet) { true }
+            if (match == "MATCH") return Rule(rule, outlet, catchAll = true) { true }
             if (match.startsWith("AND,((") && match.endsWith("))")) {
                 val parts = match.removePrefix("AND,((").removeSuffix("))").split("),(")
                 require(parts.size in 2..5)
                 val conditions = parts.map(::condition)
                 return Rule(rule, outlet) { destination -> conditions.all { it(destination) } }
             }
-            return Rule(rule, outlet, condition(match))
+            return Rule(rule, outlet, matches = condition(match))
         }
 
         private fun condition(expression: String): (AndroidDestination) -> Boolean {

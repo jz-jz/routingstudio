@@ -15,6 +15,27 @@ internal enum class VpnStatus(val wire: String) {
     CLEANUP_TIMEOUT("cleanup_timeout"),
 }
 
+internal const val connectionRecordsCommand = "connectionRecords"
+
+// 每次服务绑定独享一张请求表，回复和超时在主线程按编号竞争同一次完成。
+internal class PendingVpnCommands<T : Any> {
+    private val requests = mutableMapOf<Int, Pair<String, T>>()
+    private var sequence = 0
+
+    fun register(name: String, value: T): Int? {
+        if (requests.values.any { it.first == name }) return null
+        // 连接快照保留独立名额，不占用普通命令的八个名额。
+        if (name != connectionRecordsCommand && requests.values.count { it.first != connectionRecordsCommand } >= 8) return null
+        val id = ++sequence
+        requests[id] = name to value
+        return id
+    }
+
+    fun take(id: Int): T? = requests.remove(id)?.second
+
+    fun drain(): List<T> = requests.values.map { it.second }.also { requests.clear() }
+}
+
 internal class VpnServiceLifecycle {
     private enum class Phase { READY, STARTING, RUNNING, STOPPING, FINISHED }
 

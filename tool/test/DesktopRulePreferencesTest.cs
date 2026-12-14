@@ -16,6 +16,8 @@ internal static class DesktopRulePreferencesTest
         string source = Path.Combine(directory, "clash-verge.yaml");
         string state = Path.Combine(directory, "workspace.json");
         string rulesFile = Path.Combine(directory, "rules.json");
+        await VerifyDraftsAsync(directory);
+        VerifyJsonSize(directory);
         VerifyUniVpnOutletIdentity(directory);
         await VerifyUniVpnSurvivesProfileApplyAsync(directory);
         await VerifyProfileConfirmationAsync(directory);
@@ -142,6 +144,82 @@ internal static class DesktopRulePreferencesTest
         Require((await NativeRoutingPlan.Parse(prepared).SelectAsync(unmatched, CancellationToken.None)).Outlet == "Office",
             "恢复跟随配置后应再次使用 Clash 原默认出口。");
         await VerifyLoopbackApplyAsync(directory);
+    }
+
+    internal static async Task VerifyDraftsAsync(string directory)
+    {
+        var folder = Directory.CreateDirectory(Path.Combine(directory, "drafts")).FullName;
+        string source = Path.Combine(folder, "profile.yaml");
+        string state = Path.Combine(folder, "workspace.json");
+        WriteProfile(source, Unsupported, "MATCH,Selected");
+        var workspace = new DesktopWorkspace(state, "drafts");
+        workspace.SetCaptureMode("manual");
+        workspace.ApplyProfile(workspace.ReadProfile(source), false,
+            importedChoices: new Dictionary<string, string> { ["Selected"] = "Removed" });
+        string revision = workspace.ImportedRulesRevision;
+        byte[] saved = File.ReadAllBytes(state);
+        var preview = workspace.ReadProfile(source);
+
+        workspace.SetImportedRuleEnabled(revision, 0, false);
+        Reject(() => workspace.CheckClashRules(preview));
+        await workspace.Start(true);
+        Require(!workspace.Validated && workspace.Message.Contains("已选出口不属于", StringComparison.Ordinal),
+            "停用不支持的导入规则后，校验应指出原策略组成员已失效。");
+        workspace.SetImportedRuleEnabled(revision, 0, true);
+        workspace.CheckClashRules(preview);
+        workspace.SetPolicySelection("Selected", "DIRECT");
+        Reject(() => workspace.CheckClashRules(preview));
+        Reject(() => workspace.ApplyProfile(preview, false));
+        Require(workspace.ImportedRulesRevision == revision && workspace.PolicySelectionDirty &&
+            workspace.PolicyGroups.Single().selected == "DIRECT", "预览后修改了选择，确认导入不能清空草稿。");
+
+        workspace.SetImportedRuleEnabled(revision, 0, false);
+        workspace.SetRule(-1, RuleKind.Application, "draft.exe", "", "Selected");
+        await workspace.Start(true);
+        Require(workspace.Validated && !workspace.Running && workspace.Dirty &&
+            workspace.PolicySelectionDirty && workspace.ImportedRuleSelectionDirty,
+            "校验应使用修正后的策略组、规则启停和自建规则，但不提交草稿：" + workspace.Message);
+        Require(File.ReadAllBytes(state).SequenceEqual(saved) && !File.Exists(Path.Combine(folder, "rules.json")) &&
+            workspace.GetPort(null) == 0 && workspace.GetPort("draft.exe") == 0,
+            "校验成功或失败都不能写回工作区，也不能保留临时端口。");
+
+        Require(workspace.SavePendingRules(), "应允许显式保存已校验的草稿。");
+        workspace.ApplyProfile(preview, false);
+        var reopened = new DesktopWorkspace(state, "drafts");
+        Require(reopened.PolicyGroups.Single().selected == "DIRECT" && reopened.DisabledImportedRuleCount == 1 &&
+            reopened.CustomRules.Single().Target == "draft.exe" && reopened.GetPort("draft.exe") == 0,
+            "保存后可重导并恢复三类修改，不能一并保存校验端口。");
+        reopened.SetPolicySelection("Selected", "Office");
+        reopened.SetPolicySelection("Selected", "DIRECT");
+        reopened.CheckClashRules(preview);
+    }
+
+    internal static void VerifyJsonSize(string directory)
+    {
+        const int limit = 1024 * 1024;
+        string path = Path.Combine(directory, "limit.json");
+        string source = Path.Combine(directory, "limit.yaml");
+        WriteProfile(source, "MATCH,DIRECT");
+        var workspace = new DesktopWorkspace(Path.Combine(directory, "limit-state.json"), "limit");
+        workspace.SetCaptureMode("manual");
+        workspace.ApplyProfile(workspace.ReadProfile(source), false);
+        workspace.SetRule(-1, RuleKind.Application, "a.exe", "", "DIRECT");
+        Require(workspace.SaveRules(path), "初始规则应可保存。");
+
+        // 数组去掉一个括号后，每项恰好占一个对象加一个分隔符；用进程名补齐余数。
+        int entrySize = (int)new FileInfo(path).Length - 1;
+        int count = Math.DivRem(limit - 1, entrySize, out int padding);
+        for (int i = 1; i < count; i++) workspace.Rules.Add(workspace.Rules[0]);
+        string target = new string('x', padding) + "a.exe";
+        workspace.SetRule(0, RuleKind.Application, target, "", "DIRECT");
+        Require(workspace.SavePendingRules() && new FileInfo(path).Length == limit, "正好 1 MiB 的规则应可保存。");
+        workspace.SetRule(0, RuleKind.Application, "x" + target, "", "DIRECT");
+        Require(!workspace.SavePendingRules() && workspace.Dirty && workspace.Message.Contains("超过 1 MiB", StringComparison.Ordinal),
+            "超限 1 字节应保留草稿并明确提示大小限制。");
+        Require(workspace.ReadRules(path)?.First().Target == target, "超限不能覆盖仍可读取的旧规则。");
+        string export = Path.Combine(directory, "large.js");
+        WorkspaceSettings.WriteText(export, new string('x', limit + 1));
+        Require(new FileInfo(export).Length > limit, "普通文本导出不应受规则文件上限影响。");
     }
 
     private static async Task VerifyLoopbackApplyAsync(string directory)

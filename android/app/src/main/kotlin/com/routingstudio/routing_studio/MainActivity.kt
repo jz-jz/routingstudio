@@ -160,13 +160,13 @@ class MainActivity : FlutterActivity() {
                 "setIpv6" -> {
                     val mode = call.argument<String>("mode")
                     if (mode == null) result.error("rule_invalid", null, null)
-                    else readOrWriteRule(result, reload = true) { profile.setIpv6(mode) }
+                    else writeRule(result) { profile.setIpv6(mode) }
                 }
                 "selectPolicy" -> {
                     val group = call.argument<String>("group")
                     val outlet = call.argument<String>("outlet")
                     if (group == null || outlet == null) result.error("rule_invalid", null, null)
-                    else readOrWriteRule(result, reload = true) { profile.selectGroup(group, outlet) }
+                    else writeRule(result) { profile.selectGroup(group, outlet) }
                 }
                 "prependQuickRule" -> {
                     val arguments = call.arguments as? Map<*, *>
@@ -179,10 +179,9 @@ class MainActivity : FlutterActivity() {
                     } else if (selected.isEmpty() || (app.isNotEmpty() && app !in selected)) {
                         result.error("invalid_app_scope", null, null)
                     } else {
-                        readOrWriteRule(result, reload = true) {
+                        writeRule(result) {
                             profile.prependQuickRule(app, domain, outlet,
                                 (arguments["cidr"] as? String).orEmpty(), (arguments["port"] as? String).orEmpty())
-                            null
                         }
                     }
                 }
@@ -423,6 +422,14 @@ class MainActivity : FlutterActivity() {
                 if (saved) result.success(site.fields() + ("pin" to uniVpnPreferences.getString("pin", null)))
                 else result.error("univpn_save_failed", null, null)
             }
+        }
+    }
+
+    private fun writeRule(result: MethodChannel.Result, action: () -> Unit) {
+        readOrWriteRule(result, reload = true) {
+            action()
+            // 写操作只确认完成，Flutter 的标准编解码器不支持 Kotlin Unit。
+            null
         }
     }
 
@@ -705,7 +712,7 @@ class MainActivity : FlutterActivity() {
     private fun detach() {
         val connection = observation ?: return
         observation = null
-        connection.cancelRead()
+        connection.cancelPendingCommands()
         unbindService(connection)
     }
 
@@ -728,9 +735,7 @@ class MainActivity : FlutterActivity() {
 
     private inner class StatusConnection : ServiceConnection {
         private var service: Messenger? = null
-        private var pendingRecords: MethodChannel.Result? = null
-        private val pendingCommands = mutableMapOf<Int, Triple<String, MethodChannel.Result, (Bundle) -> Any?>>()
-        private var commandSequence = 0
+        private val pendingCommands = PendingVpnCommands<Pair<MethodChannel.Result, (Bundle) -> Any?>>()
         var acknowledged = false
             private set
         private val observer = Messenger(Handler(Looper.getMainLooper()) { message ->
@@ -746,16 +751,12 @@ class MainActivity : FlutterActivity() {
                     }
                     true
                 }
-                RoutingVpnService.connectionsMessage -> {
-                    receiveConnections(message.data)
-                    true
-                }
                 RoutingVpnService.commandMessage -> {
                     val data = message.data
-                    pendingCommands.remove(data.getInt("requestId"))?.let { (_, result, decode) ->
-                            val error = data.getString("error")
-                            if (error == null) result.success(decode(data))
-                            else result.error("vpn_command", error, null)
+                    pendingCommands.take(data.getInt("requestId"))?.let { (result, decode) ->
+                        val error = data.getString("error")
+                        if (error == null) result.success(decode(data))
+                        else result.error("vpn_command", error, null)
                     }
                     true
                 }
@@ -778,13 +779,12 @@ class MainActivity : FlutterActivity() {
             name: String, args: Bundle, secret: CharArray?, result: MethodChannel.Result, decode: (Bundle) -> Any?,
         ) {
             val remote = service
-            if (remote == null || pendingCommands.size >= 8 || pendingCommands.values.any { it.first == name }) {
+            val request = remote?.let { pendingCommands.register(name, result to decode) }
+            if (remote == null || request == null) {
                 secret?.fill('\u0000')
                 result.error("busy", "VPN 正在处理另一项操作。", null)
                 return
             }
-            val request = ++commandSequence
-            pendingCommands[request] = Triple(name, result, decode)
             try {
                 remote.send(Message.obtain(null, RoutingVpnService.commandMessage).apply {
                     replyTo = observer
@@ -795,60 +795,39 @@ class MainActivity : FlutterActivity() {
                     }
                 })
             } catch (_: RemoteException) {
-                pendingCommands.remove(request)
-                result.error("status_unavailable", null, null)
+                pendingCommands.take(request)?.first?.error("status_unavailable", null, null)
+                return
             } finally {
                 secret?.fill('\u0000')
                 args.remove("secret")
             }
             main.postDelayed({
-                if (pendingCommands[request]?.second === result) {
-                    pendingCommands.remove(request)
-                    result.error("status_unavailable", "工作台未收到 VPN 响应。", null)
-                }
-            }, if (name in listOf("uniInspect", "probeIp")) 30_000 else 5_000)
-        }
-
-        fun readConnections(result: MethodChannel.Result) {
-            val remote = service
-            if (remote == null || pendingRecords != null) {
-                result.error("busy", null, null)
-                return
-            }
-            pendingRecords = result
-            try {
-                remote.send(Message.obtain(null, RoutingVpnService.connectionsMessage).apply { replyTo = observer })
-            } catch (_: RemoteException) {
-                cancelRead()
-                return
-            }
-            main.postDelayed({
-                if (pendingRecords === result) cancelRead()
-            }, 3_000)
+                pendingCommands.take(request)?.first?.error("status_unavailable", "工作台未收到 VPN 响应。", null)
+            }, when (name) {
+                connectionRecordsCommand -> 3_000
+                "uniInspect", "probeIp" -> 30_000
+                else -> 5_000
+            })
         }
 
         @Suppress("DEPRECATION")
-        private fun receiveConnections(data: Bundle) {
-            val records = data.getParcelableArrayList<Bundle>("connections") ?: return
-            connectionRecords = records.map { record -> mapOf(
-                "sequence" to record.getLong("sequence"), "time" to record.getLong("time"),
-                "app" to record.getString("app"), "domain" to record.getString("domain"),
-                "host" to record.getString("host"), "port" to record.getInt("port"),
-                "outlet" to record.getString("outlet"), "outcome" to record.getString("outcome"),
-                "transport" to record.getString("transport"),
-            ) }
-            val reply = pendingRecords
-            pendingRecords = null
-            reply?.success(connectionRecords)
+        fun readConnections(result: MethodChannel.Result) {
+            // 仅在请求仍有效时更新缓存，避免超时后的旧快照覆盖下一次查询。
+            command(connectionRecordsCommand, Bundle(), null, result) { data ->
+                val records = data.getParcelableArrayList<Bundle>("connections").orEmpty()
+                connectionRecords = records.map { record -> mapOf(
+                    "sequence" to record.getLong("sequence"), "time" to record.getLong("time"),
+                    "app" to record.getString("app"), "domain" to record.getString("domain"),
+                    "host" to record.getString("host"), "port" to record.getInt("port"),
+                    "outlet" to record.getString("outlet"), "outcome" to record.getString("outcome"),
+                    "transport" to record.getString("transport"),
+                ) }
+                connectionRecords
+            }
         }
 
-        fun cancelRead() {
-            val commands = pendingCommands.values.toList()
-            pendingCommands.clear()
-            commands.forEach { it.second.error("status_unavailable", null, null) }
-            val reply = pendingRecords
-            pendingRecords = null
-            reply?.error("status_unavailable", null, null)
+        fun cancelPendingCommands() {
+            pendingCommands.drain().forEach { (result, _) -> result.error("status_unavailable", null, null) }
         }
 
         override fun onServiceDisconnected(name: ComponentName) = disconnected()

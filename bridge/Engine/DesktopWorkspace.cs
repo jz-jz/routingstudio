@@ -89,17 +89,15 @@ internal sealed partial class DesktopWorkspace
     internal bool Dirty { get; private set; }
     internal bool PolicySelectionDirty => pendingPolicyChoices.Count != 0;
     internal bool PendingChanges => Running && (runtimePending || RuleChangesDirty || PolicySelectionDirty);
-    internal PolicyGroupState[] PolicyGroups
+    internal PolicyGroupState[] PolicyGroups => Profile?.PolicyGroups(CurrentPolicyChoices()) ?? [];
+
+    private IReadOnlyDictionary<string, string> CurrentPolicyChoices()
     {
-        get
-        {
-            var profile = Profile;
-            if (profile == null) return [];
-            var choices = settings.PolicyChoices(PolicyFingerprint);
-            foreach (var pair in pendingPolicyChoices) choices[pair.Key] = pair.Value;
-            return profile.PolicyGroups(choices);
-        }
+        var choices = settings.PolicyChoices(PolicyFingerprint);
+        foreach (var pair in pendingPolicyChoices) choices[pair.Key] = pair.Value;
+        return choices;
     }
+
     internal int? CoreProcessId => Running ? engine.ProcessId : null;
     internal bool CheckingExit => exitCancellation != null;
     internal ExitCheckResult ExitCheck { get; private set; }
@@ -407,11 +405,23 @@ internal sealed partial class DesktopWorkspace
         return null;
     }
 
+    internal void CheckClashRules(Profile profile, bool reset = false)
+    {
+        if (PolicySelectionDirty)
+            throw new InvalidDataException("请先保存当前策略组选择，再导入其他配置。");
+        if (ImportedRuleSelectionDirty)
+            throw new InvalidDataException("请先保存当前 Clash 规则的启停修改，再导入其他配置。");
+        // Clash 导入结果只包含原配置出口；当前工作区的 UniVPN 账号仍需作为可选出口参与规则校验。
+        profile.SetUniVpn(UniVpnGateways);
+        if (!reset && Rules.Any(rule => rule.Enabled && !profile.Policies.Contains(rule.Policy)))
+            throw new InvalidDataException("新配置缺少现有规则使用的出口。请在「规则」中调整或停用相关规则并保存。");
+    }
+
     internal void ApplyProfile(Profile profile, bool reset, string subscriptionName = null,
         IReadOnlyDictionary<string, string> importedChoices = null, string subscriptionUid = null)
     {
-        // Clash 导入结果只包含原配置出口；当前工作区的 UniVPN 账号仍需作为可选出口参与规则校验。
-        profile.SetUniVpn(UniVpnGateways);
+        // 预览后仍可能编辑策略组或规则，确认时必须重新检查。
+        CheckClashRules(profile, reset);
         // 同一个已确认的文件从手动入口重导时，保留其原订阅归属和规则覆盖。
         if (subscriptionUid == null && !profileNeedsConfirmation && Profile?.HasSameRouting(profile) == true &&
             string.Equals(Profile.FilePath, profile.FilePath, StringComparison.OrdinalIgnoreCase))
@@ -422,8 +432,6 @@ internal sealed partial class DesktopWorkspace
         InvalidateApplicationRoutes();
         runtimePending = Running;
         Profile = profile;
-        pendingPolicyChoices.Clear();
-        pendingDisabledImportedRules = null;
         importedRulesRevision = Guid.NewGuid().ToString("N");
         profileNeedsConfirmation = false;
         Validated = false;
@@ -549,7 +557,7 @@ internal sealed partial class DesktopWorkspace
             path = Path.GetFullPath(path);
             if (!IndependentPath(path, false))
                 return false;
-            WorkspaceSettings.Write(path, Rules.Select(rule => new RuleEntry
+            WorkspaceSettings.WriteRules(path, Rules.Select(rule => new RuleEntry
             {
                 Kind = rule.Kind, Target = rule.Target, Port = rule.Port, Policy = rule.Policy, Enabled = rule.Enabled
             }).ToArray());
@@ -560,6 +568,7 @@ internal sealed partial class DesktopWorkspace
             Report("规则已保存。");
             return true;
         }
+        catch (InvalidDataException error) { Report(error.Message, true); }
         catch (Exception error) when (IsFileError(error)) { Report("保存失败。请检查目标目录是否可写。", true); }
         return false;
     }
@@ -782,7 +791,9 @@ internal sealed partial class DesktopWorkspace
         try
         {
             bool useTun = !check && CaptureMode == "tun";
-            candidate = await Task.Run(() => LaunchCore(rules, check, cancellation.Token));
+            var choices = CurrentPolicyChoices();
+            var disabled = DisabledImportedRules;
+            candidate = await Task.Run(() => LaunchCore(rules, choices, disabled, check, cancellation.Token));
             if (useTun)
             {
                 var progress = new Progress<CaptureStartupStage>(stage =>
@@ -878,10 +889,11 @@ internal sealed partial class DesktopWorkspace
         _ => "无法启动代理或系统流量接入，请检查工作区和运行日志。"
     };
 
-    private async Task<ProxyEngine> LaunchCore(RouteRule[] rules, bool check, CancellationToken cancellation)
+    private async Task<ProxyEngine> LaunchCore(RouteRule[] rules, IReadOnlyDictionary<string, string> choices,
+        IReadOnlySet<string> disabled, bool check, CancellationToken cancellation)
     {
         cancellation.ThrowIfCancellationRequested();
-        ProxyEndpoints endpoints = settings.GetEndpoints(rules);
+        ProxyEndpoints endpoints = settings.GetEndpoints(rules, persist: !check);
         if (!check)
         {
             ProxyEngine.CheckPort(endpoints.DefaultPort);
@@ -890,7 +902,7 @@ internal sealed partial class DesktopWorkspace
         }
         var profile = Profile;
         string configuration = await profile.RuntimeConfigAsync(rules, endpoints, cancellation,
-                settings.PolicyChoices(PolicyFingerprint), settings.EnableIpv6, DisabledImportedRules).ConfigureAwait(false);
+            choices, settings.EnableIpv6, disabled).ConfigureAwait(false);
         cancellation.ThrowIfCancellationRequested();
         var candidate = new ProxyEngine(endpoints);
         candidate.UseCoreAssembly(coreAssemblyPath);
