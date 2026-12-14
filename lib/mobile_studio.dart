@@ -8,6 +8,8 @@ import 'mobile_maintenance.dart';
 import 'routing_design.dart';
 import 'univpn_site_page.dart';
 
+const _savedUnconfirmed = '配置已保存，暂时无法确认是否已应用。';
+
 class MobileRoutingStudio extends StatelessWidget {
   const MobileRoutingStudio({super.key});
 
@@ -178,15 +180,24 @@ class _MobileHomeState extends State<_MobileHome> {
       await _channel.invokeMethod<void>('discardClashImport');
       return;
     }
-    final imported = await _channel.invokeMethod<bool>('confirmClashImport');
-    if (mounted && imported == true) {
-      setState(() {
-        _hasProfile = true;
-        _hasSubscription = subscription;
-        _notice = _status == 'connected'
-            ? '配置已应用到新连接。'
-            : 'Clash 配置已保存，未启动 VPN。';
-      });
+    var unconfirmed = false;
+    try {
+      final imported = await _channel.invokeMethod<bool>('confirmClashImport');
+      if (imported != true) return;
+    } on PlatformException catch (error) {
+      if (error.code != 'reload_unavailable') rethrow;
+      unconfirmed = true;
+    }
+    if (!mounted) return;
+    setState(() {
+      _hasProfile = true;
+      _hasSubscription = subscription;
+      if (!unconfirmed) _notice = 'Clash 配置已保存。';
+    });
+    if (unconfirmed) {
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text(_savedUnconfirmed)));
     }
   }
 
@@ -268,45 +279,44 @@ class _MobileHomeState extends State<_MobileHome> {
     if (mounted) setState(() => _selected = selection);
   });
 
-  Future<void> _addRule({
-    String initialApp = '',
-    String initialDomain = '',
-  }) => _perform(() async {
-    final apps = (await _applications())
-        .where((app) => _selected.contains(app.id))
-        .toList();
-    if (apps.length != _selected.length ||
-        (initialApp.isNotEmpty && !apps.any((app) => app.id == initialApp))) {
-      throw PlatformException(code: 'invalid_app_scope');
-    }
-    final outlets = (await _channel.invokeListMethod<String>(
-      'quickRuleOutlets',
-    ))!;
-    if (!mounted || _status == 'starting' || _status == 'stopping') return;
-    final saved = await Navigator.of(context).push<bool>(
-      MaterialPageRoute(
-        builder: (_) => _QuickRulePage(
-          apps: apps,
-          outlets: outlets,
-          initialApp: initialApp,
-          initialDomain: initialDomain,
-          onSave: (app, domain, outlet, cidr, port) =>
-              _channel.invokeMethod<void>('prependQuickRule', {
-                'app': app,
-                'domain': domain,
-                'outlet': outlet,
-                if (cidr.isNotEmpty) 'cidr': cidr,
-                if (port.isNotEmpty) 'port': port,
-              }),
-        ),
-      ),
-    );
-    if (mounted && saved == true) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(_status == 'connected' ? '已应用到新连接。' : '规则已保存。')),
-      );
-    }
-  });
+  Future<void> _addRule({String initialApp = '', String initialDomain = ''}) =>
+      _perform(() async {
+        final apps = (await _applications())
+            .where((app) => _selected.contains(app.id))
+            .toList();
+        if (apps.length != _selected.length ||
+            (initialApp.isNotEmpty &&
+                !apps.any((app) => app.id == initialApp))) {
+          throw PlatformException(code: 'invalid_app_scope');
+        }
+        final outlets = (await _channel.invokeListMethod<String>(
+          'quickRuleOutlets',
+        ))!;
+        if (!mounted || _status == 'starting' || _status == 'stopping') return;
+        final confirmed = await Navigator.of(context).push<bool>(
+          MaterialPageRoute(
+            builder: (_) => _QuickRulePage(
+              apps: apps,
+              outlets: outlets,
+              initialApp: initialApp,
+              initialDomain: initialDomain,
+              onSave: (app, domain, outlet, cidr, port) =>
+                  _channel.invokeMethod<void>('prependQuickRule', {
+                    'app': app,
+                    'domain': domain,
+                    'outlet': outlet,
+                    if (cidr.isNotEmpty) 'cidr': cidr,
+                    if (port.isNotEmpty) 'port': port,
+                  }),
+            ),
+          ),
+        );
+        if (!mounted || confirmed == null) return;
+        final message = confirmed ? '规则已保存。' : _savedUnconfirmed;
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text(message)));
+      });
 
   Future<void> _openConnections() => Navigator.of(context).push<void>(
     MaterialPageRoute(
@@ -659,6 +669,7 @@ class _ProfilePage extends StatefulWidget {
 
 class _ProfilePageState extends State<_ProfilePage> {
   Map<String, Object?>? _profile;
+  int _selectionRevision = 0;
   String? _error;
   bool _busy = true;
 
@@ -674,18 +685,27 @@ class _ProfilePageState extends State<_ProfilePage> {
     String? ipv6Mode,
   }) async {
     setState(() {
+      _selectionRevision++;
       _busy = true;
       _error = null;
     });
     try {
-      if (group != null && outlet != null) await widget.select(group, outlet);
-      if (ipv6Mode != null) await widget.setIpv6(ipv6Mode);
+      try {
+        if (group != null && outlet != null) await widget.select(group, outlet);
+        if (ipv6Mode != null) await widget.setIpv6(ipv6Mode);
+      } on PlatformException catch (error) {
+        if (error.code != 'reload_unavailable') rethrow;
+        if (!mounted) return;
+        setState(() => _error = _savedUnconfirmed);
+      }
+      if (!mounted) return;
+      setState(() => _profile = null);
       final profile = await widget.read();
       if (mounted) setState(() => _profile = profile);
     } on PlatformException catch (error) {
-      if (mounted) setState(() => _error = error.message ?? '无法读取或更新分流配置。');
+      if (mounted) setState(() => _error ??= error.message ?? '无法读取或更新分流配置。');
     } on MissingPluginException {
-      if (mounted) setState(() => _error = '分流配置不可用。');
+      if (mounted) setState(() => _error ??= '分流配置不可用。');
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -715,11 +735,12 @@ class _ProfilePageState extends State<_ProfilePage> {
                 contentPadding: EdgeInsets.zero,
                 title: Text('兜底出口 · ${profile['defaultOutlet']}'),
                 subtitle: Text(
-                  'IPv6 ${profile['ipv6'] == true ? '已启用' : '已禁用'}',
+                  '已保存配置 · IPv6 ${profile['ipv6'] == true ? '已启用' : '已禁用'}',
                 ),
               ),
               DropdownButtonFormField<String>(
-                key: ValueKey(profile['ipv6Mode']),
+                // 写入失败时用原快照重建下拉框，避免重置表单再次触发写入。
+                key: ValueKey((profile['ipv6Mode'], _selectionRevision)),
                 initialValue: profile['ipv6Mode'] as String? ?? 'source',
                 decoration: const InputDecoration(labelText: '系统分流 IPv6'),
                 items: const [
@@ -738,7 +759,11 @@ class _ProfilePageState extends State<_ProfilePage> {
                 Padding(
                   padding: const EdgeInsets.only(bottom: 12),
                   child: DropdownButtonFormField<String>(
-                    key: ValueKey((group['name'], group['selected'])),
+                    key: ValueKey((
+                      group['name'],
+                      group['selected'],
+                      _selectionRevision,
+                    )),
                     isExpanded: true,
                     initialValue: group['selected'] as String?,
                     decoration: InputDecoration(
@@ -889,6 +914,10 @@ class _QuickRulePageState extends State<_QuickRulePage> {
       if (mounted) Navigator.pop(context, true);
     } on PlatformException catch (error) {
       if (!mounted) return;
+      if (error.code == 'reload_unavailable') {
+        Navigator.pop(context, false);
+        return;
+      }
       setState(() {
         _saving = false;
         _error = _MobileHomeState._messageFor(error.code) ?? '规则未保存，请重试。';
@@ -922,7 +951,7 @@ class _QuickRulePageState extends State<_QuickRulePage> {
               child: ListView(
                 padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
                 children: [
-                  const Text('规则按顺序匹配。填写多个条件时须同时匹配，保存后应用到新连接。'),
+                  const Text('规则按顺序匹配。填写多个条件时须同时匹配，重载成功后新连接按新规则匹配。'),
                   const SizedBox(height: 24),
                   DropdownButtonFormField<String>(
                     initialValue: _app,
@@ -1178,7 +1207,7 @@ class _MobileConnectionsPageState extends State<_MobileConnectionsPage> {
           padding: const EdgeInsets.all(16),
           children: [
             const Text(
-              '最多保留 100 条内存记录，重试合并。UDP 可直连，代理出口不支持时会明确阻断。快捷规则保存后应用到新连接。',
+              '最多保留 100 条内存记录，重试合并。UDP 可直连，代理出口不支持时会明确阻断。快捷规则重载成功后，新连接按新规则匹配。',
             ),
             if (_traffic case final traffic?)
               ListTile(

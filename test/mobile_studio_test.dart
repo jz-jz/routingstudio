@@ -91,11 +91,29 @@ void main() {
           'hasProfile': hasProfile,
           'selected': ['net.example.selected'],
         },
-        'chooseProfile' => switch (importResult) {
+        'chooseProfile' || 'previewSubscription' => switch (importResult) {
           final PlatformException error => throw error,
           _ => importResult,
         },
-        'confirmClashImport' => true,
+        'confirmClashImport' ||
+        'setIpv6' ||
+        'selectPolicy' => switch (ruleFailure) {
+          final error? => throw error,
+          _ => call.method == 'confirmClashImport' ? true : null,
+        },
+        'profileSummary' => {
+          'ruleCount': 0,
+          'defaultOutlet': 'DIRECT',
+          'groups': [
+            {
+              'name': '出口',
+              'selected': '旧出口',
+              'members': ['旧出口', '新出口'],
+            },
+          ],
+          'ipv6Mode': calls.contains('setIpv6') ? 'disabled' : 'enabled',
+          'ipv6': !calls.contains('setIpv6'),
+        },
         'discardClashImport' => null,
         'connect' => switch (connectionResult) {
           final PlatformException error => throw error,
@@ -443,7 +461,7 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.text('确认导入'));
     await tester.pumpAndSettle();
-    expect(find.text('Clash 配置已保存，未启动 VPN。'), findsOneWidget);
+    expect(find.text('Clash 配置已保存。'), findsOneWidget);
     expect(enabled(tester, '启动 VPN'), isTrue);
     expect(calls, [
       'snapshot',
@@ -532,17 +550,14 @@ void main() {
     expect(find.text('规则已保存。'), findsOneWidget);
   });
 
-  testWidgets('rejected quick rule stays editable and back does not save it', (
-    tester,
-  ) async {
-    ruleFailure = PlatformException(code: 'rule_invalid');
+  Future<void> submitQuickRule(WidgetTester tester, String domain) async {
     await tester.pumpWidget(const MobileRoutingStudio());
     await tester.pumpAndSettle();
     await tester.ensureVisible(find.text('添加分流规则'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('添加分流规则'));
     await tester.pumpAndSettle();
-    await tester.enterText(find.byType(TextField), 'https://example.com');
+    await tester.enterText(find.byType(TextField), domain);
     await tester.tap(find.text('选择出口'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('拒绝 · REJECT').last);
@@ -550,6 +565,104 @@ void main() {
     await tester.ensureVisible(find.text('保存规则'));
     await tester.tap(find.text('保存规则'));
     await tester.pumpAndSettle();
+  }
+
+  testWidgets('saved quick rule with unconfirmed reload is not resubmitted', (
+    tester,
+  ) async {
+    snapshotState = 'connected';
+    ruleFailure = PlatformException(code: 'reload_unavailable');
+    await submitQuickRule(tester, 'example.com');
+    expect(savedRules, hasLength(1));
+    expect(find.text('保存规则'), findsNothing);
+    expect(find.textContaining('暂时无法确认是否已应用'), findsOneWidget);
+    expect(find.textContaining('规则未保存'), findsNothing);
+    expect(find.text('已应用到新连接。'), findsNothing);
+  });
+
+  Future<void> openProfile(WidgetTester tester) async {
+    await tester.pumpWidget(const MobileRoutingStudio());
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('规则与策略组'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('规则与策略组'));
+    await tester.pumpAndSettle();
+  }
+
+  testWidgets(
+    'failed policy write restores the saved selection without retry',
+    (tester) async {
+      ruleFailure = PlatformException(code: 'rule_storage_failed');
+      await openProfile(tester);
+      for (var attempt = 0; attempt < 2; attempt++) {
+        await tester.tap(find.text('旧出口'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('新出口').last);
+        await tester.pumpAndSettle();
+        final selection = tester.state<FormFieldState<String>>(
+          find.byType(DropdownButtonFormField<String>).last,
+        );
+        expect(selection.value, '旧出口');
+      }
+      expect(calls, [
+        'snapshot',
+        'profileSummary',
+        'selectPolicy',
+        'selectPolicy',
+      ]);
+      expect(find.text('旧出口').hitTestable(), findsOneWidget);
+      expect(find.text('新出口').hitTestable(), findsNothing);
+      expect(find.textContaining('暂时无法确认是否已应用'), findsNothing);
+      expect(find.text('无法读取或更新分流配置。'), findsOneWidget);
+    },
+  );
+
+  testWidgets('saved IPv6 setting is reread after unconfirmed reload', (
+    tester,
+  ) async {
+    snapshotState = 'connected';
+    ruleFailure = PlatformException(code: 'reload_unavailable');
+    await openProfile(tester);
+    await tester.tap(find.text('启用'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('禁用').last);
+    await tester.pumpAndSettle();
+    expect(calls, ['snapshot', 'profileSummary', 'setIpv6', 'profileSummary']);
+    expect(find.textContaining('IPv6 已禁用'), findsOneWidget);
+    expect(find.textContaining('暂时无法确认是否已应用'), findsOneWidget);
+  });
+
+  testWidgets('saved subscription stays refreshable after unconfirmed reload', (
+    tester,
+  ) async {
+    snapshotState = 'connected';
+    importResult = {'outlets': 2};
+    ruleFailure = PlatformException(code: 'reload_unavailable');
+    await tester.pumpWidget(const MobileRoutingStudio());
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('Clash 订阅'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Clash 订阅'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('输入 HTTPS 订阅链接'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField), 'https://example.test/list');
+    await tester.pump();
+    await tester.tap(find.text('查看导入摘要'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('确认导入'));
+    await tester.pumpAndSettle();
+    expect(calls, ['snapshot', 'previewSubscription', 'confirmClashImport']);
+    expect(find.text('已保存 · 可刷新'), findsOneWidget);
+    expect(find.textContaining('暂时无法确认是否已应用'), findsOneWidget);
+    expect(find.text('配置已应用到新连接。'), findsNothing);
+  });
+
+  testWidgets('rejected quick rule stays editable and back does not save it', (
+    tester,
+  ) async {
+    ruleFailure = PlatformException(code: 'rule_invalid');
+    await submitQuickRule(tester, 'https://example.com');
     expect(find.textContaining('规则未保存'), findsOneWidget);
     expect(find.text('https://example.com'), findsOneWidget);
     await tester.tap(find.byType(BackButton));
