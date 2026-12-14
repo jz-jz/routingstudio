@@ -46,10 +46,6 @@ class RoutingVpnService : VpnService() {
                 notifyObserver(currentStatus)
                 true
             }
-            connectionsMessage -> {
-                sendConnections(incoming.replyTo)
-                true
-            }
             commandMessage -> {
                 handleCommand(incoming.data, incoming.replyTo)
                 true
@@ -259,6 +255,11 @@ class RoutingVpnService : VpnService() {
                 // 界面退出后连接仍由前台 VPN 服务管理。
             }
         }
+        if (command == connectionRecordsCommand) {
+            secret?.fill('\u0000')
+            reply(connectionSnapshot())
+            return
+        }
         val active = controls
         if (currentStatus != VpnStatus.CONNECTED || active == null) {
             secret?.fill('\u0000')
@@ -348,8 +349,7 @@ class RoutingVpnService : VpnService() {
         }
     }
 
-    private fun sendConnections(recipient: Messenger?) {
-        if (recipient == null) return
+    private fun connectionSnapshot(): Bundle {
         val snapshot = ArrayList(connections.snapshot().map { record ->
             Bundle().apply {
                 putLong("sequence", record.sequence)
@@ -363,13 +363,7 @@ class RoutingVpnService : VpnService() {
                 putString("outcome", record.outcome)
             }
         })
-        try {
-            recipient.send(Message.obtain(null, connectionsMessage).apply {
-                data = Bundle().apply { putParcelableArrayList("connections", snapshot) }
-            })
-        } catch (_: RemoteException) {
-            // 界面已离开时保留有限内存记录，等待下次主动读取。
-        }
+        return Bundle().apply { putParcelableArrayList("connections", snapshot) }
     }
 
     private fun notifyObserver(state: VpnStatus) {
@@ -393,7 +387,6 @@ class RoutingVpnService : VpnService() {
         private const val notificationId = 1701
         const val stateKey = "state"
         const val observeMessage = 1
-        const val connectionsMessage = 2
         const val commandMessage = 3
 
         fun startIntent(context: Context, apps: List<String>, receiver: ResultReceiver): Intent =

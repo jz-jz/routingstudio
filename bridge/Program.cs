@@ -345,7 +345,7 @@ void Reply(string line, Action<string, bool> output = null, string ownerImage = 
                     shown.Uid != detectedClash.Uid ||
                     !string.Equals(shown.Profile.FilePath, detectedClash.Profile.FilePath, StringComparison.OrdinalIgnoreCase))
                     throw new InvalidDataException("Clash 配置已变化或不可读。请检查当前检测结果，再重新导入。");
-                CheckClashRules(detectedClash.Profile);
+                workspace.CheckClashRules(detectedClash.Profile);
                 clashPreview = (detectedClash.Profile, detectedClash.Uid, detectedClash.SubscriptionName,
                     detectedClash.PolicySelections);
                 break;
@@ -354,7 +354,7 @@ void Reply(string line, Action<string, bool> output = null, string ownerImage = 
                 clashPreview = default;
                 if (workspace.ReadProfile(value) is not { } profile)
                     throw new InvalidDataException(workspace.Message);
-                CheckClashRules(profile);
+                workspace.CheckClashRules(profile);
                 clashPreview = (profile, null, null, null);
                 break;
             case "discardClashImport":
@@ -382,7 +382,6 @@ void Reply(string line, Action<string, bool> output = null, string ownerImage = 
                     !string.Equals(current.FilePath, pending.Profile.FilePath, StringComparison.OrdinalIgnoreCase) ||
                     !current.HasSameRouting(pending.Profile))
                     throw new InvalidDataException("Clash 配置已变化或不可读。请重新预览后导入。");
-                CheckClashRules(current);
                 workspace.ApplyProfile(current, false, pending.SubscriptionName, pending.PolicySelections, pending.DetectedUid);
                 break;
             case "setPolicySelection":
@@ -512,15 +511,6 @@ void SyncUniVpn(bool deferIfBusy)
     {
         uniVpnSaveFailed = true;
     }
-}
-
-void CheckClashRules(Profile profile)
-{
-    if (workspace.ImportedRuleSelectionDirty)
-        throw new InvalidDataException("请先保存当前 Clash 规则的启停修改，再导入其他配置。");
-    profile.SetUniVpn(workspace.UniVpnGateways);
-    if (workspace.Rules.Any(rule => rule.Enabled && !profile.Policies.Contains(rule.Policy)))
-        throw new InvalidDataException("新配置缺少现有规则使用的出口。请在「规则」中调整或停用相关规则并保存。");
 }
 
 void RequireAvailable()

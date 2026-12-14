@@ -184,6 +184,10 @@ fun checkAndroidTunPacketsAndDns() {
         """.trimIndent().toByteArray(),
     )
     val destination = AndroidDestination(assigned, "sub.example.test", 443, "com.example.selected")
+    check(profile.ipv6)
+    val spaced = AndroidRoutingProfile.parse("ipv6: false  \r\nrules:\r\n  - MATCH ,DIRECT\r\n".toByteArray())
+    check(!spaced.ipv6 && spaced.defaultOutlet == "DIRECT" && spaced.route(destination) == spaced.defaultOutlet)
+    check(!AndroidRoutingProfile.parse(spaced.prepend("", "example.test", "REJECT")).ipv6)
     check(profile.proxies.getValue("Local HTTP").kind == AndroidProxyKind.HTTPS)
     check(profile.route(destination) == "Local HTTP")
     check(profile.route(destination.copy(owner = "com.example.other")) == "REJECT")
