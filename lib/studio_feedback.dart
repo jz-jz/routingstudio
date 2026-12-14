@@ -53,6 +53,26 @@ String _matchedRuleLabel(String? rule, {String missing = '旧记录未提供匹�
   return rule;
 }
 
+bool _ruleMatched(Json record) {
+  if (record['ruleMatched'] case final bool matched) return matched;
+  // 旧版核心把匹配前的占位文字和兜底拒绝原因也写在规则字段。
+  return switch (record['matchedRule']) {
+    null || '' || '尚未完成规则匹配' || '未匹配规则，拒绝连接' || '无法确认来源进程，进程规则要求拒绝' => false,
+    _ => true,
+  };
+}
+
+bool _closedNormally(Json record) {
+  if (record['closedNormally'] case final bool closed) return closed;
+  // 热更新可能保留旧宿主；仅兼容旧核心明确标记的正常关闭，不推断取消或超时。
+  final problem = record['problem'] as String?;
+  return problem != null &&
+      (problem == '代理停止，连接已关闭' ||
+          problem.startsWith('来源应用已关闭连接') ||
+          problem.startsWith('来源应用已断开') ||
+          problem.startsWith('来源侧 TCP 连接已重置'));
+}
+
 class _RoutingFeedback extends StatelessWidget {
   const _RoutingFeedback({
     required this.data,
@@ -68,24 +88,25 @@ class _RoutingFeedback extends StatelessWidget {
     final capture = data['capture'] as Json?;
     final localOnly = capture?['mode'] == 'manual';
     final records = (data['records'] as List? ?? const []).cast<Json>();
-    final verified = records
-        .where(
-          (record) => (record['matchedRule'] as String?)?.isNotEmpty == true,
-        )
-        .toList();
+    final verified = records.where(_ruleMatched).toList();
+    final closed = verified.where(_closedNormally).length;
     final forwarded = verified
         .where((record) => record['problem'] == null)
         .length;
     final rejected = verified
-        .where((record) => record['problem'] == '规则拒绝连接')
+        .where(
+          (record) =>
+              record['problem'] == '规则拒绝连接' ||
+              record['problem'] == '规则拒绝 UDP 请求。',
+        )
         .length;
-    final summary = verified.isEmpty
-        ? '等待应用流量'
-        : forwarded == 0
-        ? rejected == verified.length
-              ? '已命中拒绝规则'
-              : '已命中规则，出口连接失败'
-        : '已观察到规则命中';
+    final summary = switch (verified.length) {
+      0 => records.isEmpty ? '等待应用流量' : '尚未确认规则命中',
+      _ when forwarded > 0 => '已观察到规则命中',
+      final total when closed == total => '已命中规则，连接已关闭',
+      final total when rejected + closed == total => '已命中拒绝规则',
+      _ => '已命中规则，出口连接失败',
+    };
     final addresses = (data['addresses'] as List? ?? const []).cast<Json>();
     final defaultAddress = addresses
         .where((address) => address['key'] == null)
@@ -100,7 +121,7 @@ class _RoutingFeedback extends StatelessWidget {
         else
           Tooltip(
             message:
-                '${verified.length} 条匹配 · $forwarded 条已转发 · $rejected 条规则拒绝。'
+                '${verified.length} 条匹配 · $forwarded 条已转发 · $rejected 条规则拒绝 · $closed 条正常关闭。'
                 '走 DIRECT（直连）时，即使已转发也可能显示本机 IP。',
             child: Text(summary, style: const TextStyle(color: gray)),
           ),

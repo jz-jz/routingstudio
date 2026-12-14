@@ -633,6 +633,7 @@ void Send(int id, string error, IEnumerable<string> importedRules = null, Deskto
             records = workspace.Connections.Where(record => !localTraffic.IsMachineTarget(record.Host, record.OriginalAddress))
                 .Select(record => new { id = record.Id.ToString("N"), time = record.Time.ToString("HH:mm:ss"), target = record.Target,
                 outlet = record.Outlet, problem = record.Problem, matchedRule = record.MatchedRule,
+                ruleMatched = record.RuleMatched, closedNormally = record.ClosedNormally,
                 host = record.Host, port = record.Port, process = record.Process, application = record.Application,
                 processAncestors = record.ProcessAncestors, certificatePending = record.CertificatePending })
         }
