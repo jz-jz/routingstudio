@@ -920,6 +920,140 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets('unfinished matching is not evidence of a route decision', (
+    tester,
+  ) async {
+    final state = sample('running')
+      ..['records'] = [
+        {
+          'time': '12:00:00',
+          'target': 'early.example:443',
+          'outlet': '未选定出口',
+          'matchedRule': '尚未完成规则匹配',
+          'problem': '目标域名解析失败',
+        },
+        {
+          'time': '12:00:01',
+          'target': 'later.example:443',
+          'outlet': '未选定出口',
+          'matchedRule': '等待匹配',
+          'ruleMatched': false,
+          'problem': '目标域名解析失败',
+        },
+      ];
+    await show(tester, state);
+    expect(find.text('尚未确认规则命中'), findsOneWidget);
+    expect(find.text('已命中规则，出口连接失败'), findsNothing);
+    await tester.tap(find.text('检查规则生效'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('2 条拦截或失败'), findsOneWidget);
+    expect(find.text('命中：等待匹配'), findsNothing);
+  });
+
+  testWidgets('fallback rejection and unsupported UDP are not rule rejection', (
+    tester,
+  ) async {
+    final state = sample('running');
+    for (final (rule, problem, expected) in [
+      ('未匹配规则，拒绝连接', '规则拒绝连接', '尚未确认规则命中'),
+      ('无法确认来源进程，进程规则要求拒绝', '规则拒绝连接', '尚未确认规则命中'),
+      ('Match', '规则拒绝 UDP 请求。', '已命中拒绝规则'),
+      ('Match', '所选代理出口不支持 UDP，已拒绝请求。', '已命中规则，出口连接失败'),
+    ]) {
+      state['records'] = [
+        {'matchedRule': rule, 'problem': problem},
+      ];
+      await show(tester, state);
+      expect(find.text(expected), findsOneWidget);
+    }
+  });
+
+  testWidgets('normal closes stay visible but are not failures or forwards', (
+    tester,
+  ) async {
+    final closed = <String, dynamic>{
+      'time': '12:00:00',
+      'target': 'closed.example:443',
+      'outlet': 'DIRECT',
+      'matchedRule': 'Match',
+      'ruleMatched': true,
+      'problem': '来源应用已关闭连接',
+      'closedNormally': true,
+    };
+    final state = sample('running')..['records'] = [closed];
+    await show(tester, state);
+    expect(find.text('已命中规则，连接已关闭'), findsOneWidget);
+    expect(find.text('已命中规则，出口连接失败'), findsNothing);
+    state['records'] = [
+      closed,
+      {
+        ...closed,
+        'target': 'timeout.example:443',
+        'problem': '出口连接超时',
+        'closedNormally': false,
+      },
+    ];
+    await show(tester, state);
+    expect(find.text('已命中规则，出口连接失败'), findsOneWidget);
+    await tester.tap(find.text('检查规则生效'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('1 条拦截或失败'), findsOneWidget);
+    expect(find.text('closed.example:443'), findsOneWidget);
+    expect(find.text('命中：默认规则'), findsNWidgets(2));
+    expect(find.text('已转发'), findsNothing);
+    await tester.tap(find.text('仅拦截/失败'));
+    await tester.pumpAndSettle();
+    expect(find.text('closed.example:443'), findsNothing);
+    expect(find.text('timeout.example:443'), findsOneWidget);
+  });
+
+  testWidgets('legacy host close reasons respect explicit negative flags', (
+    tester,
+  ) async {
+    const legacy = {
+      'time': '12:00:00',
+      'outlet': 'DIRECT',
+      'matchedRule': 'Match',
+    };
+    final state = sample('running')
+      ..['records'] = [
+        for (final problem in [
+          '来源应用已关闭连接 [client_read_eof]',
+          '来源应用已断开，无法回传数据 [client_write_reset]',
+          '来源侧 TCP 连接已重置 [client_read_reset]',
+          '代理停止，连接已关闭',
+        ])
+          {...legacy, 'target': 'closed.example:443', 'problem': problem},
+      ];
+    await show(tester, state);
+    expect(find.text('已命中规则，连接已关闭'), findsOneWidget);
+    state['records'] = [
+      ...(state['records'] as List),
+      {
+        ...legacy,
+        'target': 'explicit.example:443',
+        'problem': '来源应用已关闭连接',
+        'closedNormally': false,
+      },
+      {...legacy, 'target': 'cancel.example:443', 'problem': '连接超时或已取消'},
+      {
+        ...legacy,
+        'target': 'upstream.example:443',
+        'problem': '上游重置连接 [upstream_read_reset]',
+      },
+    ];
+    await show(tester, state);
+    await tester.tap(find.text('检查规则生效'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('3 条拦截或失败'), findsOneWidget);
+    await tester.tap(find.text('仅拦截/失败'));
+    await tester.pumpAndSettle();
+    expect(find.text('closed.example:443'), findsNothing);
+    expect(find.text('explicit.example:443'), findsOneWidget);
+    expect(find.text('cancel.example:443'), findsOneWidget);
+    expect(find.text('upstream.example:443'), findsOneWidget);
+  });
+
   testWidgets('rule feedback distinguishes waiting, matches and old sessions', (
     tester,
   ) async {

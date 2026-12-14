@@ -44,6 +44,15 @@ internal static class NativeProxyListenerTest
             !ProxyEngine.IsNormalClientCloseProblem("Windows 已中止 TCP 连接 [client_read_aborted]") &&
             !ProxyEngine.IsNormalClientCloseProblem("上游重置连接 [upstream_read_reset]"),
             "current and legacy client close wording stay out of warnings");
+        foreach (string reason in new[] { "未匹配规则，拒绝连接", "无法确认来源进程，进程规则要求拒绝" })
+            Check(!new ConnectionRecord("example.test:443", "REJECT", "规则拒绝连接", reason, "tcp").RuleMatched,
+                "核心兜底拒绝不是命中规则");
+        var stopped = new ConnectionRecord("example.test:443", "未选定出口", "连接超时或已取消", null, "tcp", stopping: true);
+        var closed = new ConnectionRecord("example.test:443", "DIRECT", "来源应用已关闭连接", "Match", "tcp");
+        var timeout = new ConnectionRecord("example.test:443", "DIRECT", "连接超时或已取消", "Match", "tcp");
+        Check(stopped.ClosedNormally && !stopped.RuleMatched && stopped.MatchedRule == "尚未完成规则匹配" &&
+            stopped.Problem == "代理停止，连接已关闭" && closed.ClosedNormally && closed.RuleMatched &&
+            !timeout.ClosedNormally && timeout.RuleMatched, "关闭原因与规则命中应独立记录，真实超时不能被过滤");
         Check(NativeProxyListener.FailureCode(new IOException("本机中止",
             new SocketException((int)SocketError.ConnectionAborted))) == "transport_aborted" &&
             NativeProxyListener.FailureCode(new SocketException((int)SocketError.ConnectionReset)) == "transport_reset",

@@ -19,6 +19,8 @@ internal sealed class ConnectionRecord
     internal readonly string Outlet;
     internal readonly string Problem;
     internal readonly string MatchedRule;
+    internal readonly bool RuleMatched;
+    internal readonly bool ClosedNormally;
     internal readonly string Network;
     internal readonly string Host;
     internal readonly string OriginalAddress;
@@ -29,9 +31,15 @@ internal sealed class ConnectionRecord
     internal bool CertificatePending;
 
     internal ConnectionRecord(string target, string outlet, string problem, string matchedRule, string network,
-        ProxyRequest request = null, string application = null)
+        ProxyRequest request = null, string application = null, bool stopping = false)
     {
-        Target = target; Outlet = outlet; Problem = problem; MatchedRule = matchedRule; Network = network;
+        Target = target; Outlet = outlet; Network = network;
+        bool normalShutdown = ProxyEngine.IsNormalShutdownProblem(problem, stopping);
+        ClosedNormally = normalShutdown || ProxyEngine.IsNormalClientCloseProblem(problem);
+        Problem = normalShutdown ? "代理停止，连接已关闭" : problem;
+        // 核心在没有匹配规则时也会给出拒绝原因；它不是命中的规则。
+        RuleMatched = matchedRule is not (null or "" or "未匹配规则，拒绝连接" or "无法确认来源进程，进程规则要求拒绝");
+        MatchedRule = matchedRule ?? "尚未完成规则匹配";
         Host = request?.Host; Port = request?.Port ?? 0; Process = request?.Process;
         Id = request?.FlowId ?? Guid.Empty;
         OriginalAddress = request?.OriginalAddress?.ToString();
@@ -658,29 +666,18 @@ internal sealed class ProxyEngine : IDisposable
     private void Record(ProxyRequest request, NativeRouteDecision decision, string problem, string network,
         UniVpnOutletUnavailableException unavailable = null)
     {
-        bool normalShutdown = IsNormalShutdownProblem(problem, IsStopping);
-        if (IsNormalClientCloseProblem(problem) || normalShutdown)
-        {
-            // 正常关闭只进连接记录；停止代理导致的取消也不产生运行日志告警。
-            events.Enqueue(new ConnectionRecord(
-                (request.Host.Contains(':') ? "[" + request.Host + "]" : request.Host) + ":" + request.Port,
-                decision == null ? "未选定出口" : decision.Policy == decision.Outlet
-                    ? decision.Outlet : decision.Policy + "[" + decision.Outlet + "]",
-                normalShutdown ? "代理停止，连接已关闭" : problem,
-                decision?.MatchedRule ?? "尚未完成规则匹配", network, request, decision?.Application));
-            if (Interlocked.Increment(ref eventCount) > 256 && events.TryDequeue(out _)) Interlocked.Decrement(ref eventCount);
-            return;
-        }
         string target = (request.Host.Contains(':') ? "[" + request.Host + "]" : request.Host) + ":" + request.Port;
         string outlet = decision == null ? "未选定出口" : decision.Policy == decision.Outlet
             ? decision.Outlet : decision.Policy + "[" + decision.Outlet + "]";
-        string rule = decision?.MatchedRule ?? "尚未完成规则匹配";
-        events.Enqueue(new ConnectionRecord(target, outlet, problem, rule, network, request, decision?.Application)
-            { CertificatePending = unavailable?.CertificatePending == true });
+        var record = new ConnectionRecord(target, outlet, problem, decision?.MatchedRule, network, request,
+            decision?.Application, IsStopping) { CertificatePending = unavailable?.CertificatePending == true };
+        events.Enqueue(record);
         if (Interlocked.Increment(ref eventCount) > 256 && events.TryDequeue(out _)) Interlocked.Decrement(ref eventCount);
+        // 正常关闭只进连接记录，不产生运行日志告警。
+        if (record.ClosedNormally) return;
         if (unavailable == null)
             AddLog(problem == null ? "info" : "warning", network + " " + target + " → " + outlet + " · " +
-            (problem ?? "已建立出口") + " · " + rule + " · 来源 " + (request.Process ?? "未识别") +
+            (problem ?? "已建立出口") + " · " + record.MatchedRule + " · 来源 " + (request.Process ?? "未识别") +
             (decision?.Application is { } application ? " · 应用 " + application : ""),
             request, decision?.Application);
         else
