@@ -64,7 +64,7 @@ internal sealed partial class DesktopUpdate : IAsyncDisposable
     private async Task RecheckRecoveryCoreAsync(CancellationToken token)
     {
         string error = State.error;
-        State = State with { status = "checking", error = null };
+        State = State with { status = "checking", error = null, ready = false };
         try
         {
             RuntimeLayout.VerifyCurrentDirectory(application, runtimeDirectory);
@@ -88,10 +88,6 @@ internal sealed partial class DesktopUpdate : IAsyncDisposable
             recoveryBlocked = true;
             State = State with { status = "error", automatic = false, error = error };
         }
-        finally
-        {
-            State = State with { ready = !recoveryBlocked && prepared != null };
-        }
     }
 
     internal void Check(bool download = false)
@@ -106,46 +102,54 @@ internal sealed partial class DesktopUpdate : IAsyncDisposable
     internal void Prepare() => Check(true);
     internal void Cancel() => cancellation?.Cancel();
 
-    private async Task CheckAsync(bool download, CancellationToken token)
+    private async Task<DesktopUpdatePlan> CheckAsync(bool download, CancellationToken token, bool installing = false)
     {
         string stage = null;
         try
         {
-            State = State with { status = "checking", error = null, bytes = 0, total = 0 };
+            State = State with { status = installing ? "applying" : "checking", error = null,
+                bytes = 0, total = 0, ready = false };
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
-            deadline.CancelAfter(TimeSpan.FromMinutes(10));
+            deadline.CancelAfter(installing ? TimeSpan.FromSeconds(20) : TimeSpan.FromMinutes(10));
             using var client = CreateClient();
             byte[] json = await Read(client, new Uri("https://api.github.com/repos/" + Repository + "/releases/latest"),
                 1024 * 1024, deadline.Token);
             var release = ReadRelease(json, current);
             if (release == null)
             {
-                State = State with { status = "current", latestVersion = null, ready = prepared != null };
-                return;
+                stage = prepared;
+                prepared = null;
+                State = State with { status = "current", latestVersion = null };
+                return null;
             }
             string releaseVersion = release.Version.ToString(3);
+            // 缓存只节省下载；复用和热更新前都必须重新核对正式发行版及其校验附件。
+            string expected = null;
+            if (prepared != null || download)
+            {
+                byte[] checksum = await Read(client, release.Checksum, 4096, deadline.Token);
+                expected = ReadChecksum(checksum, release);
+                deadline.Token.ThrowIfCancellationRequested();
+            }
             if (prepared != null)
             {
                 var existing = UpdateFiles.ReadPlan(prepared);
-                if (existing.Version == releaseVersion)
+                if (MatchesPrepared(existing, release, expected))
                 {
-                    State = State with { status = "ready", latestVersion = releaseVersion, ready = true,
-                        bytes = release.Size, total = release.Size };
-                    return;
+                    if (!installing)
+                        State = State with { status = "ready", latestVersion = releaseVersion, ready = true,
+                            bytes = release.Size, total = release.Size };
+                    return existing;
                 }
                 string stale = prepared;
                 prepared = null;
                 await Task.Run(() => UpdateFiles.Recycle(stale));
             }
             State = State with { status = "available", latestVersion = releaseVersion, total = release.Size, ready = false };
-            if (!download) return;
+            if (!download) return null;
             stage = UpdateFiles.NewStage(application);
             string msi = Path.Combine(stage, release.Name);
             State = State with { status = "downloading", ready = false };
-            byte[] checksum = await Read(client, release.Checksum, 4096, deadline.Token);
-            string expected = ReadChecksum(checksum, release.Name);
-            if (release.Digest != null && release.Digest != "sha256:" + expected)
-                throw new InvalidDataException("发行包的校验信息不一致。");
             await Download(client, release.Download, msi, release.Size,
                 count => State = State with { bytes = count }, deadline.Token);
             deadline.Token.ThrowIfCancellationRequested();
@@ -164,10 +168,13 @@ internal sealed partial class DesktopUpdate : IAsyncDisposable
             prepared = stage;
             stage = null;
             State = State with { status = "ready", ready = true, bytes = release.Size };
+            return plan;
         }
         catch (OperationCanceledException)
         {
-            State = State with { status = "idle", error = "更新操作已取消，当前版本未变更。", ready = prepared != null };
+            State = token.IsCancellationRequested
+                ? State with { status = "idle", error = "更新操作已取消，当前版本未变更。", ready = false }
+                : State with { status = "error", error = "更新核验超时，当前版本未变更。请重新检查更新。", ready = false };
         }
         catch (InvalidDataException)
         {
@@ -182,7 +189,7 @@ internal sealed partial class DesktopUpdate : IAsyncDisposable
             or JsonException or FormatException or Win32Exception or InvalidOperationException or ArgumentException or KeyNotFoundException)
         {
             State = State with { status = "error", error = "更新未完成，当前版本未变更。请检查网络、磁盘空间和目录权限后重试。",
-                ready = prepared != null };
+                ready = false };
         }
         finally
         {
@@ -193,7 +200,12 @@ internal sealed partial class DesktopUpdate : IAsyncDisposable
                 { State = State with { error = "更新暂存未能回收，已保留供下次安全清理。" }; }
             }
         }
+        return null;
     }
+
+    internal static bool MatchesPrepared(DesktopUpdatePlan plan, Release release, string expected) =>
+        release != null && plan.Phase == "prepared" && plan.Version == release.Version.ToString(3) &&
+        plan.Package == release.Name && plan.PackageSize == release.Size && plan.PackageHash == expected;
 
     internal static bool HelperAcknowledged(DesktopUpdatePlan plan, string stage, string nonce, int pid, long started) =>
         plan.Stage == stage && plan.Nonce == nonce && plan.Phase == "armed" &&
@@ -688,6 +700,14 @@ internal sealed partial class DesktopUpdate : IAsyncDisposable
         if (digest != null && !Regex.IsMatch(digest, @"\Asha256:[a-f0-9]{64}\z"))
             throw new InvalidDataException("发行摘要格式无效。");
         return new(version, name, size, Asset(package, name), Asset(checksum, name + ".sha256"), digest);
+    }
+
+    internal static string ReadChecksum(byte[] bytes, Release release)
+    {
+        string expected = ReadChecksum(bytes, release.Name);
+        if (release.Digest != null && release.Digest != "sha256:" + expected)
+            throw new InvalidDataException("发行包的校验信息不一致。");
+        return expected;
     }
 
     internal static string ReadChecksum(byte[] bytes, string name)

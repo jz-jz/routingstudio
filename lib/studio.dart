@@ -970,6 +970,7 @@ class _StudioState extends State<Studio> {
         .where(
           (item) =>
               item['problem'] != null &&
+              !_closedNormally(item) &&
               item['certificatePending'] != true &&
               (item['problem'] as String?)?.startsWith('UniVPN 账号未认证') != true,
         )
@@ -1138,12 +1139,15 @@ class _StudioState extends State<Studio> {
               padding: const EdgeInsets.fromLTRB(14, 8, 12, 8),
               child: Row(
                 children: [
-                  _TileIcon(
-                    item['problem'] == null
-                        ? Icons.check_rounded
-                        : Icons.error_outline_rounded,
-                    tint: item['problem'] == null ? green : caution,
-                  ),
+                  if (_closedNormally(item))
+                    const _TileIcon(Icons.link_off_rounded, tint: gray)
+                  else
+                    _TileIcon(
+                      item['problem'] == null
+                          ? Icons.check_rounded
+                          : Icons.error_outline_rounded,
+                      tint: item['problem'] == null ? green : caution,
+                    ),
                   const SizedBox(width: 12),
                   Expanded(
                     child: Column(
@@ -1167,7 +1171,11 @@ class _StudioState extends State<Studio> {
                             style: const TextStyle(color: gray, fontSize: 12),
                           ),
                         Text(
-                          '命中：${_matchedRuleLabel(item['matchedRule'] as String?)}',
+                          _ruleMatched(item)
+                              ? '命中：${_matchedRuleLabel(item['matchedRule'] as String?)}'
+                              : _matchedRuleLabel(
+                                  item['matchedRule'] as String?,
+                                ),
                           maxLines: 2,
                           overflow: TextOverflow.ellipsis,
                           style: const TextStyle(color: ink, fontSize: 12),
@@ -1215,7 +1223,8 @@ class _StudioState extends State<Studio> {
                             ? '待认证'
                             : item['problem'] as String? ?? '已转发',
                         warning:
-                            item['problem'] != null ||
+                            (item['problem'] != null &&
+                                !_closedNormally(item)) ||
                             item['certificatePending'] == true,
                       ),
                     ),
