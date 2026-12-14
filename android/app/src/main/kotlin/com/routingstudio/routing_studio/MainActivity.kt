@@ -433,9 +433,20 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    // 仅在落盘成功后调用。重载超时并不代表写入失败，也不能确认新配置已经生效。
+    private fun finishProfileSave(result: MethodChannel.Result, value: Any?) {
+        fun unconfirmed() = result.error("reload_unavailable", "配置已保存，暂时无法确认是否已应用。", null)
+        if (state == VpnStatus.STOPPED.wire) return result.success(value)
+        if (state != VpnStatus.CONNECTED.wire) return unconfirmed()
+        val active = observation ?: return unconfirmed()
+        val confirmation = object : MethodChannel.Result by result {
+            override fun error(errorCode: String, errorMessage: String?, errorDetails: Any?) = unconfirmed()
+        }
+        active.command("reloadProfile", Bundle(), null, confirmation) { value }
+    }
+
     private fun readOrWriteRule(result: MethodChannel.Result, reload: Boolean = false, action: () -> Any?) {
-        if (pendingRule != null || pendingConsent != null || pendingImport != null ||
-            state in listOf(checking, statusUnavailable, VpnStatus.STARTING.wire, VpnStatus.STOPPING.wire)) {
+        if (pendingRule != null || pendingConsent != null || pendingImport != null || !canEditProfile()) {
             result.error("busy", null, null)
             return
         }
@@ -459,11 +470,8 @@ class MainActivity : FlutterActivity() {
                     pendingRule = null
                     val (value, error) = response
                     if (error != null) result.error(error, null, null)
-                    else if (reload && state == VpnStatus.CONNECTED.wire) {
-                        val active = observation
-                        if (active == null) result.error("reload_unavailable", "规则已保存，当前无法确认已应用。", null)
-                        else active.command("reloadProfile", Bundle(), null, result) { value }
-                    } else result.success(value)
+                    else if (reload) finishProfileSave(result, value)
+                    else result.success(value)
                 }
             }
         }
@@ -547,11 +555,7 @@ class MainActivity : FlutterActivity() {
                 if (pendingImport === result) {
                     pendingImport = null
                     if (!saved) result.error("profile_storage_failed", null, null)
-                    else if (state == VpnStatus.CONNECTED.wire) {
-                        val active = observation
-                        if (active == null) result.error("reload_unavailable", "配置已保存，当前无法确认已应用。", null)
-                        else active.command("reloadProfile", Bundle(), null, result) { true }
-                    } else result.success(true)
+                    else finishProfileSave(result, true)
                 }
             }
         }
