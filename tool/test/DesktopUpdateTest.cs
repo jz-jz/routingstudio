@@ -43,30 +43,7 @@ internal static class DesktopUpdateTest
             Check(!DesktopUpdate.AllowedDownloadUri(new Uri(url)), "拒绝非受信任下载地址");
         Check(DesktopUpdate.AllowedDownloadUri(new Uri("https://release-assets.githubusercontent.com/a?token=x")), "允许官方发行资产重定向");
 
-        string name = "RoutingStudio-3.7.0-Windows-x64.msi";
-        string hash = new string('a', 64);
-        Check(DesktopUpdate.ReadChecksum(Encoding.UTF8.GetBytes(hash + "  " + name + "\r\n"), name) == hash, "读取精确附件校验");
-        Reject(() => DesktopUpdate.ReadChecksum(Encoding.UTF8.GetBytes(hash + "  other.msi\n"), name), "拒绝校验文件名错配");
-        Reject(() => DesktopUpdate.ReadChecksum(Encoding.UTF8.GetBytes(hash + "  " + name + "\nextra"), name), "拒绝多行校验注入");
-
-        byte[] Metadata(string tag = "v3.7.0", string download = null, bool draft = false, bool duplicate = false, long size = 1234)
-        {
-            string prefix = "https://github.com/jz-jz/routingstudio/releases/download/v3.7.0/";
-            var asset = new { name, state = "uploaded", size, browser_download_url = download ?? prefix + name, digest = "sha256:" + hash };
-            var checksum = new { name = name + ".sha256", state = "uploaded", size = 120L,
-                browser_download_url = prefix + name + ".sha256", digest = (string)null };
-            return JsonSerializer.SerializeToUtf8Bytes(new { tag_name = tag, draft, prerelease = false,
-                assets = duplicate ? new object[] { asset, asset, checksum } : new object[] { asset, checksum } });
-        }
-        var release = DesktopUpdate.ReadRelease(Metadata(), new Version(3, 6, 0));
-        Check(release?.Version == new Version(3, 7, 0) && release.Name == name, "接受固定仓库的正式更新");
-        Check(DesktopUpdate.ReadRelease(Metadata(), new Version(3, 7, 0)) == null, "相同版本不覆盖");
-        Check(DesktopUpdate.ReadRelease(Metadata(), new Version(3, 8, 0)) == null, "旧发行版不能降级");
-        Reject(() => DesktopUpdate.ReadRelease(Metadata(draft: true), new Version(3, 6, 0)), "拒绝草稿更新");
-        Reject(() => DesktopUpdate.ReadRelease(Metadata(duplicate: true), new Version(3, 6, 0)), "拒绝同名重复资产");
-        Reject(() => DesktopUpdate.ReadRelease(Metadata(size: 536870913), new Version(3, 6, 0)), "拒绝超大资产");
-        Reject(() => DesktopUpdate.ReadRelease(Metadata(download: "https://example.com/" + name), new Version(3, 6, 0)), "拒绝外部附件");
-        Reject(() => DesktopUpdate.ReadRelease(Metadata(tag: null), new Version(3, 6, 0)), "拒绝缺失发行标签");
+        VerifyReleaseMetadata(Check, Reject);
         using (var current = System.Diagnostics.Process.GetCurrentProcess())
         {
             long started = current.StartTime.ToUniversalTime().Ticks;
@@ -91,6 +68,54 @@ internal static class DesktopUpdateTest
         Check(!StartupRegistration.IsOwned(1, "\"C:\\Apps\\RoutingStudio.exe\""), "不覆盖非字符串启动值");
         Check(StartupRegistration.ForApplication(AppContext.BaseDirectory) != null, "独立桥接和缺失主 EXE 时仍能解析所属启动项");
         return count;
+    }
+
+    internal static void VerifyReleaseMetadata(Action<bool, string> Check, Action<Action, string> Reject)
+    {
+        string name = "RoutingStudio-3.7.0-Windows-x64.msi";
+        string hash = new string('a', 64);
+        Check(DesktopUpdate.ReadChecksum(Encoding.UTF8.GetBytes(hash + "  " + name + "\r\n"), name) == hash, "读取精确附件校验");
+        Reject(() => DesktopUpdate.ReadChecksum(Encoding.UTF8.GetBytes(hash + "  other.msi\n"), name), "拒绝校验文件名错配");
+        Reject(() => DesktopUpdate.ReadChecksum(Encoding.UTF8.GetBytes(hash + "  " + name + "\nextra"), name), "拒绝多行校验注入");
+
+        byte[] Metadata(string tag = "v3.7.0", string download = null, bool draft = false, bool duplicate = false,
+            long size = 1234, bool missingChecksum = false, bool missingPackage = false)
+        {
+            string prefix = "https://github.com/jz-jz/routingstudio/releases/download/v3.7.0/";
+            var asset = new { name, state = "uploaded", size, browser_download_url = download ?? prefix + name, digest = "sha256:" + hash };
+            var checksum = new { name = name + ".sha256", state = "uploaded", size = 120L,
+                browser_download_url = prefix + name + ".sha256", digest = (string)null };
+            return JsonSerializer.SerializeToUtf8Bytes(new { tag_name = tag, draft, prerelease = false,
+                assets = missingPackage ? new object[] { checksum } : missingChecksum ? new object[] { asset } :
+                    duplicate ? new object[] { asset, asset, checksum } : new object[] { asset, checksum } });
+        }
+        var release = DesktopUpdate.ReadRelease(Metadata(), new Version(3, 6, 0));
+        Check(release?.Version == new Version(3, 7, 0) && release.Name == name, "接受固定仓库的正式更新");
+        Check(DesktopUpdate.ReadRelease(Metadata(), new Version(3, 7, 0)) == null, "相同版本不覆盖");
+        Check(DesktopUpdate.ReadRelease(Metadata(), new Version(3, 8, 0)) == null, "旧发行版不能降级");
+        Reject(() => DesktopUpdate.ReadRelease(Metadata(draft: true), new Version(3, 6, 0)), "拒绝草稿更新");
+        Reject(() => DesktopUpdate.ReadRelease(Metadata(missingPackage: true), new Version(3, 6, 0)), "拒绝安装包已撤回的发行版");
+        Reject(() => DesktopUpdate.ReadRelease(Metadata(missingChecksum: true), new Version(3, 6, 0)), "拒绝校验附件已撤回的发行版");
+        Reject(() => DesktopUpdate.ReadRelease(Metadata(duplicate: true), new Version(3, 6, 0)), "拒绝同名重复资产");
+        Reject(() => DesktopUpdate.ReadRelease(Metadata(size: 536870913), new Version(3, 6, 0)), "拒绝超大资产");
+        Reject(() => DesktopUpdate.ReadRelease(Metadata(download: "https://example.com/" + name), new Version(3, 6, 0)), "拒绝外部附件");
+        Reject(() => DesktopUpdate.ReadRelease(Metadata(tag: null), new Version(3, 6, 0)), "拒绝缺失发行标签");
+        var cached = new DesktopUpdatePlan { Phase = "prepared", Version = "3.7.0", Package = name,
+            PackageHash = hash, PackageSize = 1234 };
+        byte[] checksum = Encoding.UTF8.GetBytes(hash + "  " + name + "\n");
+        string expected = DesktopUpdate.ReadChecksum(checksum, release);
+        Check(DesktopUpdate.MatchesPrepared(cached, release, expected), "最新正式版与缓存完全一致时复用");
+        Check(!DesktopUpdate.MatchesPrepared(cached, null, expected), "新版本撤回后缓存不再可安装");
+        Check(!DesktopUpdate.MatchesPrepared(cached, release with { Size = 1235 }, expected), "同版本大小变化使缓存失效");
+        Check(!DesktopUpdate.MatchesPrepared(cached, release with { Name = "other.msi" }, expected), "不同资产不复用");
+        Check(!DesktopUpdate.MatchesPrepared(cached, release with { Version = new Version(3, 7, 1) }, expected), "不同版本不复用");
+        byte[] changed = Encoding.UTF8.GetBytes(new string('b', 64) + "  " + name + "\n");
+        Reject(() => DesktopUpdate.ReadChecksum(changed, release), "附件与发行摘要冲突时拒绝更新");
+        var noDigest = release with { Digest = null };
+        Check(!DesktopUpdate.MatchesPrepared(cached, noDigest, DesktopUpdate.ReadChecksum(changed, noDigest)),
+            "即使发行摘要缺失，同名同大小的附件换包也使缓存失效");
+        cached.Phase = "armed";
+        Check(!DesktopUpdate.MatchesPrepared(cached, release, expected), "恢复事务不能当作待安装缓存");
     }
 
     private static void VerifyPortableMoveSharing(Action<bool, string> check)
