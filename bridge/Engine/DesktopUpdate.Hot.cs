@@ -58,8 +58,8 @@ internal sealed partial class DesktopUpdate
         bool committed = false, destinationCreated = false;
         try
         {
-            State = State with { status = "applying", error = null };
-            var plan = UpdateFiles.ReadPlan(prepared);
+            var plan = await CheckAsync(download: false, cancellation, installing: true);
+            if (plan == null) return;
             destination = Path.Combine(application, ".runtime", "versions", plan.Version + "-" + plan.Nonce[..16]);
             await Task.Run(() =>
             {
