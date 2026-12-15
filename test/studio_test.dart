@@ -111,6 +111,44 @@ void main() {
     await tester.pumpAndSettle();
   }
 
+  testWidgets('rejected capture settings keep the confirmed choices', (
+    tester,
+  ) async {
+    final commands = <Json>[];
+    await show(
+      tester,
+      {
+        'capture': {'mode': 'tun'},
+      },
+      page: 3,
+      size: const Size(480, 800),
+      command: (name, [parameters = const {}]) async {
+        commands.add({'command': name, ...parameters});
+        return '无法保存工作区设置。';
+      },
+    );
+
+    for (final (key, choice, original) in [
+      ('capture-mode-tun', '仅本地入口 · 高级', '系统分流 · TUN'),
+      ('ipv6-null', '启用 IPv6', '跟随导入配置'),
+    ]) {
+      final field = find.byKey(ValueKey(key));
+      await tester.ensureVisible(field);
+      await tester.tap(field);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text(choice).last);
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(field);
+      expect(find.text(original).hitTestable(), findsOneWidget);
+      expect(find.text('无法保存工作区设置。'), findsOneWidget);
+    }
+    expect(commands, [
+      {'command': 'setCaptureMode', 'value': 'manual'},
+      {'command': 'setIpv6Enabled', 'enabled': true},
+    ]);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets(
     'IPv6 override exposes imported setting and sends an explicit choice',
     (tester) async {
@@ -968,6 +1006,69 @@ void main() {
     }
   });
 
+  testWidgets('route feedback separates UniVPN prerequisites from failures', (
+    tester,
+  ) async {
+    const pending = {
+      'matchedRule': 'Match',
+      'certificatePending': true,
+      'problem': '证书待确认，本次未发起认证',
+    };
+    const unauthenticated = {
+      'matchedRule': 'Match',
+      'problem': 'UniVPN 账号未认证，本次未发起连接',
+    };
+    const timeout = {'matchedRule': 'Match', 'problem': '出口连接超时'};
+    final state = sample('running');
+    for (final (records, expected) in [
+      ([pending], '已命中规则，证书待确认'),
+      ([unauthenticated], '已命中规则，UniVPN 待认证'),
+      ([pending, unauthenticated, timeout], '已命中规则，出口连接失败'),
+    ]) {
+      state['records'] = records;
+      await show(tester, state);
+      expect(find.text(expected), findsOneWidget);
+    }
+    final details = tester.widget<Tooltip>(
+      find.ancestor(
+        of: find.text('已命中规则，出口连接失败'),
+        matching: find.byType(Tooltip),
+      ),
+    );
+    expect(details.message, contains('1 条证书待确认'));
+    expect(details.message, contains('1 条待认证'));
+    expect(details.message, contains('1 条出口失败'));
+  });
+
+  testWidgets('connection search accepts displayed and original rule names', (
+    tester,
+  ) async {
+    final state = sample('running')
+      ..['records'] = [
+        for (final (name, rule) in [
+          ('default', 'Match'),
+          ('domain', 'DomainSuffix(example.com)'),
+        ])
+          {
+            'time': '12:00:00',
+            'target': '$name.example.com:443',
+            'outlet': 'DIRECT',
+            'matchedRule': rule,
+          },
+      ];
+    await show(tester, state, page: 2);
+    for (final query in ['默认规则', '域名后缀', 'DomainSuffix(example.com)']) {
+      await tester.enterText(
+        find.byKey(const ValueKey('connection-search')),
+        query,
+      );
+      await tester.pumpAndSettle();
+      final name = query == '默认规则' ? 'default' : 'domain';
+      expect(find.text('$name.example.com:443'), findsOneWidget);
+      expect(find.text('已转发'), findsOneWidget);
+    }
+  });
+
   testWidgets('normal closes stay visible but are not failures or forwards', (
     tester,
   ) async {
@@ -1350,6 +1451,41 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text(state['rulesRestoreIssue'] as String), findsOneWidget);
     expect(find.text('规则待恢复'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('rule recovery remains visible with Clash and no custom rules', (
+    tester,
+  ) async {
+    final state = sample('ready')
+      ..['canStart'] = false
+      ..['rules'] = <Json>[]
+      ..['rulesRestoreIssue'] = '未能恢复上次保存的规则。'
+      ..['profile'] = 'fixture-clash.yaml'
+      ..['clash'] = {'ruleCount': 2};
+    await show(tester, state, readImportedRules: (_, _) async => []);
+    expect(
+      tester
+          .widget<SegmentedButton<bool>>(
+            find.byKey(const ValueKey('rule-source')),
+          )
+          .selected,
+      {true},
+    );
+    expect(find.text('重新打开规则'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('nav-1')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('恢复规则'));
+    await tester.pumpAndSettle();
+    expect(
+      tester
+          .widget<SegmentedButton<bool>>(
+            find.byKey(const ValueKey('rule-source')),
+          )
+          .selected,
+      {false},
+    );
+    expect(find.text('重新打开规则'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 

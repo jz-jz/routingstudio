@@ -27,6 +27,7 @@ internal static class DesktopLifecycleTest
             VerifyQuickRules(context, deadline.Token);
             VerifyStartupCancellation(context, deadline.Token);
             VerifyUnpublishedPacketCancellation(context, deadline.Token);
+            VerifyUniVpnPublicationGate(context, deadline.Token);
             VerifyFreshRecovery(context, deadline.Token);
             VerifyRecoveryKeepsMessageLoopResponsive(context, deadline.Token);
             VerifyRepeatedStartStop(context, deadline.Token);
@@ -191,6 +192,60 @@ internal static class DesktopLifecycleTest
         {
             captureStop.Cancel();
             Pump(context, session.DisposeAsync().AsTask(), cancellation);
+            Pump(context, accounts.DisposeAsync().AsTask(), cancellation);
+        }
+    }
+
+    private static void VerifyUniVpnPublicationGate(LoopContext context, CancellationToken cancellation)
+    {
+        using var engine = new ProxyEngine(new ProxyEndpoints(18080, 0, new Dictionary<string, int>()));
+        var accounts = new UniVpnCoordinator(openSession: (_, _, _, _) =>
+            throw new InvalidOperationException("发布等待和回滚不得发起认证"));
+        var request = new ProxyRequest("gateway-fixture.example", 443, null, 0);
+        var decision = new NativeRouteDecision("univpn", "unconfigured-fixture", "Match") { OutletType = "univpn" };
+
+        var pendingPublish = NewCapture(engine, accounts, []);
+        try
+        {
+            PrepareUniVpnGate(pendingPublish);
+            using var client = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
+            var cancelled = engine.UniVpnConnect(decision, request, client.Token);
+            var waiting = engine.UniVpnConnect(decision, request, cancellation);
+            Check(!cancelled.IsCompleted && !waiting.IsCompleted && !pendingPublish.Active,
+                "系统代理指向监听后，发布前的 UniVPN 请求仍等待，不提前查找账号");
+
+            client.Cancel();
+            try { Pump(context, cancelled, cancellation); }
+            catch (OperationCanceledException error) when (error.CancellationToken == client.Token) { }
+            Check(cancelled.IsCanceled && !waiting.IsCompleted, "单个连接取消不影响其他待发布连接");
+
+            // 仅释放真实发布闸门；空站点使请求在进入认证前明确失败，不需要 TUN 或网关。
+            Publication(pendingPublish).SetResult();
+            try { Pump(context, waiting, cancellation); }
+            catch (InvalidDataException error) when (error.Message == "所选 UniVPN 账号已不存在。") { }
+            Check(waiting.IsFaulted && waiting.Exception.InnerException is InvalidDataException,
+                "发布后原请求继续相同 UniVPN 出口，不回退直连");
+        }
+        finally
+        {
+            Pump(context, pendingPublish.DisposeAsync().AsTask(), cancellation);
+        }
+
+        var rollback = NewCapture(engine, accounts, []);
+        try
+        {
+            PrepareUniVpnGate(rollback);
+            var waiting = engine.UniVpnConnect(decision, request, cancellation);
+            var disposed = rollback.DisposeAsync().AsTask();
+            try { Pump(context, waiting, cancellation); }
+            catch (OperationCanceledException) when (!cancellation.IsCancellationRequested) { }
+            Pump(context, disposed, cancellation);
+            Check(waiting.IsCanceled && engine.UniVpnConnect == null && !accounts.HasSessions,
+                "发布失败或停止释放等待并撤销监听回调，不残留认证任务");
+        }
+        finally
+        {
+            Pump(context, rollback.DisposeAsync().AsTask(), cancellation);
             Pump(context, accounts.DisposeAsync().AsTask(), cancellation);
         }
     }
@@ -509,6 +564,10 @@ internal static class DesktopLifecycleTest
     [UnsafeAccessor(UnsafeAccessorKind.Constructor)]
     private static extern SystemCaptureSession NewCapture(ProxyEngine engine, UniVpnCoordinator accounts,
         UniVpnGateway[] gateways);
+    [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "PrepareUniVpnGate")]
+    private static extern void PrepareUniVpnGate(SystemCaptureSession session);
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "publication")]
+    private static extern ref TaskCompletionSource Publication(SystemCaptureSession session);
     [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "disposal")]
     private static extern ref Task Disposal(SystemCaptureSession capture);
     [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "DisposeCoreAsync")]

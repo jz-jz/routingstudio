@@ -17,7 +17,7 @@ class WindowTray {
 
   void Attach(HWND window);
   void Detach();
-  void SetRunning(bool running);
+  void SetRunning(std::optional<bool> running);
   void RestoreWindow();
   bool HandleMessage(UINT message, WPARAM wparam, LPARAM lparam);
 

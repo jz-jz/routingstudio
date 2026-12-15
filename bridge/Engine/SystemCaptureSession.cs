@@ -132,7 +132,7 @@ internal sealed class SystemCaptureSession : IAsyncDisposable
                         {
                             throw new CaptureStartupException(CaptureStartupStage.PhysicalCapture, failure);
                         }
-                    }, isOwnEgress: NativeEgress.MatchesOwnedOutbound)
+                    }, isOwnEgress: NativeEgress.MatchesOwnedOutbound, rawTcpAlive: session.outlets.HasLiveTcpFlow)
                     .ConfigureAwait(false);
             }
             catch (CaptureRollbackException error)
@@ -153,6 +153,8 @@ internal sealed class SystemCaptureSession : IAsyncDisposable
             if (!CaptureAlive()) throw new IOException("系统流量接入在启动完成前已中断。");
             stage = CaptureStartupStage.SystemProxy;
             progress?.Report(stage);
+            // Windows 可能在写入代理租约后立即发来 CONNECT；先登记等待发布的入口。
+            session.PrepareUniVpnGate();
             await Task.Run(() => guardian.Apply(engine.Endpoints.DefaultPort, cancellation, CaptureAlive), cancellation)
                 .ConfigureAwait(false);
             cancellation.ThrowIfCancellationRequested();
@@ -174,6 +176,8 @@ internal sealed class SystemCaptureSession : IAsyncDisposable
         }
     }
 
+    private void PrepareUniVpnGate() => engine.UniVpnConnect = ConnectUniVpnAsync;
+
     internal void Publish(CancellationToken cancellation)
     {
         lock (lifecycle)
@@ -181,7 +185,6 @@ internal sealed class SystemCaptureSession : IAsyncDisposable
             cancellation.ThrowIfCancellationRequested();
             if (disposal != null || Completion.IsCompleted || engine.HasExited)
                 throw new IOException("系统流量接入在发布前已结束。");
-            engine.UniVpnConnect = ConnectUniVpnAsync;
             active = true;
             publication.TrySetResult();
         }
@@ -300,6 +303,7 @@ internal sealed class SystemCaptureSession : IAsyncDisposable
 
     private async Task<Stream> ConnectUniVpnAsync(NativeRouteDecision decision, ProxyRequest request, CancellationToken cancellation)
     {
+        await publication.Task.WaitAsync(cancellation).ConfigureAwait(false);
         var (session, target) = await FindSessionAsync(decision, cancellation).ConfigureAwait(false);
         return await outlets.ConnectAsync(session, request.UniVpnDialHost,
             request.Port, target.Address4, cancellation).ConfigureAwait(false);
@@ -349,6 +353,7 @@ internal sealed class SystemCaptureSession : IAsyncDisposable
         lock (lifecycle)
         {
             active = false;
+            publication.TrySetCanceled();
             // 立即标记捕获取消，再让后台做清理，避免核心先停而捕获仍提交新流。
             capture?.BeginStop();
             return new ValueTask(disposal ??= Task.Run(DisposeCoreAsync));

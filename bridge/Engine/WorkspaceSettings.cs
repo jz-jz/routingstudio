@@ -155,6 +155,16 @@ namespace RoutingStudio
         }
         internal UniVpnGateway[] UniVpnGateways => data.UniVpnGateways ?? Array.Empty<UniVpnGateway>();
 
+        internal void SetUniVpnAutoScope(UniVpnGateway gateway, UniVpnCredentialScope scope)
+        {
+            int index = Array.IndexOf(UniVpnGateways, gateway);
+            if (index < 0) throw new InvalidDataException("UniVPN 站点已变化，请重新打开账号窗口。");
+            SettingsData updated = data.Copy();
+            updated.UniVpnGateways = UniVpnGateways.ToArray();
+            updated.UniVpnGateways[index] = gateway with { AutoScope = scope };
+            Save(updated);
+        }
+
         internal void SaveUniVpn(UniVpnGateway[] gateways, bool autoImport, bool preserveMissingUsername = true)
         {
             gateways = MergeUniVpn(gateways, preserveMissingUsername);
@@ -179,11 +189,16 @@ namespace RoutingStudio
                     gateways.Count(item => UniVpnCoordinator.NormalizeGatewayHost(item.Host) == host &&
                         item.Port == gateway.Port) == 1)
                     previous = sameSite[0];
+                string username = preserveMissingUsername && gateway.Username == null ? previous?.Username : gateway.Username;
+                string certificate = gateway.CertificateSha256 ?? previous?.CertificateSha256;
                 return gateway with
                 {
                     Host = previous?.Host ?? gateway.Host,
-                    Username = preserveMissingUsername && gateway.Username == null ? previous?.Username : gateway.Username,
-                    CertificateSha256 = gateway.CertificateSha256 ?? previous?.CertificateSha256,
+                    Username = username,
+                    CertificateSha256 = certificate,
+                    // 导入站点不授予自动认证权限；更换账号或网关信任后须重新授权。
+                    AutoScope = previous != null && previous.Username == username && previous.CertificateSha256 == certificate
+                        ? previous.AutoScope : null,
                     PolicyId = gateway.PolicyId ?? (previous == null ? null :
                         previous.PolicyId ?? Profile.UniVpnPolicyId(previous))
                 };

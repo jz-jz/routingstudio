@@ -57,6 +57,7 @@ internal static class NativeRoutingPlanTest
             await UdpRelayAsync(token);
             return;
         }
+        await ConnectionSnapshotAsync(token);
         await ValidateAsync(token);
         await UniVpnDomainAsync(token);
         await RunIpv4OnlyAsync(token);
@@ -71,6 +72,35 @@ internal static class NativeRoutingPlanTest
         await RunEngineAsync(token);
         await ObserverFaultAsync(token);
         Console.WriteLine("PASS: native plan, authenticated upstreams, reload, retired cancellation and observer failure.");
+    }
+
+    internal static async Task ConnectionSnapshotAsync(CancellationToken token)
+    {
+        using var engine = new ProxyEngine(Endpoints(1080));
+        var first = new ProxyRequest("first.invalid", 443, "old.exe", 0)
+            { FlowId = Guid.NewGuid(), ProcessAncestors = ["OLD.exe", "parent.exe"] };
+        var decision = new NativeRouteDecision("A", "node", "Match") { Application = "Old.exe" };
+        engine.ObserveRawPacket(first, decision, 1);
+        var before = (await engine.ReadConnectionsAsync(token)).Single();
+        var other = new NativeRouteDecision("DIRECT", "DIRECT", "Match");
+        for (int i = 1; i <= 200; i++)
+            engine.ObserveRawPacket(new ProxyRequest($"{i}.invalid", 443, "other.exe", 0)
+                { FlowId = Guid.NewGuid() }, other, 1);
+        engine.ObserveRawPacket(first, decision, 2);
+        var recent = await engine.ReadConnectionsAsync(token);
+        Check(recent.Select(row => row.host).SequenceEqual(Enumerable.Range(1, 200).Reverse().Select(i => $"{i}.invalid")),
+            "实时列表只展示最近 200 条，旧连接更新流量不会插队");
+        var midnight = ProxyEngine.RecentConnections([before with { startedAt = "23:59:59" },
+            recent[1] with { startedAt = "00:00:00" }, recent[0] with { startedAt = "00:00:00" }]);
+        Check(midnight.Select(row => row.host).SequenceEqual(["200.invalid", "199.invalid", "first.invalid"]),
+            "跨午夜与同秒的连接按起始顺序展示");
+        var json = JsonNode.Parse(System.Text.Json.JsonSerializer.Serialize(midnight[0])).AsObject();
+        Check(json["startedAt"].GetValue<string>() == "00:00:00" && !json.ContainsKey("StartOrder"),
+            "序号仅供内部排序，连接时间展示格式不变");
+        var outlets = engine.ReadApplicationOutlets(["old.exe", "OLD.exe", "parent.exe", "other.exe", "empty.exe"]);
+        Check(outlets["OLD.exe"].SequenceEqual(["A[node]"]) && outlets["parent.exe"].SequenceEqual(["A[node]"]) &&
+            outlets["other.exe"].Count == 200 && outlets["empty.exe"].Count == 0,
+            "诊断包括展示范围外的连接，同一应用只计一次，并保留祖先进程归属");
     }
 
     static async Task ApplicationFamilyIdentityAsync(CancellationToken token)

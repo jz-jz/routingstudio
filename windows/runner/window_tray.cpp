@@ -82,7 +82,7 @@ bool WindowTray::AddIcon() {
   return registered_;
 }
 
-void WindowTray::SetRunning(bool running) {
+void WindowTray::SetRunning(std::optional<bool> running) {
   if (running_ == running) {
     return;
   }

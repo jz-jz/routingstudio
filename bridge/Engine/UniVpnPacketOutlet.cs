@@ -92,6 +92,18 @@ internal sealed class UniVpnPacketOutlet : IAsyncDisposable
         }
     }
 
+    internal bool HasLiveTcpFlow(NativeNatFlow key)
+    {
+        lock (_gate)
+        {
+            if (_disposal != null) return false;
+            ForcedFlow forced = FindForced(key);
+            if (forced != null)
+                return forced.Owner is { Stopping: false } owner && owner.Map.Contains(key);
+            return _original.TryGet(key, out var original) && original != null;
+        }
+    }
+
     // 在代理强制流之后、首次策略选择之前查询。true/null 表示旧会话已关闭，丢包。
     internal bool TryGetOriginalSession(NativeIpPacketInfo info, out UniVpnSession session)
     {

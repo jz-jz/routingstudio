@@ -73,6 +73,16 @@ bool _closedNormally(Json record) {
           problem.startsWith('来源侧 TCP 连接已重置'));
 }
 
+bool _awaitsUniVpnAuth(Json record) =>
+    record['certificatePending'] != true &&
+    (record['problem'] as String?)?.startsWith('UniVPN 账号未认证') == true;
+
+bool _isConnectionFailure(Json record) =>
+    record['problem'] != null &&
+    !_closedNormally(record) &&
+    record['certificatePending'] != true &&
+    !_awaitsUniVpnAuth(record);
+
 class _RoutingFeedback extends StatelessWidget {
   const _RoutingFeedback({
     required this.data,
@@ -90,22 +100,30 @@ class _RoutingFeedback extends StatelessWidget {
     final records = (data['records'] as List? ?? const []).cast<Json>();
     final verified = records.where(_ruleMatched).toList();
     final closed = verified.where(_closedNormally).length;
+    final pending = verified
+        .where((record) => record['certificatePending'] == true)
+        .length;
+    final unauthenticated = verified.where(_awaitsUniVpnAuth).length;
     final forwarded = verified
         .where((record) => record['problem'] == null)
         .length;
-    final rejected = verified
+    final failures = verified.where(_isConnectionFailure);
+    final rejected = failures
         .where(
           (record) =>
               record['problem'] == '规则拒绝连接' ||
               record['problem'] == '规则拒绝 UDP 请求。',
         )
         .length;
+    final failed = failures.length - rejected;
     final summary = switch (verified.length) {
       0 => records.isEmpty ? '等待应用流量' : '尚未确认规则命中',
       _ when forwarded > 0 => '已观察到规则命中',
-      final total when closed == total => '已命中规则，连接已关闭',
-      final total when rejected + closed == total => '已命中拒绝规则',
-      _ => '已命中规则，出口连接失败',
+      _ when failed > 0 => '已命中规则，出口连接失败',
+      _ when pending > 0 => '已命中规则，证书待确认',
+      _ when unauthenticated > 0 => '已命中规则，UniVPN 待认证',
+      _ when rejected > 0 => '已命中拒绝规则',
+      _ => '已命中规则，连接已关闭',
     };
     final addresses = (data['addresses'] as List? ?? const []).cast<Json>();
     final defaultAddress = addresses
@@ -121,7 +139,10 @@ class _RoutingFeedback extends StatelessWidget {
         else
           Tooltip(
             message:
-                '${verified.length} 条匹配 · $forwarded 条已转发 · $rejected 条规则拒绝 · $closed 条正常关闭。'
+                '${verified.length} 条匹配 · $forwarded 条已转发 · $rejected 条规则拒绝 · $closed 条正常关闭'
+                '${pending > 0 ? ' · $pending 条证书待确认' : ''}'
+                '${unauthenticated > 0 ? ' · $unauthenticated 条待认证' : ''}'
+                '${failed > 0 ? ' · $failed 条出口失败' : ''}。'
                 '走 DIRECT（直连）时，即使已转发也可能显示本机 IP。',
             child: Text(summary, style: const TextStyle(color: gray)),
           ),

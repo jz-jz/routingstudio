@@ -297,11 +297,14 @@ class _SavedUniVpnGatewayState extends State<_SavedUniVpnGateway> {
   String? get _gatewayId => widget.credentialCommand == null
       ? null
       : _credential?['gatewayId'] as String?;
-  bool get _scopeHasPassword => _savedPasswords.any(
-    (scope) =>
-        scope['domain'] == _domain.text.trim() &&
-        scope['tlsName'] == _tlsName.text.trim().toLowerCase(),
-  );
+  Json? get _savedScope => _savedPasswords
+      .where(
+        (scope) =>
+            scope['domain'] == _domain.text.trim() &&
+            scope['tlsName'] == _tlsName.text.trim().toLowerCase(),
+      )
+      .firstOrNull;
+  bool get _scopeHasPassword => _savedScope != null;
   bool get _useSavedPassword =>
       _gatewayId != null &&
       _scopeHasPassword &&
@@ -449,6 +452,20 @@ class _SavedUniVpnGatewayState extends State<_SavedUniVpnGateway> {
       _replacePassword = false;
       _error = null;
     });
+  }
+
+  Future<void> _setAutoConnect(Json scope, bool enabled) async {
+    final gatewayId = _gatewayId;
+    if (gatewayId == null || _pendingStatus != null) return;
+    await _run(
+      'settingAutoConnect',
+      () => widget.credentialCommand!('setUniVpnAutoConnect', {
+        'expectedGateway': gatewayId,
+        'domain': scope['domain'],
+        'tlsName': scope['tlsName'],
+        'enabled': enabled,
+      }),
+    );
   }
 
   void _forgetPassword(Json scope) {
@@ -640,6 +657,17 @@ class _SavedUniVpnGatewayState extends State<_SavedUniVpnGateway> {
     final username = widget.gateway['username'] as String?;
     final hasUsername = username?.trim().isNotEmpty ?? false;
     final pending = _pendingStatus != null || _checkingServer;
+    final supportsAuto =
+        hasUsername && _credential?['autoConnectSupported'] == true;
+    final autoScope = supportsAuto
+        ? (_credential?['autoScope'] as Json?)
+        : null;
+    // 关闭时只撤销宿主确认的授权，不随正在编辑的认证配置改变。
+    final scope =
+        autoScope ??
+        (!_showCredentials && _savedPasswords.length == 1
+            ? _savedPasswords.single
+            : _savedScope);
     final address = _connection?['virtualAddress'] as String?;
     final status = switch (_pendingStatus ??
         (_checkingServer ? 'inspectingCertificate' : _status)) {
@@ -655,6 +683,7 @@ class _SavedUniVpnGatewayState extends State<_SavedUniVpnGateway> {
       'inspectingCertificate' => '正在检查服务器证书…',
       'trustingCertificate' => '正在保存证书指纹…',
       'forgettingPassword' => '正在清除已保存密码…',
+      'settingAutoConnect' => '正在更新自动认证授权…',
       _ => '正在等待网关状态…',
     };
     final error =
@@ -765,26 +794,32 @@ class _SavedUniVpnGatewayState extends State<_SavedUniVpnGateway> {
                 child: Text(_useSavedPassword ? '更新密码' : '使用已保存密码'),
               ),
             ),
-          if (_gatewayId != null &&
-              (_savedPasswords.length > 1 ||
-                  (_savedPasswords.isNotEmpty && !_scopeHasPassword)))
-            Align(
-              alignment: Alignment.centerLeft,
-              child: PopupMenuButton<Json>(
-                onSelected: _selectPasswordScope,
-                itemBuilder: (_) => [
-                  for (final scope in _savedPasswords)
-                    PopupMenuItem(
-                      value: scope,
-                      child: Text(_passwordScopeLabel(scope)),
-                    ),
-                ],
-                child: const Padding(
-                  padding: EdgeInsets.symmetric(vertical: 8),
-                  child: Text('选择已保存的认证配置'),
-                ),
+        ],
+        if (_gatewayId != null &&
+            (_showCredentials || (supportsAuto && autoScope == null)) &&
+            (_savedPasswords.length > 1 ||
+                (_showCredentials &&
+                    _savedPasswords.isNotEmpty &&
+                    !_scopeHasPassword)))
+          Align(
+            alignment: Alignment.centerLeft,
+            child: PopupMenuButton<Json>(
+              enabled: !pending,
+              onSelected: _selectPasswordScope,
+              itemBuilder: (_) => [
+                for (final scope in _savedPasswords)
+                  PopupMenuItem(
+                    value: scope,
+                    child: Text(_passwordScopeLabel(scope)),
+                  ),
+              ],
+              child: const Padding(
+                padding: EdgeInsets.symmetric(vertical: 8),
+                child: Text('选择已保存的认证配置'),
               ),
             ),
+          ),
+        if (_showCredentials)
           ExpansionTile(
             tilePadding: EdgeInsets.zero,
             initiallyExpanded: _canCorrectTlsName,
@@ -806,7 +841,29 @@ class _SavedUniVpnGatewayState extends State<_SavedUniVpnGateway> {
               ),
             ],
           ),
-        ],
+        if (supportsAuto)
+          RoutingSwitchTile(
+            key: ValueKey('univpn-auto-connect-${widget.index}'),
+            title: const Text('代理启动后按需自动认证'),
+            subtitle: Text(switch (scope) {
+              null when _savedPasswords.isEmpty => '请先在「连接网关」中记住密码。',
+              null => '请选择已保存的认证配置。',
+              _ =>
+                '${_passwordScopeLabel(scope)}\n系统分流命中此出口时才使用已保存密码。验证码和证书确认仍需手动完成。',
+            }),
+            value: autoScope != null,
+            onChanged:
+                _gatewayId == null ||
+                    pending ||
+                    scope == null ||
+                    (autoScope == null &&
+                        (_status == 'disconnecting' ||
+                            _certificateFailure ||
+                            _certificateNeedsTrust ||
+                            (_showCredentials && !_useSavedPassword)))
+                ? null
+                : (enabled) => _setAutoConnect(scope, enabled),
+          ),
         if (_needsOtp && !pending && widget.submitOtp != null) ...[
           const SizedBox(height: 8),
           _privateField(
@@ -831,7 +888,7 @@ class _SavedUniVpnGatewayState extends State<_SavedUniVpnGateway> {
                 child: const Text('取消'),
               ),
               FilledButton(
-                onPressed: _connect,
+                onPressed: pending ? null : _connect,
                 child: Text(_onDemand ? '启用按需' : '开始认证'),
               ),
             ] else ...[
@@ -904,7 +961,13 @@ class _SavedUniVpnGatewayState extends State<_SavedUniVpnGateway> {
                             () => widget.disconnect!(widget.index),
                           );
                         },
-                  child: Text(_onDemandActive ? '关闭按需' : '断开网关'),
+                  child: Text(
+                    autoScope != null
+                        ? '断开并撤销自动认证'
+                        : _onDemandActive
+                        ? '关闭按需'
+                        : '断开网关',
+                  ),
                 ),
             ],
           ],

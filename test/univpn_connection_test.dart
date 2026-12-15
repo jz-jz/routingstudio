@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:routing_studio/bridge.dart';
+import 'package:routing_studio/routing_design.dart';
 import 'package:routing_studio/studio.dart';
 
 void main() {
@@ -655,6 +656,165 @@ void main() {
     expect(find.text('网关密码未保存'), findsOneWidget);
     await tap(tester, connect);
     expect(tester.widget<TextField>(input).controller!.text, isEmpty);
+    expect(tester.takeException(), isNull);
+  });
+
+  final autoConnect = find.byKey(const ValueKey('univpn-auto-connect-0'));
+
+  testWidgets('自动认证仅对新宿主和已保存配置开放，认证域和 TLS 必须同时匹配', (tester) async {
+    const host = 'vpn.example.com';
+    final credentials = <String, dynamic>{
+      'gatewayId': 'fixture',
+      'saved': <Json>[],
+    };
+    final site = <String, dynamic>{
+      'host': host,
+      'port': 443,
+      'username': 'fixture-user',
+      'credential': credentials,
+    };
+    await showSite(
+      tester,
+      site,
+      (name, [args = const {}]) async => fail('意外提交：$name'),
+    );
+    expect(autoConnect, findsNothing);
+    credentials['autoConnectSupported'] = true;
+    await tester.pump(const Duration(seconds: 1));
+    RoutingSwitchTile tile() => tester.widget<RoutingSwitchTile>(autoConnect);
+    expect(tile().onChanged, isNull);
+    credentials['saved'] = [
+      {'domain': 'Office', 'tlsName': host},
+    ];
+    await tester.pump(const Duration(seconds: 1));
+    expect(tile().value, isFalse);
+    expect(tile().onChanged, isNotNull);
+    site['connection'] = {'status': 'disconnecting'};
+    await tester.pump(const Duration(seconds: 1));
+    expect(tile().onChanged, isNull);
+    expect(find.text('正在断开网关…'), findsOneWidget);
+    site['connection'] = {'status': 'disconnected'};
+    await tester.pump(const Duration(seconds: 1));
+    expect(tile().onChanged, isNotNull);
+    await tap(tester, find.widgetWithText(FilledButton, '连接网关'));
+    await tap(tester, find.text('高级设置'));
+    final domain = find.widgetWithText(TextField, '认证域');
+    final tls = find.widgetWithText(TextField, 'TLS 服务名');
+    await tester.enterText(domain, 'office');
+    await tester.pump();
+    expect(tile().onChanged, isNull);
+    await tester.enterText(domain, 'Office');
+    await tester.enterText(tls, 'other.example.com');
+    await tester.pump();
+    expect(tile().onChanged, isNull);
+    await tester.enterText(tls, ' VPN.EXAMPLE.COM ');
+    await tester.pump();
+    expect(tile().onChanged, isNotNull);
+    await tap(tester, find.widgetWithText(TextButton, '更新密码'));
+    expect(tile().onChanged, isNull);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('多配置需明确选择，授权等候快照，编辑其他配置时也只撤销原授权', (tester) async {
+    const first = {'domain': 'Office', 'tlsName': 'one.example.com'};
+    const second = {'domain': 'Lab', 'tlsName': 'two.example.com'};
+    final credentials = <String, dynamic>{
+      'gatewayId': 'fixture',
+      'autoConnectSupported': true,
+      'saved': [first, second],
+    };
+    final site = <String, dynamic>{
+      'host': 'vpn.example.com',
+      'port': 443,
+      'username': 'fixture-user',
+      'credential': credentials,
+    };
+    final sent = <Json>[];
+    final reply = Completer<String?>();
+    await showSite(tester, site, (name, [args = const {}]) async {
+      expect(name, 'setUniVpnAutoConnect');
+      sent.add(args);
+      return args['enabled'] == true ? reply.future : '未能撤销该授权。';
+    });
+    RoutingSwitchTile tile() => tester.widget<RoutingSwitchTile>(autoConnect);
+    expect(tile().onChanged, isNull);
+    await tap(tester, find.text('选择已保存的认证配置'));
+    await tap(tester, find.text('Lab · two.example.com'));
+    await tester.ensureVisible(autoConnect);
+    await tester.tap(autoConnect);
+    await tester.pump();
+    expect(sent.single, {
+      'expectedGateway': 'fixture',
+      ...second,
+      'enabled': true,
+    });
+    expect(tile().onChanged, isNull);
+    expect(tile().value, isFalse);
+    reply.complete(null);
+    await tester.pump();
+    expect(tile().onChanged, isNull);
+    expect(tile().value, isFalse);
+    credentials['autoScope'] = second;
+    await tester.pump(const Duration(seconds: 1));
+    expect(tile().value, isTrue);
+    expect(find.text('已认证 · 网关隧道已建立'), findsNothing);
+    await tap(tester, find.widgetWithText(FilledButton, '连接网关'));
+    await tap(tester, find.text('选择已保存的认证配置'));
+    await tap(tester, find.text('Office · one.example.com'));
+    await tap(tester, autoConnect);
+    expect(sent, hasLength(2));
+    expect(sent.last, {
+      'expectedGateway': 'fixture',
+      ...second,
+      'enabled': false,
+    });
+    expect(find.text('未能撤销该授权。'), findsOneWidget);
+    expect(tile().value, isTrue);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('自动认证不绕过验证码，证书失败仍能撤销原授权但不能重新开启', (tester) async {
+    const scope = {'domain': 'Office', 'tlsName': 'one.example.com'};
+    final credentials = <String, dynamic>{
+      'gatewayId': 'fixture',
+      'autoConnectSupported': true,
+      'autoScope': scope,
+      'saved': [scope],
+    };
+    final site = <String, dynamic>{
+      'host': 'vpn.example.com',
+      'port': 443,
+      'username': 'fixture-user',
+      'credential': credentials,
+      'connection': {
+        'status': 'waitingOtp',
+        'needsOtp': true,
+        'onDemand': true,
+      },
+    };
+    final sent = <Json>[];
+    await showSite(tester, site, (name, [args = const {}]) async {
+      expect(name, 'setUniVpnAutoConnect');
+      sent.add(args);
+      credentials.remove('autoScope');
+      return null;
+    });
+    expect(find.text('网关需要验证码'), findsOneWidget);
+    expect(find.widgetWithText(TextField, '验证码'), findsOneWidget);
+    expect(sent, isEmpty);
+    site['connection'] = {'status': 'failed', 'certificateIssue': 'Untrusted'};
+    await tester.pump(const Duration(seconds: 1));
+    await tap(tester, autoConnect);
+    expect(sent.single, {
+      'expectedGateway': 'fixture',
+      ...scope,
+      'enabled': false,
+    });
+    await tester.pump(const Duration(seconds: 1));
+    final tile = tester.widget<RoutingSwitchTile>(autoConnect);
+    expect(tile.value, isFalse);
+    expect(tile.onChanged, isNull);
+    expect(find.text('检查并核对证书'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 

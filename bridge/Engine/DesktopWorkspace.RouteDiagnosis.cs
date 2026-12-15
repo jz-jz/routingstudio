@@ -78,19 +78,16 @@ internal sealed partial class DesktopWorkspace
             return;
         }
         var (fresh, _) = ConnectionFreshness();
+        var byApplication = engine?.ReadApplicationOutlets(rules.Select(item => item.Rule.Target));
         string checkedAt = DateTime.Now.ToString("HH:mm:ss");
         ApplicationRoutes = rules.Select(item =>
         {
             RouteRule rule = item.Rule;
-            var connections = ActiveConnections.Where(connection =>
-                string.Equals(connection.process, rule.Target, StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(connection.application, rule.Target, StringComparison.OrdinalIgnoreCase) ||
-                connection.processAncestors?.Contains(rule.Target, StringComparer.OrdinalIgnoreCase) == true).ToArray();
+            var outlets = byApplication?[rule.Target] ?? [];
             return new ApplicationRouteDiagnosis(rule.Target, rule.Policy, checkedAt,
-                rule.Enabled, Running, CaptureMode, CaptureActive, PendingChanges, fresh, connections.Length,
-                connections.Count(connection => connection.outlet == rule.Policy ||
-                    connection.outlet.StartsWith(rule.Policy + "[", StringComparison.Ordinal)),
-                connections.Select(connection => connection.outlet).Distinct(StringComparer.Ordinal).ToArray(),
+                rule.Enabled, Running, CaptureMode, CaptureActive, PendingChanges, fresh, outlets.Count,
+                outlets.Count(outlet => outlet == rule.Policy || outlet.StartsWith(rule.Policy + "[", StringComparison.Ordinal)),
+                outlets.Distinct(StringComparer.Ordinal).Take(ProxyEngine.ConnectionDisplayLimit).ToArray(),
                 hops?.GetValueOrDefault(rule.Target) ?? [], rule.Enabled ? issue : null, item.Index, ActivePort(rule.Target));
         }).ToArray();
         RouteDiagnosis = ApplicationRoutes.FirstOrDefault(item => item.application == diagnosedApplication);

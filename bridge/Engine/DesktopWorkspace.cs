@@ -194,7 +194,14 @@ internal sealed partial class DesktopWorkspace
     }
 
     internal void SubmitUniVpnOtp(int index, string code) => uniVpn.SubmitOtp(SavedUniVpn(index), code);
-    internal Task DisconnectUniVpn(int index) => uniVpn.DisconnectAsync(SavedUniVpn(index));
+
+    internal Task DisconnectUniVpn(int index)
+    {
+        var gateway = SavedUniVpn(index);
+        var disconnect = uniVpn.DisconnectAsync(gateway);
+        if (gateway.AutoScope != null) settings.SetUniVpnAutoScope(gateway, null);
+        return disconnect;
+    }
 
     internal void SetUniVpnUsername(int index, string username)
     {
@@ -822,6 +829,7 @@ internal sealed partial class DesktopWorkspace
                 capture = candidateCapture;
                 if (capture != null)
                 {
+                    foreach (var gateway in UniVpnGateways) ArmUniVpn(gateway);
                     capture.Publish(cancellation.Token);
                     if (!capture.Active) throw new IOException("系统流量接入在发布时已结束。");
                     captureObserver = ObserveCaptureAsync(capture);

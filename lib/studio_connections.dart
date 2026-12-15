@@ -99,7 +99,7 @@ class _LiveConnections extends StatelessWidget {
         _Notice(message, warning: true),
         const SizedBox(height: 8),
       ],
-      if (connections.isEmpty) ...[
+      if (connections.isEmpty && !stale) ...[
         _Empty(
           icon: Icons.cable_rounded,
           title: switch ((running, issue, monitoring)) {

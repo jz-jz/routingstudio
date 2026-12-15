@@ -133,6 +133,11 @@ void FlutterWindow::RegisterWindowChromeChannel() {
                   std::get_if<flutter::EncodableMap>(call.arguments())) {
             const auto running = state->find(flutter::EncodableValue("running"));
             if (running != state->end()) {
+              if (running->second.IsNull()) {
+                tray_.SetRunning(std::nullopt);
+                result->Success();
+                return;
+              }
               if (const auto* value = std::get_if<bool>(&running->second)) {
                 tray_.SetRunning(*value);
                 result->Success();
@@ -141,7 +146,7 @@ void FlutterWindow::RegisterWindowChromeChannel() {
             }
           }
           result->Error("invalid-arguments",
-                        "setTrayState requires a bool running");
+                        "setTrayState requires a bool or null running");
           return;
         } else {
           result->NotImplemented();
