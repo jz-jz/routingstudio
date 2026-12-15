@@ -30,6 +30,7 @@ class _RoutingStudioState extends State<RoutingStudio> {
   Timer? timer;
   AppLifecycleListener? lifecycle;
   final navigator = GlobalKey<NavigatorState>();
+  late final _theme = studioTheme();
   Json state = const {};
   String? issue;
   bool connecting = false;
@@ -47,6 +48,10 @@ class _RoutingStudioState extends State<RoutingStudio> {
   String? automaticUpdateAttempt;
   DateTime nextAutomaticCheck = DateTime.now().add(const Duration(hours: 24));
   int page = 0;
+
+  String? get _workspaceNotice =>
+      issue ??
+      (awaitingSnapshot && state.isNotEmpty ? '工作区响应较慢，正在重新读取状态。' : null);
 
   @override
   void initState() {
@@ -204,7 +209,10 @@ class _RoutingStudioState extends State<RoutingStudio> {
     try {
       final answer = await _send('state', const {});
       if (mounted && !requesting) {
-        if (answer['error'] case final String error) throw BridgeFailure(error);
+        if (answer['error'] case final String error) {
+          _connectionFailed(error);
+          return;
+        }
         setState(() {
           state = answer['state'] as Json;
           awaitingSnapshot = false;
@@ -234,7 +242,10 @@ class _RoutingStudioState extends State<RoutingStudio> {
     } on BridgeFailure catch (error) {
       if (error.disconnected) {
         _connectionFailed(error.message);
-      } else if (!error.transient && mounted) {
+      } else if (error.transient && mounted) {
+        // 超时不能证明代理仍在运行或已经停止，只重读状态，不重发操作。
+        setState(() => awaitingSnapshot = true);
+      } else if (mounted) {
         setState(() => issue = error.message);
       }
     } finally {
@@ -289,12 +300,12 @@ class _RoutingStudioState extends State<RoutingStudio> {
   }
 
   Future<String?> _command(String command, [Json parameters = const {}]) async {
+    if (_workspaceNotice case final error?) return error;
     if (command == 'installUpdate' && !parameters.containsKey('processId')) {
       await _installUpdate();
       return null;
     }
     if (requesting) return '请等待上一个操作完成。';
-    if (issue != null) return issue;
     setState(() => requesting = true);
     try {
       final response = await _send(command, parameters);
@@ -302,6 +313,10 @@ class _RoutingStudioState extends State<RoutingStudio> {
       return response['error'] as String?;
     } on BridgeFailure catch (error) {
       if (error.disconnected) _connectionFailed(error.message);
+      if (error.transient && mounted) {
+        setState(() => awaitingSnapshot = true);
+        return '操作回执超时，请核对最新状态。';
+      }
       return error.message;
     } finally {
       if (mounted) setState(() => requesting = false);
@@ -505,7 +520,7 @@ class _RoutingStudioState extends State<RoutingStudio> {
       title: 'RoutingStudio',
       navigatorKey: navigator,
       debugShowCheckedModeBanner: false,
-      theme: studioTheme(),
+      theme: _theme,
       builder: (context, child) => reconnectAvailable
           ? Column(
               children: [
@@ -541,7 +556,8 @@ class _RoutingStudioState extends State<RoutingStudio> {
             !startupComplete ||
             installing,
         platformNotice:
-            issue ?? (supported ? null : '本机代理驱动尚未接入此平台；不会启用系统 VPN。'),
+            _workspaceNotice ??
+            (supported ? null : '本机代理驱动尚未接入此平台；不会启用系统 VPN。'),
         command: _command,
         readImportedRules: _readImportedRules,
         readApplications: _readApplications,

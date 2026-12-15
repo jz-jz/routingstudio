@@ -43,6 +43,7 @@ internal static class DesktopUpdateTest
             Check(!DesktopUpdate.AllowedDownloadUri(new Uri(url)), "拒绝非受信任下载地址");
         Check(DesktopUpdate.AllowedDownloadUri(new Uri("https://release-assets.githubusercontent.com/a?token=x")), "允许官方发行资产重定向");
 
+        VerifyStartupMaintenance(Check).GetAwaiter().GetResult();
         VerifyReleaseMetadata(Check, Reject);
         using (var current = System.Diagnostics.Process.GetCurrentProcess())
         {
@@ -68,6 +69,34 @@ internal static class DesktopUpdateTest
         Check(!StartupRegistration.IsOwned(1, "\"C:\\Apps\\RoutingStudio.exe\""), "不覆盖非字符串启动值");
         Check(StartupRegistration.ForApplication(AppContext.BaseDirectory) != null, "独立桥接和缺失主 EXE 时仍能解析所属启动项");
         return count;
+    }
+
+    internal static async Task VerifyStartupMaintenance(Action<bool, string> check)
+    {
+        int checks = 0;
+        bool blocked = false;
+        var verification = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var startup = new StartupMaintenance(() => blocked, () => { checks++; return verification.Task; });
+        startup.AfterRecovery(Task.CompletedTask);
+        check(!startup.Checked && startup.Busy && checks == 0, "网络就绪不能替代首帧确认");
+        var network = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        startup.AfterRecovery(network.Task, firstFrame: true);
+        check(!startup.Checked && checks == 0, "首帧只确认界面，不能跳过网络检查");
+        blocked = true;
+        network.SetResult();
+        await startup.Completion;
+        check(!startup.Checked && !startup.Busy && checks == 0, "恢复失败时不能启动，仍允许重试网络恢复");
+        startup.AfterRecovery(Task.CompletedTask);
+        await startup.Completion;
+        check(!startup.Checked && !startup.Busy && checks == 0, "再次失败不核验更新");
+        blocked = false;
+        startup.AfterRecovery(Task.CompletedTask);
+        startup.AfterRecovery(Task.CompletedTask, firstFrame: true);
+        check(!startup.Checked && startup.Busy && checks == 1, "重试成功后只核验一次，核验期间不允许启动");
+        verification.SetResult();
+        await startup.Completion;
+        startup.AfterRecovery(Task.CompletedTask);
+        check(startup.Checked && !startup.Busy && checks == 1, "已核验的运行时不因后续网络恢复重复执行启动维护");
     }
 
     internal static void VerifyReleaseMetadata(Action<bool, string> Check, Action<Action, string> Reject)
@@ -280,7 +309,9 @@ internal static class DesktopUpdateTest
             updates.RecheckRecoveryAsync().GetAwaiter().GetResult();
             check(updates.RecoveryBlocked && updates.State.status == "error", "即使没有遗留暂存，实际指针错误也不得解除恢复阻塞");
             UpdateFiles.Recycle(pointer);
-            updates.RecheckRecoveryAsync().GetAwaiter().GetResult();
+            var recheck = updates.RecheckRecoveryAsync();
+            check(updates.RecoveryBlocked || recheck.IsCompleted, "重验结束前不能提前放行代理启动");
+            recheck.GetAwaiter().GetResult();
             check(!updates.RecoveryBlocked && updates.State.status == "idle", "运行版本和指针一致后可以解除恢复阻塞");
         }
         finally { updates.DisposeAsync().AsTask().GetAwaiter().GetResult(); }

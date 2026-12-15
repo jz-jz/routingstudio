@@ -197,6 +197,13 @@ items:
       Json params = const {},
       String? expectedError,
     ]) async {
+      if (command == 'start') {
+        final capture = lastState?['capture'];
+        require(
+          capture?['mode'] == 'manual' && capture?['active'] == false,
+          'Smoke must never start outside manual mode',
+        );
+      }
       process!.stdin.writeln(
         jsonEncode({'id': ++id, 'command': command, ...params}),
       );
@@ -277,8 +284,23 @@ items:
     final importedState = await send('importUniVpn');
     final importedGateway =
         ((vpn(importedState)['gateways'] as List).single as Json);
+    final credential = importedGateway['credential'] as Json;
     require(
-      importedGateway['host'] == 'vpn.example.com' &&
+      credential.length == 5 &&
+          RegExp(
+            r'^[0-9A-F]{64}$',
+          ).hasMatch(credential['gatewayId'] as String) &&
+          (credential['saved'] as List).isEmpty &&
+          credential.containsKey('error') &&
+          credential['error'] == null &&
+          credential.containsKey('autoScope') &&
+          credential['autoScope'] == null &&
+          credential['autoConnectSupported'] == true,
+      'A newly imported gateway must not have saved or authorized credentials',
+    );
+    require(
+      importedGateway.length == 9 &&
+          importedGateway['host'] == 'vpn.example.com' &&
           importedGateway['port'] == 8443 &&
           importedGateway['username'] == 'fixture-user' &&
           importedGateway['certificateSha256'] == null &&
@@ -295,6 +317,7 @@ items:
             'certificateSha256',
             'serverIdentity',
             'checkingServer',
+            'credential',
             'connection',
             'policy',
           }).isEmpty,
@@ -752,13 +775,13 @@ items:
     final manual = await send('profile', {'value': configuration.path});
     require(
       manual['profile'] == 'current.yaml' &&
-          manual['clashImportPreview']?['outlets'] ==
-              2 + gateways(vpn(manual)).length,
-      'Manual selection imported without confirmation',
+          manual['clashImportPreview']?['outlets'] == 2 &&
+          gateways(vpn(manual)).length == 2,
+      'Manual preview must count only Clash outlets and preserve UniVPN sites',
     );
     final manualContents = await configuration.readAsString();
     await configuration.writeAsString(
-      '$manualContents# changed after preview\n',
+      manualContents.replaceFirst('MATCH,办公出口', 'MATCH,备用出口'),
     );
     await send('confirmClashImport', {}, '配置已变化');
     await configuration.writeAsString(manualContents);
@@ -838,6 +861,7 @@ items:
     await closeBridge();
     final legacyWorkspace = jsonDecode(savedWorkspaceText) as Json;
     legacyWorkspace.remove('ProfileFingerprint');
+    legacyWorkspace.remove('ProfileRoutingFingerprint');
     await workspaceFile.writeAsString(jsonEncode(legacyWorkspace));
     await startBridge();
     final legacy = await send('state');
@@ -858,13 +882,14 @@ items:
     );
     await startBridge();
     final unconfirmed = await send('state');
+    const pendingConfirmation = 'Clash 分流配置待确认';
     require(
       unconfirmed['canStart'] == false &&
-          (unconfirmed['issue'] as String).contains('上次确认后已变化') &&
+          (unconfirmed['issue'] as String).contains(pendingConfirmation) &&
           unconfirmed['rulesRestoreIssue'] == null,
       'Restart accepted changed Clash contents without confirmation',
     );
-    await send('start', const {}, '上次确认后已变化');
+    await send('start', const {}, pendingConfirmation);
     await send('profile', {'value': configuration.path});
     final reconfirmed = await send('confirmClashImport');
     require(
@@ -1114,15 +1139,19 @@ List<Json> checkedStateLogs(Json state) {
   require(value is List, 'Bridge state did not provide a log list');
   final logs = (value as List).cast<Json>();
   const fields = ['time', 'level', 'source', 'message'];
+  const nullable = ['host', 'process', 'originalAddress', 'application'];
   require(
     logs.every(
       (entry) =>
-          entry.length == fields.length + 3 &&
-          (entry['host'] == null || entry['host'] is String) &&
+          entry.length == fields.length + nullable.length + 1 &&
+          nullable.every(
+            (key) =>
+                entry.containsKey(key) &&
+                (entry[key] == null || entry[key] is String),
+          ) &&
           entry['port'] is int &&
           (entry['port'] as int) >= 0 &&
           (entry['port'] as int) <= 65535 &&
-          (entry['process'] == null || entry['process'] is String) &&
           fields.every(
             (field) =>
                 entry[field] is String &&

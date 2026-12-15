@@ -45,9 +45,8 @@ var updates = new DesktopUpdate(applicationDirectory,
     (installedCore == null ? typeof(DesktopWorkspace).Assembly.GetName() :
         System.Reflection.AssemblyName.GetAssemblyName(installedCore)).Version!.ToString(3), workspace.AutomaticUpdate);
 var startupRegistration = StartupRegistration.ForApplication(applicationDirectory);
-bool maintenanceReady = false, maintenanceAcknowledged = false;
-Task maintenanceTask = Task.CompletedTask;
 using var maintenanceLifetime = new CancellationTokenSource();
+var maintenance = new StartupMaintenance(() => workspace.RecoveryIssue != null, CompleteMaintenance);
 DetectedClashProfile detectedClash = null;
 (Profile Profile, string DetectedUid, string SubscriptionName, IReadOnlyDictionary<string, string> PolicySelections) clashPreview = default;
 var detectedUniVpn = new UniVpnScan(false, [], false);
@@ -91,7 +90,7 @@ async Task<int> Receive()
         catch (Exception) { recovered = false; }
         try
         {
-            await maintenanceTask;
+            await maintenance.Completion;
             await updates.CloseAsync();
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidOperationException
@@ -143,14 +142,8 @@ async Task CloseRuntime(int id, Action<string, bool> output)
 
 async Task CompleteMaintenance()
 {
-    try
-    {
-        await workspace.RecoveryCheck;
-        if (workspace.RecoveryIssue != null) return;
-        await updates.CompleteStartupAsync(maintenanceLifetime.Token);
-        if (!maintenanceLifetime.IsCancellationRequested && !updates.RecoveryBlocked && updates.Automatic) updates.Check();
-    }
-    finally { maintenanceReady = true; }
+    await updates.CompleteStartupAsync(maintenanceLifetime.Token);
+    if (!maintenanceLifetime.IsCancellationRequested && !updates.RecoveryBlocked && updates.Automatic) updates.Check();
 }
 
 void Reply(string line, Action<string, bool> output = null, string ownerImage = null)
@@ -185,14 +178,10 @@ void Reply(string line, Action<string, bool> output = null, string ownerImage = 
                 Send(id, null, close: true);
                 return;
             case "completeUpdateStartup":
-                if (!maintenanceAcknowledged)
-                {
-                    maintenanceAcknowledged = true;
-                    maintenanceTask = CompleteMaintenance();
-                }
+                maintenance.AfterRecovery(workspace.RecoveryCheck, firstFrame: true);
                 break;
             case "recheckUpdateRecovery":
-                if (!maintenanceReady)
+                if (!maintenance.Checked)
                     throw new InvalidDataException("请等待更新恢复检查完成。");
                 _ = updates.RecheckRecoveryAsync();
                 break;
@@ -253,7 +242,9 @@ void Reply(string line, Action<string, bool> output = null, string ownerImage = 
                 break;
             case "validate": RequireAvailable(); _ = workspace.Start(true); break;
             case "stop": _ = workspace.StopRunning(); break;
-            case "retryRecovery": _ = workspace.RetryRecoveryAsync(); break;
+            case "retryRecovery":
+                maintenance.AfterRecovery(workspace.RetryRecoveryAsync());
+                break;
             case "startTrace":
             case "stopTrace":
                 workspace.SetConnectionTrace(Guid.Parse(request.GetProperty("flowId").GetString()), command == "startTrace");
@@ -321,6 +312,12 @@ void Reply(string line, Action<string, bool> output = null, string ownerImage = 
                 RequireAvailable();
                 workspace.ForgetUniVpnPassword(request.GetProperty("expectedGateway").GetString(),
                     request.GetProperty("domain").GetString(), request.GetProperty("tlsName").GetString());
+                break;
+            case "setUniVpnAutoConnect":
+                RequireAvailable();
+                workspace.SetUniVpnAutoConnect(request.GetProperty("expectedGateway").GetString(),
+                    request.GetProperty("domain").GetString(), request.GetProperty("tlsName").GetString(),
+                    request.GetProperty("enabled").GetBoolean());
                 break;
             case "inspectUniVpn":
                 RequireAvailable();
@@ -515,8 +512,8 @@ void SyncUniVpn(bool deferIfBusy)
 
 void RequireAvailable()
 {
-    if (!maintenanceReady || updates.RecoveryBlocked || updates.InstallingHot)
-        throw new InvalidDataException(updates.State.error ?? "正在检查更新恢复状态，请稍候。");
+    if (!maintenance.Checked || updates.RecoveryBlocked || updates.InstallingHot)
+        throw new InvalidDataException(workspace.RecoveryIssue ?? updates.State.error ?? "正在检查更新恢复状态，请稍候。");
     if (workspace.Busy)
         throw new InvalidDataException("请等待当前操作结束，或取消正在进行的校验与更新。");
 }
@@ -604,11 +601,11 @@ void Send(int id, string error, IEnumerable<string> importedRules = null, Deskto
             policyGroups = workspace.PolicyGroups,
             policyAliases = workspace.PolicyAliases,
             hasRuleFile = workspace.RulesPath != null,
-            status = !maintenanceReady ? "正在检查更新恢复" : updates.RecoveryBlocked ? "更新恢复待处理" : workspace.State,
+            status = maintenance.Busy ? "正在检查更新恢复" : updates.RecoveryBlocked ? "更新恢复待处理" : workspace.State,
             running = workspace.Running,
-            busy = workspace.Busy || !maintenanceReady || updates.RecoveryBlocked || updates.InstallingHot,
+            busy = workspace.Busy || maintenance.Busy || updates.RecoveryBlocked || updates.InstallingHot,
             canCancel = workspace.CanCancel,
-            canStart = workspace.CanStart && maintenanceReady && !updates.RecoveryBlocked,
+            canStart = workspace.CanStart && maintenance.Checked && !updates.RecoveryBlocked,
             validated = workspace.Validated,
             dirty = workspace.RuleChangesDirty || workspace.PolicySelectionDirty,
             policySelectionDirty = workspace.PolicySelectionDirty,

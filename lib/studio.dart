@@ -82,12 +82,13 @@ class _StudioState extends State<Studio> {
   final pageStorage = PageStorageBucket();
   Json get data => widget.snapshot;
   bool get running => data['running'] == true;
+  bool get _snapshotStale => widget.platformNotice != null;
   bool get policySelectionDirty => data['policySelectionDirty'] == true;
   bool get pendingChanges =>
       data['pendingChanges'] == true || policySelectionDirty;
   bool get checkingExit => data['checkingExit'] == true;
   bool get canChange =>
-      !widget.working && data['busy'] != true && widget.platformNotice == null;
+      !widget.working && data['busy'] != true && !_snapshotStale;
   bool get rulesBlocked => data['rulesRestoreIssue'] != null;
   bool get editable => canChange && data['profile'] != null && !rulesBlocked;
 
@@ -144,7 +145,7 @@ class _StudioState extends State<Studio> {
   bool get _manualCapture => (data['capture'] as Json?)?['mode'] == 'manual';
 
   String get runtimeStatus => switch (data) {
-    _ when widget.platformNotice != null => '不可用',
+    _ when widget.platformNotice != null => data.isEmpty ? '不可用' : '状态待确认',
     _ when data.isEmpty => '正在读取',
     {'updateRecoveryBlocked': true} => '更新恢复待处理',
     {'recoveryIssue': final String _} => '网络恢复待确认',
@@ -202,7 +203,9 @@ class _StudioState extends State<Studio> {
                 page: widget.page,
                 narrow: narrow,
                 navigate: widget.onNavigate,
-                running: data.isEmpty ? null : running,
+                running: data.isEmpty || widget.platformNotice != null
+                    ? null
+                    : running,
               ),
               _RuntimeBar(
                 narrow: narrow,
@@ -253,6 +256,11 @@ class _StudioState extends State<Studio> {
                           width: double.infinity,
                           child: switch (widget.page) {
                             0 => _rules(narrow),
+                            1 when _snapshotStale => const _Empty(
+                              icon: Icons.lan_outlined,
+                              title: '代理入口待确认',
+                              description: '恢复读取工作区状态后，自动刷新可用入口。',
+                            ),
                             1 => _addresses(),
                             2 => _connections(),
                             _ => _configuration(narrow),
@@ -300,7 +308,10 @@ class _StudioState extends State<Studio> {
     final canStart = data['canStart'] == true;
     final canCancel = data['canCancel'] == true;
     final setup = !busy && !running && !canStart && data.isNotEmpty;
-    if (setup && widget.page == 3) return const SizedBox(height: 40);
+    final restoreRules = setup && rulesBlocked && data['profile'] != null;
+    if (setup && !restoreRules && widget.page == 3) {
+      return const SizedBox(height: 40);
+    }
     return FilledButton.icon(
       key: const ValueKey('runtime'),
       style: FilledButton.styleFrom(
@@ -312,11 +323,21 @@ class _StudioState extends State<Studio> {
       onPressed:
           widget.working ||
               widget.platformNotice != null ||
+              (restoreRules && widget.page == 0 && data['dirty'] == true) ||
               (busy ? !canCancel : !canStart && !running && !setup)
           ? null
           : () {
               if (setup) {
-                widget.onNavigate(rulesBlocked ? 0 : 3);
+                if (restoreRules) {
+                  setState(() => _showClashRules = false);
+                  if (widget.page == 0) {
+                    _openRules();
+                  } else {
+                    widget.onNavigate(0);
+                  }
+                } else {
+                  widget.onNavigate(3);
+                }
               } else {
                 _perform(
                   busy
@@ -343,7 +364,7 @@ class _StudioState extends State<Studio> {
             : running
             ? '停止代理'
             : setup
-            ? (rulesBlocked ? '恢复规则' : '前往配置')
+            ? (restoreRules ? '恢复规则' : '前往配置')
             : data['dirty'] == true
             ? '保存并启动'
             : '启动代理',
@@ -488,7 +509,7 @@ class _StudioState extends State<Studio> {
         if ((data['rulesRestoreIssue'] as String? ?? _pageIssue(0))
             case final String issue)
           _Notice(issue, warning: true),
-        if (running)
+        if (running && !_snapshotStale)
           _RoutingFeedback(
             data: data,
             onConnections: () => _viewConnections(),
@@ -516,13 +537,14 @@ class _StudioState extends State<Studio> {
           Wrap(
             spacing: narrow ? 0 : 6,
             children: [
-              if (!showingClash) ...[
+              if (!showingClash)
                 OutlinedButton.icon(
                   key: const ValueKey('choose-application'),
                   onPressed: editable ? _newApplicationRule : null,
                   icon: const Icon(Icons.apps_rounded, size: 18),
                   label: const Text('选择应用'),
                 ),
+              if (!showingClash || rulesBlocked)
                 Tooltip(
                   message: data['dirty'] == true ? '先保存当前修改' : '打开本地规则文件',
                   child: TextButton(
@@ -532,7 +554,6 @@ class _StudioState extends State<Studio> {
                     child: Text(rulesBlocked ? '重新打开规则' : '打开规则'),
                   ),
                 ),
-              ],
               if (!showingClash ||
                   (clash?['disabledRuleCount'] as int? ?? 0) > 0)
                 TextButton(
@@ -712,7 +733,7 @@ class _StudioState extends State<Studio> {
           const SizedBox(height: 8),
           TextButton.icon(
             onPressed: rule['kind'] == 0
-                ? data['checkingApplicationRoute'] == true
+                ? _snapshotStale || data['checkingApplicationRoute'] == true
                       ? null
                       : () => _perform('diagnoseApplicationRoute', {
                           'index': index,
@@ -727,7 +748,8 @@ class _StudioState extends State<Studio> {
           ),
           if (rule['kind'] == 0) ...[
             if (data['applicationRouteDiagnosis'] case final Json diagnosis
-                when diagnosis['application'] == rule['target'] &&
+                when !_snapshotStale &&
+                    diagnosis['application'] == rule['target'] &&
                     diagnosis['policy'] == policy)
               _ApplicationRouteDiagnosis(diagnosis),
             TextButton(
@@ -919,12 +941,12 @@ class _StudioState extends State<Studio> {
       connections: rows('activeConnections'),
       issue: data['connectionsIssue'] as String?,
       monitoring: data['monitoringConnections'] == true,
-      stale: data['connectionsStale'] == true,
+      stale: _snapshotStale || data['connectionsStale'] == true,
       running: running,
       manualCapture: _manualCapture,
       probe: _connectionProbe(),
       onRoute: editable ? _quickRoute : null,
-      readTrace: widget.readTrace,
+      readTrace: _snapshotStale ? null : widget.readTrace,
       command: widget.command,
     ),
     _ConnectionMode.records => _connectionRecords(),
@@ -937,7 +959,8 @@ class _StudioState extends State<Studio> {
   };
 
   Widget? _connectionProbe() {
-    if (!running ||
+    if (_snapshotStale ||
+        !running ||
         !rows('addresses').any(
           (address) =>
               address['key'] == null && (address['activePort'] as int) != 0,
@@ -956,25 +979,16 @@ class _StudioState extends State<Studio> {
 
   Widget _connectionRecords() {
     final all = rows('records');
+    final session = _snapshotStale
+        ? '上次快照（待刷新）'
+        : running
+        ? '本次会话'
+        : '上次会话（代理已停止）';
     final certificatePending = all
         .where((item) => item['certificatePending'] == true)
         .toList();
-    final outletUnavailable = all
-        .where(
-          (item) =>
-              item['certificatePending'] != true &&
-              (item['problem'] as String?)?.startsWith('UniVPN 账号未认证') == true,
-        )
-        .toList();
-    final failures = all
-        .where(
-          (item) =>
-              item['problem'] != null &&
-              !_closedNormally(item) &&
-              item['certificatePending'] != true &&
-              (item['problem'] as String?)?.startsWith('UniVPN 账号未认证') != true,
-        )
-        .toList();
+    final outletUnavailable = all.where(_awaitsUniVpnAuth).toList();
+    final failures = all.where(_isConnectionFailure).toList();
     final pendingOutlets = certificatePending
         .map((item) => item['outlet'] as String?)
         .whereType<String>()
@@ -985,14 +999,17 @@ class _StudioState extends State<Studio> {
         .map((item) => item['outlet'] as String?)
         .whereType<String>()
         .toSet();
+    final query = connectionQuery.trim();
     final shown = (onlyFailures ? failures : all)
         .where(
           (item) =>
+              query.isEmpty ||
               '${item['target']} ${item['matchedRule'] ?? ''} ${item['outlet']} '
+                      '${_matchedRuleLabel(item['matchedRule'] as String?)} '
                       '${item['process'] ?? ''} ${item['application'] ?? ''} '
                       '${(item['processAncestors'] as List? ?? const []).join(' ')}'
                   .toLowerCase()
-                  .contains(connectionQuery),
+                  .contains(query),
         )
         .toList();
     return Column(
@@ -1085,7 +1102,7 @@ class _StudioState extends State<Studio> {
         _Section(
           title: '连接记录',
           caption:
-              '${data['running'] == true ? '本次会话' : '上次会话（代理已停止）'} · ${all.length} 条 · '
+              '$session · ${all.length} 条 · '
               '${failures.length} 条拦截或失败${pendingCount > 0 ? ' · $pendingCount 条证书待确认' : ''}'
               '${unavailableCount > 0 ? ' · $unavailableCount 条待认证' : ''}',
           action: FilterChip(
@@ -1111,12 +1128,14 @@ class _StudioState extends State<Studio> {
             title: all.isNotEmpty ? '没有符合筛选的连接' : '尚无连接记录',
             description: all.isNotEmpty
                 ? '可修改搜索内容或关闭「仅拦截/失败」。'
+                : _snapshotStale
+                ? '恢复读取工作区状态后，自动刷新连接记录。'
                 : !running
                 ? '启动代理后，从目标应用发起连接。$_connectionScope'
                 : (data['capture'] as Json?)?['mode'] == 'manual'
                 ? '把本机代理地址填入目标应用后，再从该应用发起连接。$_connectionScope'
                 : '在目标应用重新发起连接，然后返回查看命中记录。$_connectionScope',
-            action: switch ((all.isNotEmpty, data['running'] == true)) {
+            action: switch ((all.isNotEmpty, running && !_snapshotStale)) {
               (true, _) => TextButton(
                 onPressed: () => setState(() {
                   onlyFailures = false;
@@ -1186,7 +1205,7 @@ class _StudioState extends State<Studio> {
                   if ((widget.readTrace, item['id']) case (
                     final read?,
                     final String flowId,
-                  ))
+                  ) when !_snapshotStale)
                     IconButton(
                       tooltip: '查看连接报文',
                       onPressed: () => _showConnectionTrace(
@@ -1373,6 +1392,31 @@ class _StudioState extends State<Studio> {
       false => '禁用',
       _ => '未就绪',
     };
+    // 只展示工作区确认的值，保存失败时不保留下拉框的临时选择。
+    Widget captureChoice({
+      required Key key,
+      required String value,
+      required InputDecoration decoration,
+      required List<DropdownMenuItem<String>> items,
+      required ValueChanged<String>? onChanged,
+    }) => InputDecorator(
+      decoration: decoration.copyWith(enabled: onChanged != null),
+      child: DropdownButtonHideUnderline(
+        child: DropdownButton<String>(
+          key: key,
+          value: value,
+          isExpanded: true,
+          isDense: true,
+          items: items,
+          onChanged: onChanged == null
+              ? null
+              : (next) {
+                  if (next != null && next != value) onChanged(next);
+                },
+        ),
+      ),
+    );
+
     final coreCard = _setting(
       Icons.memory_outlined,
       '分流与接入',
@@ -1389,31 +1433,26 @@ class _StudioState extends State<Studio> {
       Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          DropdownButtonFormField<String>(
-            key: ValueKey(
-              'capture-mode-${(data['capture'] as Json?)?['mode']}',
-            ),
-            initialValue:
-                (data['capture'] as Json?)?['mode'] as String? ?? 'tun',
-            isExpanded: true,
+          captureChoice(
+            key: ValueKey('capture-mode-${captureState['mode']}'),
+            value: captureState['mode'] as String? ?? 'tun',
             decoration: const InputDecoration(labelText: '流量接入方式'),
             items: const [
               DropdownMenuItem(value: 'tun', child: Text('系统分流 · TUN')),
               DropdownMenuItem(value: 'manual', child: Text('仅本地入口 · 高级')),
             ],
-            onChanged: running || data['busy'] == true || widget.working
-                ? null
-                : (mode) => _perform('setCaptureMode', {'value': mode}),
+            onChanged: ready && canChange && !running
+                ? (mode) => _perform('setCaptureMode', {'value': mode})
+                : null,
           ),
           const SizedBox(height: 12),
-          DropdownButtonFormField<String>(
+          captureChoice(
             key: ValueKey('ipv6-${captureState['ipv6Override']}'),
-            initialValue: switch (captureState['ipv6Override']) {
+            value: switch (captureState['ipv6Override']) {
               true => 'enabled',
               false => 'disabled',
               _ => 'profile',
             },
-            isExpanded: true,
             decoration: InputDecoration(
               labelText: 'IPv6 转发',
               helperText:
@@ -1426,11 +1465,11 @@ class _StudioState extends State<Studio> {
               DropdownMenuItem(value: 'enabled', child: Text('启用 IPv6')),
               DropdownMenuItem(value: 'disabled', child: Text('禁用 IPv6')),
             ],
-            onChanged: data['busy'] == true || widget.working
-                ? null
-                : (mode) => _perform('setIpv6Enabled', {
+            onChanged: ready && canChange
+                ? (mode) => _perform('setIpv6Enabled', {
                     'enabled': mode == 'profile' ? null : mode == 'enabled',
-                  }),
+                  })
+                : null,
           ),
           const SizedBox(height: 8),
           const _HelpDetails(

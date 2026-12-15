@@ -20,6 +20,29 @@ void main() {
   );
   tearDown(() => messenger.setMockMethodCallHandler(chrome, null));
 
+  testWidgets('桌面状态轮询不重复触发主题动画', (tester) async {
+    var reads = 0;
+    await tester.pumpWidget(
+      RoutingStudio(
+        transport: (command, _) async {
+          if (command == 'state') reads++;
+          return {
+            'state': {'running': true},
+          };
+        },
+      ),
+    );
+    await tester.pumpAndSettle();
+    final app = find.byType(MaterialApp);
+    final theme = tester.widget<MaterialApp>(app).theme;
+    final previous = reads;
+    await tester.pump(const Duration(milliseconds: 450));
+    await tester.pump();
+    expect(reads, greaterThan(previous));
+    expect(tester.widget<MaterialApp>(app).theme, same(theme));
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   testWidgets('原生退出请求保留未保存确认，取消后继续运行', (tester) async {
     if (!Platform.isWindows) return;
     const lifecycle = MethodChannel('routingstudio/lifecycle');
@@ -105,35 +128,195 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
+  testWidgets('状态读取报错后可以重新连接，不会卡在不可用状态', (tester) async {
+    final snapshot =
+        jsonDecode(File('test/fixtures/preview-empty.json').readAsStringSync())
+            as Json;
+    final commands = <String>[];
+    await tester.pumpWidget(
+      RoutingStudio(
+        transport: (command, _) async {
+          commands.add(command);
+          if (commands.length == 1) return {'error': '暂时无法读取工作区。'};
+          return {'state': snapshot};
+        },
+      ),
+    );
+    await tester.pump();
+    expect(find.text('暂时无法读取工作区。'), findsWidgets);
+    await tester.tap(find.widgetWithText(FilledButton, '重新连接'));
+    await tester.pump();
+    expect(commands, ['state', 'state']);
+    expect(find.text('重新连接'), findsNothing);
+    expect(find.text('暂时无法读取工作区。'), findsNothing);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('状态失联时保留历史快照，重连后只展示新入口', (tester) async {
+    const target = 'sample.example:443';
+    const application = 'Example.exe';
+    const diagnosis = '1 条实时连接，1 条使用配置的出口。';
+    var reads = 0;
+    await tester.pumpWidget(
+      RoutingStudio(
+        transport: (command, _) async {
+          expect(command, 'state');
+          if (++reads == 2) {
+            throw const BridgeFailure('工作区已断开。', disconnected: true);
+          }
+          final port = reads == 1 ? 51234 : 51235;
+          return {
+            'state': {
+              'running': true,
+              'capture': {'mode': 'manual'},
+              'profile': 'sample.yaml',
+              'rules': [
+                {
+                  'kind': 0,
+                  'target': application,
+                  'port': '',
+                  'policy': 'DIRECT',
+                },
+              ],
+              'applicationRouteDiagnosis': {
+                'application': application,
+                'policy': 'DIRECT',
+                'checkedAt': '10:00:00',
+                'running': true,
+                'connectionsFresh': true,
+                'activeConnections': 1,
+                'selectedOutletConnections': 1,
+                'observedOutlets': ['DIRECT'],
+                'localHops': <Json>[],
+              },
+              'records': [
+                {'id': 'sample-flow', 'target': target, 'outlet': 'DIRECT'},
+              ],
+              'addresses': [
+                {'port': port, 'activePort': port},
+              ],
+            },
+          };
+        },
+      ),
+    );
+    await tester.pump();
+    expect(find.text('复制默认代理地址'), findsOneWidget);
+    expect(find.text(diagnosis), findsOneWidget);
+    await tester.pump(const Duration(milliseconds: 450));
+    await tester.pump();
+    expect(find.text('状态待确认'), findsOneWidget);
+    expect(find.text('复制默认代理地址'), findsNothing);
+    expect(find.text(diagnosis), findsNothing);
+    expect(find.text('查看应用连接记录'), findsOneWidget);
+
+    await tester.tap(find.byKey(const ValueKey('nav-2')));
+    await tester.pumpAndSettle();
+    expect(find.text(target), findsOneWidget);
+    expect(find.textContaining('上次快照'), findsOneWidget);
+    expect(find.byTooltip('查看连接报文'), findsNothing);
+    await tester.tap(find.byKey(const ValueKey('connection-tab-live')));
+    await tester.pumpAndSettle();
+    expect(find.text('连接快照（待刷新）'), findsOneWidget);
+    expect(find.text('检测入口连接'), findsNothing);
+
+    await tester.tap(find.byKey(const ValueKey('nav-1')));
+    await tester.pumpAndSettle();
+    expect(find.text('代理入口待确认'), findsOneWidget);
+    expect(find.text('127.0.0.1:51234'), findsNothing);
+    expect(find.text('复制地址'), findsNothing);
+    expect(find.text('检测出口 IP'), findsNothing);
+    await tester.tap(find.widgetWithText(FilledButton, '重新连接'));
+    await tester.pumpAndSettle();
+    expect(find.text('127.0.0.1:51235'), findsOneWidget);
+    expect(find.text('复制地址'), findsOneWidget);
+    expect(find.text('检测出口 IP'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('nav-0')));
+    await tester.pumpAndSettle();
+    expect(find.text(diagnosis), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   testWidgets('状态查询超时后继续轮询，不把后台误判为断开', (tester) async {
     final snapshot =
         jsonDecode(File('test/fixtures/preview-empty.json').readAsStringSync())
             as Json;
     snapshot['running'] = true;
+    snapshot['capture'] = {'mode': 'tun', 'active': true};
     snapshot['update'] = {'automatic': true, 'busy': false};
     var reads = 0;
-    var failed = false;
     await tester.pumpWidget(
       RoutingStudio(
         transport: (command, parameters) async {
           if (command != 'state') return {'state': snapshot};
-          reads++;
-          if (!failed && reads == 2) {
-            failed = true;
+          if (++reads == 2) {
             throw const BridgeFailure('工作区响应较慢，正在等待恢复。', transient: true);
           }
           return {'state': jsonDecode(jsonEncode(snapshot))};
         },
       ),
     );
-    final initial = reads;
-    snapshot['running'] = true;
-    for (var round = 0; round < 12 && reads < 3; round++) {
-      await tester.pump(const Duration(milliseconds: 450));
-    }
-    expect(reads, greaterThan(initial));
+    const runtime = ValueKey('runtime');
+    await tester.pump();
+    expect(find.text('系统分流中'), findsOneWidget);
+    await tester.pump(const Duration(milliseconds: 450));
+    await tester.pump();
+    expect(find.text('系统分流中'), findsNothing);
+    expect(find.text('状态待确认'), findsOneWidget);
+    expect(find.text('重新连接'), findsNothing);
+    expect(tester.widget<FilledButton>(find.byKey(runtime)).onPressed, isNull);
+
+    snapshot['running'] = false;
+    snapshot['canStart'] = true;
+    snapshot['capture'] = {'mode': 'tun', 'active': false};
+    await tester.pump(const Duration(milliseconds: 450));
+    await tester.pump();
+    expect(reads, 3);
+    expect(find.text('代理已停止'), findsOneWidget);
+    expect(find.text('状态待确认'), findsNothing);
+    expect(
+      tester.widget<FilledButton>(find.byKey(runtime)).onPressed,
+      isNotNull,
+    );
     expect(find.text('正在检查更新恢复'), findsNothing);
     expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('启动回执超时后只核对状态，不重复启动代理', (tester) async {
+    final snapshot =
+        jsonDecode(File('test/fixtures/preview-empty.json').readAsStringSync())
+            as Json;
+    snapshot['canStart'] = true;
+    final commands = <String>[];
+    await tester.pumpWidget(
+      RoutingStudio(
+        transport: (command, _) async {
+          commands.add(command);
+          if (command == 'start') {
+            snapshot['running'] = true;
+            snapshot['canStart'] = false;
+            throw const BridgeFailure('启动回执丢失。', transient: true);
+          }
+          return {'state': Json.of(snapshot)};
+        },
+      ),
+    );
+    const runtime = ValueKey('runtime');
+    await tester.pump();
+    await tester.tap(find.byKey(runtime));
+    await tester.pump();
+    expect(find.text('状态待确认'), findsOneWidget);
+    expect(tester.widget<FilledButton>(find.byKey(runtime)).onPressed, isNull);
+    await tester.pump(const Duration(milliseconds: 450));
+    await tester.pump();
+    expect(commands, ['state', 'start', 'state']);
+    expect(find.text('本地入口已运行'), findsOneWidget);
+    expect(find.text('停止代理'), findsOneWidget);
+    expect(
+      tester.widget<FilledButton>(find.byKey(runtime)).onPressed,
+      isNotNull,
+    );
     await tester.pumpWidget(const SizedBox.shrink());
   });
 

@@ -221,6 +221,14 @@ bool TestTrayLifecycle() {
              "dismissing the menu returns focus to the notification area")) {
     return false;
   }
+  window.tray.SetRunning(std::nullopt);
+  window.TrayEvent(WM_CONTEXTMENU);
+  if (!Check(std::wstring(shell.icon.szTip).find(L"代理状态尚未同步") !=
+                 std::wstring::npos &&
+                 shell.menu_status == L"代理状态尚未同步",
+             "losing the snapshot clears the previous running status")) {
+    return false;
+  }
   shell.selected_position = 2;
   window.TrayEvent(WM_CONTEXTMENU);
   if (!Check(IsWindowVisible(window.hwnd) && window.close_requests == 1,

@@ -124,6 +124,96 @@ internal static class UniVpnCoordinatorTest
             Check(!log.message.Contains(secret, StringComparison.Ordinal), "状态日志不泄漏密码");
 
         await VerifyCertificateFailureAsync(peer, cancellation);
+        await VerifyAutoConnectAsync(peer, cancellation);
+    }
+
+    private static async Task VerifyAutoConnectAsync(LoopbackGateway peer, CancellationToken cancellation)
+    {
+        var scope = new UniVpnCredentialScope("test", "gateway.test");
+        var site = new UniVpnGateway("127.0.0.1", peer.Port, "first", peer.Pin);
+        var path = Path.Combine(AppContext.BaseDirectory, "univpn-auto-settings.json");
+        var settings = new WorkspaceSettings(path, readExisting: false);
+        settings.SaveUniVpn([site with { AutoScope = scope }], true);
+        Check(settings.UniVpnGateways.Single().AutoScope == null, "站点导入不能代替用户授权");
+        settings.SetUniVpnAutoScope(settings.UniVpnGateways.Single(), scope);
+        settings = new WorkspaceSettings(path);
+        var gateway = settings.UniVpnGateways.Single();
+        Check(gateway.AutoScope == scope && settings.MergeUniVpn([site]).Single().AutoScope == scope,
+            "重开工作区和原站点重复导入保留已授权的认证域及 TLS 名称");
+        Check(settings.MergeUniVpn([gateway with { Username = "other" }]).Single().AutoScope == null &&
+            settings.MergeUniVpn([gateway with { CertificateSha256 = new string('A', 64) }]).Single().AutoScope == null &&
+            settings.MergeUniVpn([gateway with { Host = "other.test" }]).Single().AutoScope == null,
+            "更换账号、证书或网关不继承自动认证授权");
+
+        await using var coordinator = new UniVpnCoordinator(openSession: peer.OpenAsync);
+        int before = peer.AuthenticationCount, reads = 0;
+        string ReadSaved()
+        {
+            Interlocked.Increment(ref reads);
+            return "synthetic-password";
+        }
+
+        coordinator.ArmSaved(site, ReadSaved);
+        Check(!coordinator.HasSessions && reads == 0, "未授权站点不待命、不读取密码");
+        for (int round = 1; round <= 2; round++)
+        {
+            coordinator.ArmSaved(gateway, ReadSaved);
+            Check(coordinator.GetState(gateway).status == "armed" && reads == round - 1 &&
+                await coordinator.EnsureConnectedAsync(site with { Username = "other" }, cancellation) == null,
+                "只在当前授权账号首次命中时读取凭据");
+            var first = coordinator.EnsureConnectedAsync(site, cancellation);
+            var second = coordinator.EnsureConnectedAsync(site, cancellation);
+            await WaitForStateAsync(coordinator, site, "waitingOtp", cancellation);
+            Check(!first.IsCompleted && !second.IsCompleted && reads == round && peer.AuthenticationCount == before + round,
+                "并发命中只读一次密码，且每次重启仍须完成网关验证码");
+            coordinator.SubmitOtp(site, "123456");
+            var session = await first;
+            Check(session != null && session == await second, "共享授权会话");
+            await coordinator.StopAsync().WaitAsync(cancellation);
+            Check(session.Completion.IsCompleted && await coordinator.EnsureConnectedAsync(site, cancellation) == null,
+                "停止后清空旧会话和待命，不在后台重连");
+        }
+
+        coordinator.ArmSaved(gateway, () => null);
+        Check(await coordinator.EnsureConnectedAsync(site, cancellation) == null &&
+            coordinator.GetState(site).error.Contains("密码不存在") &&
+            await coordinator.EnsureConnectedAsync(site, cancellation) == null && peer.AuthenticationCount == before + 2,
+            "密码已移除时不访问网关、不循环重试");
+        await coordinator.DisconnectAsync(site);
+
+        var workspace = new DesktopWorkspace(settings, coordinator);
+        workspace.SetCaptureMode("manual");
+        var reading = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var resume = new ManualResetEventSlim();
+        coordinator.ArmSaved(gateway with { Host = "127.0.0.1." }, () =>
+        {
+            reading.SetResult();
+            resume.Wait(cancellation);
+            return ReadSaved();
+        });
+        var waiting = coordinator.EnsureConnectedAsync(site, cancellation);
+        await reading.Task.WaitAsync(cancellation);
+        try
+        {
+            workspace.SetUniVpnAutoConnect(workspace.TestGatewayId, scope.domain, scope.tlsName, false);
+            Check(workspace.UniVpnState(site).status == "disconnecting", "旧认证尚未退出");
+            try
+            {
+                workspace.SetUniVpnAutoConnect(workspace.TestGatewayId, scope.domain, scope.tlsName, true);
+                throw new InvalidOperationException("断开期间不能重新授权自动认证");
+            }
+            catch (InvalidDataException error) when (error.Message.Contains("正在断开")) { }
+            Check(new WorkspaceSettings(path).UniVpnGateways.Single().AutoScope == null, "断开期间不能写回授权");
+        }
+        finally { resume.Set(); }
+        await WaitForStateAsync(coordinator, site, "disconnected", cancellation);
+        Check(await waiting == null && !coordinator.HasSessions && peer.AuthenticationCount == before + 2,
+            "读取凭据期间撤销授权，旧回调也不得发起认证");
+        int previousReads = reads;
+        settings.SetUniVpnAutoScope(settings.UniVpnGateways.Single(), scope);
+        coordinator.ArmSaved(settings.UniVpnGateways.Single(), ReadSaved);
+        Check(coordinator.GetState(site).status == "armed" && reads == previousReads,
+            "断开完成后可重新待命，命中前不读密码");
     }
 
     private static async Task VerifyCertificateFailureAsync(LoopbackGateway peer, CancellationToken cancellation)
@@ -375,4 +465,16 @@ internal static class UniVpnCoordinatorTest
         private static extern UniVpnSession CreateSession(SslStream control, SslStream data, byte[] token,
             UniVpnProtocol.AddressAssignment address, uint legacySession);
     }
+}
+
+internal sealed partial class DesktopWorkspace
+{
+    // 只装配合成设置与已有协调器，不枚举本机网卡或凭据。
+    internal DesktopWorkspace(WorkspaceSettings fixture, UniVpnCoordinator accounts)
+    {
+        settings = fixture;
+        uniVpn = accounts;
+    }
+
+    internal string TestGatewayId => UniVpnCredentialId(UniVpnGateways.Single());
 }

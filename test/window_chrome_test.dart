@@ -13,7 +13,7 @@ void main() {
       TestWidgetsFlutterBinding.ensureInitialized().defaultBinaryMessenger;
   final windows = TargetPlatformVariant({TargetPlatform.windows});
   final calls = <String>[];
-  final trayStates = <bool>[];
+  final trayStates = <bool?>[];
   var stateReads = 0;
 
   setUp(() {
@@ -23,11 +23,10 @@ void main() {
     messenger.setMockMethodCallHandler(channel, (call) async {
       if (call.method == 'isMaximized') {
         stateReads++;
+      } else if (call.method == 'setTrayState') {
+        trayStates.add((call.arguments as Map)['running'] as bool?);
       } else {
         calls.add(call.method);
-      }
-      if (call.method == 'setTrayState') {
-        trayStates.add((call.arguments as Map)['running'] as bool);
       }
       return call.method == 'isMaximized' ? false : null;
     });
@@ -40,6 +39,7 @@ void main() {
     int page = 0,
     ValueChanged<int>? onNavigate,
     bool? running,
+    String? notice,
   }) async {
     tester.view
       ..devicePixelRatio = 1
@@ -54,6 +54,7 @@ void main() {
           onNavigate: onNavigate ?? (_) {},
           snapshot: running == null ? const {} : {'running': running},
           working: false,
+          platformNotice: notice,
           command: (name, [arguments = const {}]) async => null,
         ),
       ),
@@ -115,6 +116,16 @@ void main() {
     await tester.pumpAndSettle();
     expect(calls.last, 'exit');
     expect(calls.where((method) => method == 'close'), isEmpty);
+    expect(tester.takeException(), isNull);
+  }, variant: windows);
+
+  testWidgets('工作区断开时托盘清除旧状态，重新连接后重新同步', (tester) async {
+    const size = Size(900, 640);
+    await showStudio(tester, size, running: true);
+    await showStudio(tester, size, running: true, notice: '工作区已断开。');
+    expect(trayStates, [true, null]);
+    await showStudio(tester, size, running: true);
+    expect(trayStates, [true, null, true]);
     expect(tester.takeException(), isNull);
   }, variant: windows);
 

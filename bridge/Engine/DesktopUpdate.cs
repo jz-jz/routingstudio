@@ -24,6 +24,28 @@ internal sealed record DesktopUpdateState(string status, string currentVersion, 
     };
 }
 
+// 首帧与网络恢复都通过后才核验更新；网络恢复失败时保留重试入口。
+internal sealed class StartupMaintenance(Func<bool> networkBlocked, Func<Task> checkUpdates)
+{
+    private bool acknowledged;
+    private Task verification;
+    internal Task Completion { get; private set; } = Task.CompletedTask;
+    internal bool Checked => verification?.IsCompletedSuccessfully == true;
+    internal bool Busy => !Checked && !networkBlocked();
+
+    internal void AfterRecovery(Task recovery, bool firstFrame = false)
+    {
+        acknowledged |= firstFrame;
+        if (acknowledged && verification == null) Completion = CompleteAsync(recovery);
+    }
+
+    private async Task CompleteAsync(Task recovery)
+    {
+        await recovery;
+        if (!networkBlocked()) await (verification ??= checkUpdates());
+    }
+}
+
 internal sealed partial class DesktopUpdate : IAsyncDisposable
 {
     internal const string Repository = "jz-jz/routingstudio";
@@ -32,13 +54,15 @@ internal sealed partial class DesktopUpdate : IAsyncDisposable
     private Version current;
     private CancellationTokenSource cancellation;
     private Task operation = Task.CompletedTask;
+    private Task recoveryCheck = Task.CompletedTask;
     private bool closing;
     private bool recoveryBlocked;
     private string prepared;
     internal DesktopUpdateState State { get; private set; }
     internal bool Busy => !operation.IsCompleted;
     internal bool Automatic => State.automatic;
-    internal bool RecoveryBlocked => recoveryBlocked;
+    // 重验会临时清空旧结论，检查结束前不能把它当成已恢复。
+    internal bool RecoveryBlocked => recoveryBlocked || !recoveryCheck.IsCompleted;
     internal bool CanRecheckRecovery => recoveryBlocked && !Busy && !closing;
 
     internal DesktopUpdate(string applicationDirectory, string currentVersion, bool automatic)
@@ -57,7 +81,7 @@ internal sealed partial class DesktopUpdate : IAsyncDisposable
             throw new InvalidDataException("当前没有需要重新核验的更新事务。");
         cancellation?.Dispose();
         cancellation = new();
-        operation = RecheckRecoveryCoreAsync(cancellation.Token);
+        operation = recoveryCheck = RecheckRecoveryCoreAsync(cancellation.Token);
         return operation;
     }
 

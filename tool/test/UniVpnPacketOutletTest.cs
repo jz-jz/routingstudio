@@ -168,7 +168,7 @@ internal static class UniVpnPacketOutletTest
     private static bool IsAddress(byte[] p, int offset, IPAddress addr) => p.AsSpan(offset,4).SequenceEqual(addr.GetAddressBytes());
     private static ushort Port(byte[] p, int offset) => BinaryPrimitives.ReadUInt16BigEndian(p.AsSpan(offset,2));
     private static void Put(byte[] p,int offset,ushort n) => BinaryPrimitives.WriteUInt16BigEndian(p.AsSpan(offset,2),n);
-    private static byte[] Build(IPAddress src, ushort sport, IPAddress dst, ushort dport, bool tcp, byte[] payload,
+    internal static byte[] Build(IPAddress src, ushort sport, IPAddress dst, ushort dport, bool tcp, byte[] payload,
         byte flags=0, uint seq=0, uint ack=0, bool omitUdpChecksum=false, ushort ipFlags=0x4000)
     {
         int l4=tcp ? 20 : 8;
@@ -226,7 +226,7 @@ internal static class UniVpnPacketOutletTest
         if(!condition) throw new InvalidOperationException(error);
     }
 
-    private sealed class Clock : TimeProvider
+    internal sealed class Clock : TimeProvider
     {
         private long _ticks;
         public override long TimestampFrequency => TimeSpan.TicksPerSecond;

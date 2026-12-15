@@ -66,8 +66,83 @@ internal sealed partial class NativeTunCapture
                 throw new InvalidOperationException("私网 RDP 单播必须继续匹配 UniVPN 迁移规则。");
         }
 
+        AssertRawTcpLifetime();
         await AssertEstablishedTcpForwardingAtRelayLimitAsync(deadline.Token);
         await AssertPrefixReadKeepsSocketUsableAsync(deadline.Token);
+    }
+
+    private static void AssertRawTcpLifetime()
+    {
+        var clock = new UniVpnPacketOutletTest.Clock();
+        var lease = IPAddress.Parse("192.0.2.88");
+        var app = IPAddress.Parse("192.0.2.10");
+        var remote = IPAddress.Parse("198.51.100.99");
+        var key = new NativeNatFlow(ProtocolType.Tcp, app, 51200, remote, 22);
+        var map = new UniVpnPacketOutlet.PacketMap(lease, clock);
+        var capture = new NativeTunCapture(null, null, null, null) { rawTcpAlive = map.Contains };
+        using var stopping = capture.stopping;
+        var state = new FlowState(900, false, null, null) { Path = PathKind.Raw, Last = 0 };
+        ushort port = 0;
+        void Outbound(NativeTcpFlags flags)
+        {
+            var packet = UniVpnPacketOutletTest.Build(app, 51200, remote, 22, true, [], (byte)flags, 900);
+            if (map.TranslateOutbound(packet) != NativeNatStatus.Success)
+                throw new InvalidOperationException("UniVPN TCP 出站映射失效。");
+            port = BinaryPrimitives.ReadUInt16BigEndian(packet.AsSpan(20));
+        }
+        void Inbound(NativeTcpFlags flags)
+        {
+            var packet = UniVpnPacketOutletTest.Build(remote, 22, lease, port, true, [], (byte)flags, 700, 901);
+            if (map.TranslateInbound(packet) != NativeNatStatus.Success)
+                throw new InvalidOperationException("UniVPN TCP 返程映射失效。");
+        }
+        void Check(int minutes, bool expired, string reason)
+        {
+            clock.Advance(TimeSpan.FromMinutes(minutes));
+            long now = (long)(clock.GetElapsedTime(0).TotalSeconds * System.Diagnostics.Stopwatch.Frequency);
+            if (capture.ShouldExpire(key, state, now) != expired)
+                throw new InvalidOperationException(reason);
+        }
+
+        Outbound(NativeTcpFlags.Syn);
+        Check(4, true, "半开 TCP 不应沿用已连接空闲时间。");
+        Outbound(NativeTcpFlags.Syn);
+        Inbound(NativeTcpFlags.Syn | NativeTcpFlags.Ack);
+        Check(16, false, "已建立的 SSH 空闲 16 分钟不应被接入层提前回收。");
+        Outbound(NativeTcpFlags.Ack);
+        Check(16, false, "SSH 出站保活后仍可接收回包。");
+        Inbound(NativeTcpFlags.Ack);
+        Check(123, false, "SSH 返程保活应刷新空闲时间。");
+        Check(1, true, "空闲 124 分钟后应同步回收。");
+
+        Outbound(NativeTcpFlags.Syn);
+        Inbound(NativeTcpFlags.Syn | NativeTcpFlags.Ack);
+        Inbound(NativeTcpFlags.Fin | NativeTcpFlags.Ack);
+        Check(16, false, "单向 FIN 后仍允许半关闭传输。");
+        Outbound(NativeTcpFlags.Fin | NativeTcpFlags.Ack);
+        Check(1, false, "双 FIN 的收尾期应保留。");
+        Check(1, true, "双向 FIN 后应按出口收尾期回收。");
+        Outbound(NativeTcpFlags.Syn);
+        Inbound(NativeTcpFlags.Syn | NativeTcpFlags.Ack);
+        Inbound(NativeTcpFlags.Rst);
+        Check(2, true, "远端 RST 后不应长期占用捕获流。");
+        Outbound(NativeTcpFlags.Syn);
+        Inbound(NativeTcpFlags.Syn | NativeTcpFlags.Ack);
+        map.Clear();
+        Check(0, true, "出口关闭应同步回收内部 TCP。");
+
+        state.PacketWorkerRunning = true;
+        Check(0, false, "不能回收仍在处理报文的流。");
+        state.PacketWorkerRunning = false;
+        long second = System.Diagnostics.Stopwatch.Frequency;
+        var udp = key with { Protocol = ProtocolType.Udp };
+        if (capture.ShouldExpire(udp, state, 74 * second) || !capture.ShouldExpire(udp, state, 75 * second))
+            throw new InvalidOperationException("Raw UDP 仍按 75 秒回收。");
+        state.Path = PathKind.Nat;
+        if (capture.ShouldExpire(key, state, 899 * second) || !capture.ShouldExpire(key, state, 900 * second))
+            throw new InvalidOperationException("未激活的普通 TCP 仍按 15 分钟回收。");
+        state.Active = true;
+        Check(0, false, "不能回收活跃的普通 TCP 中继。");
     }
 
     private static async Task AssertEstablishedTcpForwardingAtRelayLimitAsync(CancellationToken cancellation)

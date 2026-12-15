@@ -65,6 +65,7 @@ internal sealed partial class NativeTunCapture : IAsyncDisposable
     private readonly ProxyEngine engine;
     private readonly Func<ReadOnlyMemory<byte>, ProxyRequest, CancellationToken, Task<bool>> rawPacket;
     private readonly Func<NativeDivertPacket, bool> isOwnEgress;
+    private Func<NativeNatFlow, bool> rawTcpAlive;
     private readonly CancellationTokenSource stopping = new();
     private readonly CancellationToken token;
     private readonly TaskCompletionSource fatal = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -172,7 +173,8 @@ internal sealed partial class NativeTunCapture : IAsyncDisposable
         Func<ReadOnlyMemory<byte>, ProxyRequest, CancellationToken, Task<bool>> rawPacket,
         CancellationToken startupCancellation, SystemProxyLease guardian = null,
         Func<int, CancellationToken, Task<NativeDivertDevice>> openDivert = null,
-        Func<NativeDivertPacket, bool> isOwnEgress = null)
+        Func<NativeDivertPacket, bool> isOwnEgress = null,
+        Func<NativeNatFlow, bool> rawTcpAlive = null)
     {
         ArgumentNullException.ThrowIfNull(engine);
         ArgumentNullException.ThrowIfNull(rawPacket);
@@ -183,7 +185,7 @@ internal sealed partial class NativeTunCapture : IAsyncDisposable
         NativeTunCapture capture = null;
         try
         {
-            capture = new NativeTunCapture(device, engine, rawPacket, isOwnEgress);
+            capture = new NativeTunCapture(device, engine, rawPacket, isOwnEgress) { rawTcpAlive = rawTcpAlive };
             capture.ConfigureOwnedInterface();
             var v4 = capture.OpenFamily(device.Address4, device.FakePeer4, startupCancellation, guardian);
             var v6 = capture.OpenFamily(device.Address6, device.FakePeer6, startupCancellation, guardian);
@@ -935,6 +937,18 @@ internal sealed partial class NativeTunCapture : IAsyncDisposable
     private static bool IsFlowFailure(Exception error) => error is IOException or SocketException or TimeoutException
         or InvalidDataException or UnauthorizedAccessException or System.Security.Authentication.AuthenticationException;
 
+    private bool ShouldExpire(NativeNatFlow key, FlowState state, long now)
+    {
+        if (state.PacketWorkerRunning) return false;
+        if (state.ClosingTcp != null) return state.TcpTailExpired(nat);
+        if (state.Active) return false;
+        // UniVPN 的内部 TCP 不经过监听器，握手、空闲和收尾都以所属出口的映射为准。
+        if (key.Protocol == ProtocolType.Tcp && state.Path == PathKind.Raw && rawTcpAlive != null)
+            return !rawTcpAlive(key);
+        var timeout = key.Protocol == ProtocolType.Udp ? UdpIdle : TimeSpan.FromMinutes(15);
+        return Stopwatch.GetElapsedTime(Interlocked.Read(ref state.Last), now) >= timeout;
+    }
+
     private async Task PruneAsync()
     {
         using var timer = new PeriodicTimer(TimeSpan.FromSeconds(10));
@@ -946,16 +960,8 @@ internal sealed partial class NativeTunCapture : IAsyncDisposable
             {
                 lock (flowGate)
                 {
-                    if (pair.Value.ClosingTcp != null)
-                    {
-                        if (!pair.Value.PacketWorkerRunning && pair.Value.TcpTailExpired(nat))
-                            if (flows.TryRemove(pair)) engine.EndRawFlow(pair.Value.Id);
-                        continue;
-                    }
-                    var timeout = pair.Key.Protocol == ProtocolType.Udp ? UdpIdle : TimeSpan.FromMinutes(15);
-                    if (!pair.Value.Active && !pair.Value.PacketWorkerRunning &&
-                        Stopwatch.GetElapsedTime(Interlocked.Read(ref pair.Value.Last), now) >= timeout)
-                        if (flows.TryRemove(pair)) engine.EndRawFlow(pair.Value.Id);
+                    if (ShouldExpire(pair.Key, pair.Value, now) && flows.TryRemove(pair))
+                        engine.EndRawFlow(pair.Value.Id);
                 }
             }
             lock (dnsGate)

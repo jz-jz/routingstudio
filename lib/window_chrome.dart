@@ -61,7 +61,7 @@ class _WindowCaptionButtonsState extends State<WindowCaptionButtons> {
   }
 
   void _syncTrayState() {
-    if (!_enabled || widget.running == null) return;
+    if (!_enabled) return;
     unawaited(
       _channel.invokeMethod<void>('setTrayState', {'running': widget.running}),
     );

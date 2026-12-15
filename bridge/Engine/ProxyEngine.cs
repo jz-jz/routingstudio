@@ -75,6 +75,9 @@ internal sealed class ProxyEngine : IDisposable
         internal NativeRouteDecision Decision;
         internal bool Connected;
         internal bool FailureRecorded;
+        // 展示时间可能跨日、回拨或同秒；流量更新不改变连接的起始顺序。
+        private static long nextStartOrder;
+        internal readonly long StartOrder = Interlocked.Increment(ref nextStartOrder);
         internal readonly string StartedAt = DateTime.Now.ToString("HH:mm:ss");
     }
 
@@ -743,13 +746,38 @@ internal sealed class ProxyEngine : IDisposable
             info.Decision.Policy + "[" + info.Decision.Outlet + "]";
         active[info.Id] = new ActiveConnection(info.Id.ToString("N"), request.Process, info.Network, target, outlet,
             info.Decision.MatchedRule, uploaded, downloaded, info.StartedAt, request.Host, request.Port,
-            request.OriginalAddress?.ToString(), info.Decision.Application, request.ProcessAncestors);
+            request.OriginalAddress?.ToString(), info.Decision.Application, request.ProcessAncestors)
+            { StartOrder = info.StartOrder };
     }
 
     internal Task<ActiveConnection[]> ReadConnectionsAsync(CancellationToken cancellation)
     {
         cancellation.ThrowIfCancellationRequested();
-        return Task.FromResult(active.Values.OrderByDescending(entry => entry.startedAt).Take(200).ToArray());
+        return Task.FromResult(RecentConnections(active.Values));
+    }
+
+    internal const int ConnectionDisplayLimit = 200;
+
+    internal static ActiveConnection[] RecentConnections(IEnumerable<ActiveConnection> entries) =>
+        entries.OrderByDescending(entry => entry.StartOrder).Take(ConnectionDisplayLimit).ToArray();
+
+    internal Dictionary<string, List<string>> ReadApplicationOutlets(IEnumerable<string> applications)
+    {
+        // 仅按需诊断时扫描完整快照，同一连接的进程、应用及祖先进程可能指向同一条规则。
+        var outlets = applications.Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(name => name, _ => new List<string>(), StringComparer.OrdinalIgnoreCase);
+        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var connection in active.Values)
+        {
+            names.Clear();
+            names.Add(connection.process);
+            names.Add(connection.application);
+            names.UnionWith(connection.processAncestors ?? []);
+            foreach (string name in names)
+                if (name != null && outlets.TryGetValue(name, out var matches))
+                    matches.Add(connection.outlet);
+        }
+        return outlets;
     }
 
     internal bool HasConnection(Guid id) => active.ContainsKey(id);

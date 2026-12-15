@@ -67,6 +67,7 @@ namespace RoutingStudio
         private sealed class Attempt(UniVpnConnectionOptions options, SecureString secret, bool onDemand)
         {
             internal readonly UniVpnConnectionOptions Options = options;
+            internal Func<string> ReadSavedPassword { get; init; }
             internal SecureString Secret = secret;
             internal CancellationTokenSource Cancellation;
             internal UniVpnConnectionState State = onDemand ? Armed : Connecting;
@@ -126,20 +127,39 @@ namespace RoutingStudio
             }
         }
 
+        private static UniVpnConnectionOptions ConnectionOptions(AccountKey key, string certificate,
+            string domain, string tlsServerName)
+        {
+            if (key.Host.Length == 0 || key.Port is < 1 or > 65535)
+                throw new ArgumentException("UniVPN 站点网关或端口无效。");
+            if (!UniVpnDiscovery.ValidUsername(key.Username))
+                throw new ArgumentException("请先为该 UniVPN 站点填写有效用户名。");
+            if (string.IsNullOrWhiteSpace(domain) || string.IsNullOrWhiteSpace(tlsServerName))
+                throw new ArgumentException("请填写 UniVPN 认证域和 TLS 服务名。");
+            return new(key.Host, key.Port, key.Username, domain, tlsServerName, certificate);
+        }
+
+        internal void ArmSaved(UniVpnGateway gateway, Func<string> readPassword)
+        {
+            if (gateway.AutoScope is not { } scope) return;
+            AccountKey key = AccountKey.From(gateway);
+            var options = ConnectionOptions(key, gateway.CertificateSha256, scope.domain, scope.tlsName);
+            lock (_gate)
+            {
+                // 不覆盖手动连接、验证码等待或本次运行已失败的账号。
+                if (_disposed || _stopping != null || _accounts.ContainsKey(key)) return;
+                _accounts.Add(key, new Attempt(options, null, true) { ReadSavedPassword = readPassword });
+                AppendLog("info", "UniVPN 自动认证已待命。");
+            }
+        }
+
         internal void Connect(UniVpnGateway gateway, string secret, string domain, string tlsServerName,
             bool onDemand = false, Action<string> savePassword = null)
         {
             AccountKey key = AccountKey.From(gateway);
-            if (key.Host.Length == 0 || key.Port is < 1 or > 65535)
-                throw new ArgumentException("UniVPN 站点网关或端口无效。");
-            if (!UniVpnDiscovery.ValidUsername(gateway.Username))
-                throw new ArgumentException("请先为该 UniVPN 站点填写有效用户名。");
+            var options = ConnectionOptions(key, gateway.CertificateSha256, domain, tlsServerName);
             if (string.IsNullOrEmpty(secret))
                 throw new ArgumentException("请输入 UniVPN 密码。");
-            if (string.IsNullOrWhiteSpace(domain) || string.IsNullOrWhiteSpace(tlsServerName))
-                throw new ArgumentException("请填写 UniVPN 认证域和 TLS 服务名。");
-            var options = new UniVpnConnectionOptions(key.Host, key.Port, key.Username, domain, tlsServerName,
-                gateway.CertificateSha256);
 
             lock (_gate)
             {
@@ -224,12 +244,13 @@ namespace RoutingStudio
             }
         }
 
-        internal Task DisconnectAsync(UniVpnGateway gateway)
+        internal Task DisconnectAsync(UniVpnGateway gateway, bool automaticOnly = false)
         {
             AccountKey key = AccountKey.From(gateway);
             lock (_gate)
             {
-                if (!_accounts.TryGetValue(key, out Attempt attempt))
+                if (!_accounts.TryGetValue(key, out Attempt attempt) ||
+                    (automaticOnly && attempt.ReadSavedPassword == null))
                     return Task.CompletedTask;
                 if (attempt.Worker != null)
                     return RequestStop(attempt);
@@ -395,7 +416,16 @@ namespace RoutingStudio
         private async Task<UniVpnSession> OpenAsync(Attempt attempt, CancellationToken cancellation)
         {
             string password;
-            lock (_gate)
+            if (attempt.ReadSavedPassword != null)
+            {
+                // 仅首条命中流量启动的共享认证任务读取密码，空闲重连时重新核对凭据。
+                cancellation.ThrowIfCancellationRequested();
+                try { password = attempt.ReadSavedPassword(); }
+                catch (InvalidDataException) { throw new SavedPasswordUnavailableException(); }
+                if (string.IsNullOrEmpty(password)) throw new SavedPasswordUnavailableException();
+                cancellation.ThrowIfCancellationRequested();
+            }
+            else lock (_gate)
             {
                 cancellation.ThrowIfCancellationRequested();
                 IntPtr clear = Marshal.SecureStringToGlobalAllocUnicode(attempt.Secret);
@@ -577,9 +607,12 @@ namespace RoutingStudio
 
         private static UniVpnConnectionState Failed(string error) => new("failed", false, false, error, null);
 
+        private sealed class SavedPasswordUnavailableException : Exception { }
+
         // 只识别协议层固定异常标记；不会返回任何异常原文或网关回复。
         private static string Describe(Exception error, bool authenticated) => error switch
         {
+            SavedPasswordUnavailableException => "已保存的 UniVPN 密码不存在或无法读取，请重新输入密码。",
             // 此异常的消息只由内部固定分类生成，不包含网关回复或原始 TLS 异常文本。
             UniVpnCertificateException certificate => certificate.Message,
             AuthenticationException { Message: "UniVPN 网关已撤销会话。" } =>
